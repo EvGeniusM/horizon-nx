@@ -15,6 +15,7 @@ horizon-mod-host = { path = "../horizon-mod-host", default-features = false }
 
 [target.'cfg(target_os = "horizon")'.dependencies]
 horizon-nx = { path = "../horizon-nx" }
+horizon-coords-hud = { path = "../horizon-coords-hud", optional = true }
 
 [lints]
 workspace = true
@@ -27,6 +28,7 @@ path = "src/main.rs"
 test = false
 
 [features]
+switch-mods = ["dep:horizon-coords-hud"]
 # horizon-client/client-lib-default: one build of the game whether or not horizon-client-lib is also named.
 default = ["audio", "controllers", "horizon-extras", "horizon-client/client-lib-default"]
 audio = ["horizon-client/audio"]

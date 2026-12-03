@@ -8,6 +8,14 @@ use std::path::{Path, PathBuf};
 
 use mod_vocab::__private::native::BuiltMod;
 
+/// A native manifest and presentation assets compiled into the executable.
+#[derive(Clone, Copy, Debug)]
+pub struct EmbeddedMod {
+    pub manifest: &'static str,
+    pub icon: &'static [u8],
+    pub assets: &'static [(&'static str, &'static [u8])],
+}
+
 /// Validated once before installing hooks. Vanilla explicitly supplies an empty inventory.
 #[derive(Debug, Default)]
 pub struct Runtime {
@@ -22,6 +30,47 @@ impl Runtime {
 
     pub fn packages(&self) -> &[AdjacentManifest] {
         &self.packages
+    }
+
+    pub fn embedded(built: &'static [BuiltMod], embedded: &[EmbeddedMod]) -> Result<Self, String> {
+        if built.len() != embedded.len() {
+            return Err("compiled mods and embedded packages have different lengths".into());
+        }
+        let mut packages = Vec::with_capacity(built.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for (expected, source) in built.iter().zip(embedded) {
+            let manifest = Manifest::parse(source.manifest)?;
+            if manifest.native.is_none()
+                || manifest.id != expected.id
+                || manifest.version != expected.version
+                || manifest.side != expected.side
+                || !seen.insert(expected.id)
+            {
+                return Err(format!("invalid embedded manifest for {}", expected.id));
+            }
+            crate::icon::Icon::parse(source.icon.to_vec())?;
+            crate::Content::embedded_assets(&manifest, source.assets)?;
+            packages.push(AdjacentManifest {
+                path: PathBuf::new(),
+                manifest,
+                has_icon: true,
+                embedded: Some(*source),
+            });
+        }
+        Ok(Self { built, packages })
+    }
+
+    pub fn content_packages<'a>(
+        &'a self,
+        game_dir: &Path,
+        enabled: &'a std::collections::BTreeSet<String>,
+        dev: &'a [PathBuf],
+    ) -> impl Iterator<Item = crate::selection::SelectedPackage> + 'a {
+        crate::selection::content_packages(game_dir, enabled, dev).filter(|source| {
+            !self.packages.iter().any(|package| {
+                package.embedded.is_some() && package.manifest.id == source.package.manifest.id
+            })
+        })
     }
 
     pub fn load(executable: &Path, built: &'static [BuiltMod]) -> Result<Self, RuntimeError> {
@@ -131,6 +180,49 @@ mod tests {
             side: Side::Client,
         },
     ];
+
+    #[test]
+    fn embedded_coords_wins_over_the_sd_copy_without_hiding_other_content() {
+        const MOD: &[BuiltMod] = &[BuiltMod {
+            id: "coords_hud",
+            version: "3.0.0",
+            side: Side::Client,
+        }];
+        const LANG: &str = "assets/coords_hud/lang/en_us.json";
+        let runtime = Runtime::embedded(
+            MOD,
+            &[EmbeddedMod {
+                manifest: include_str!("../../horizon-coords-hud/horizon-mod.toml"),
+                icon: include_bytes!("../../horizon-coords-hud/icon.png"),
+                assets: &[(
+                    LANG,
+                    include_bytes!("../../horizon-coords-hud/assets/coords_hud/lang/en_us.json"),
+                )],
+            }],
+        )
+        .unwrap();
+        let package = &runtime.packages()[0];
+        assert_eq!(runtime.packages().len(), 1);
+        assert_eq!(package.manifest.version, "3.0.0");
+        assert!(package.embedded_icon().is_some());
+        assert!(package.read_content(&[]).unwrap().file(LANG).is_ok());
+
+        let home = Fixture::new("embedded");
+        let enabled = ["coords_hud".into(), "other".into()].into();
+        assert_eq!(runtime.content_packages(&home.0, &enabled, &[]).count(), 0);
+        for id in ["coords_hud", "other"] {
+            let path = home.0.join(crate::mod_list::DIR).join(id);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("horizon-mod.toml"),
+                format!("id='{id}'\nname='{id}'\nversion='1.0.0'\napi='0.2'\ncapabilities=['registries']\n")
+            ).unwrap();
+        }
+        let ids: Vec<_> = runtime
+            .content_packages(&home.0, &enabled, &[])
+            .map(|p| p.package.manifest.id)
+            .collect();
+        assert_eq!(ids, ["other"]);
+    }
 
     struct Fixture(PathBuf);
     impl Fixture {

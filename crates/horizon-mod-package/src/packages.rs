@@ -12,6 +12,20 @@ pub struct AdjacentManifest {
     pub manifest: Manifest,
     /// Whether the package carries an `icon.png`.
     pub has_icon: bool,
+    pub(crate) embedded: Option<crate::runtime::EmbeddedMod>,
+}
+
+impl AdjacentManifest {
+    pub fn embedded_icon(&self) -> Option<&'static [u8]> {
+        self.embedded.map(|package| package.icon)
+    }
+
+    pub fn read_content(&self, declared: &[String]) -> Result<crate::Content, String> {
+        match self.embedded {
+            Some(package) => crate::Content::embedded_assets(&self.manifest, package.assets),
+            None => crate::Content::read_declaring(&self.path, &self.manifest, declared),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -58,6 +72,7 @@ pub fn read_native(path: &Path) -> Result<AdjacentManifest, ReadError> {
         path: path.to_owned(),
         manifest: package.manifest,
         has_icon: package.icon.is_some(),
+        embedded: None,
     })
 }
 

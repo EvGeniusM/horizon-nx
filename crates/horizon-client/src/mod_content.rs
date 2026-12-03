@@ -3136,7 +3136,17 @@ fn load_layers<'a>(jar_store: &Path, mods: &'a [ContentMod]) -> Result<Vec<ModLa
             let source = m.content.source().to_owned();
             layers.push(ModLayer::new(
                 m.id.clone(),
-                if source.is_dir() {
+                if let Some(files) = m.content.embedded_files() {
+                    use horizon_assets::resource_source::{Resource, ResourceSource};
+                    crate::packs::Source::Opened(ResourceSource::indexed(
+                        files
+                            .iter()
+                            .map(|(name, bytes)| {
+                                ((*name).to_owned(), Resource::bytes(bytes.to_vec()))
+                            })
+                            .collect(),
+                    ))
+                } else if source.is_dir() {
                     crate::packs::Source::Dir(source)
                 } else {
                     // Exactly the entries the package's checks read.
@@ -3448,6 +3458,10 @@ fn stamp(
         let source = m.content.source();
         if m.content.files.is_empty() {
             // Declared in code only: nothing to read.
+        } else if let Some(files) = m.content.embedded_files() {
+            for (file, bytes) in files {
+                parts.push(format!("{file} sha256:{:x}", Sha256::digest(bytes)));
+            }
         } else if source.is_dir() {
             for file in &m.content.files {
                 parts.push(meta(&source.join(file))?);

@@ -2141,6 +2141,7 @@ dependencies = [
 name = "horizon-game"
 version = "0.1.0"
 dependencies = [
+ "horizon-coords-hud",
  "horizon-client",
  "horizon-core",
  "horizon-guest-stack",

@@ -852,6 +852,7 @@ enum Source {
     Zip(PathBuf),
     /// No files: content a native mod declares in code.
     Code,
+    Embedded(&'static [(&'static str, &'static [u8])]),
 }
 
 /// A mod's content: its files and declarations.
@@ -878,6 +879,7 @@ pub struct Content {
 /// Reads a mod's content files ([`Content::reader`]).
 pub enum FileReader<'a> {
     Dir(&'a Path),
+    Embedded(&'static [(&'static str, &'static [u8])]),
     #[cfg(not(target_arch = "wasm32"))]
     Zip(Box<zip::ZipArchive<std::fs::File>>),
 }
@@ -886,6 +888,13 @@ impl FileReader<'_> {
     pub fn read(&mut self, name: &str) -> Result<Vec<u8>, String> {
         check_path(name)?;
         let reader: Box<dyn Read + '_> = match self {
+            Self::Embedded(files) => {
+                let (_, bytes) = files
+                    .iter()
+                    .find(|(path, _)| *path == name)
+                    .ok_or_else(|| format!("{name}: embedded file not found"))?;
+                Box::new(*bytes)
+            }
             Self::Dir(root) => {
                 Box::new(std::fs::File::open(root.join(name)).map_err(|e| format!("{name}: {e}"))?)
             }
@@ -907,6 +916,7 @@ impl FileReader<'_> {
     pub fn path(&self, name: &str) -> Result<Option<std::path::PathBuf>, String> {
         check_path(name)?;
         let root = match self {
+            Self::Embedded(_) => return Ok(None),
             Self::Dir(root) => root,
             #[cfg(not(target_arch = "wasm32"))]
             Self::Zip(_) => return Ok(None),
@@ -1025,6 +1035,39 @@ impl Content {
         }
     }
 
+    pub fn embedded_assets(
+        manifest: &Manifest,
+        files: &'static [(&'static str, &'static [u8])],
+    ) -> Result<Self, String> {
+        let mut content = Self::declared(&manifest.id);
+        content.source = Source::Embedded(files);
+        let mut size = 0u64;
+        for &(name, bytes) in files {
+            check_path(name)?;
+            check_namespace(name, manifest)?;
+            if !name.starts_with("assets/") || bytes.len() as u64 > MAX_FILE {
+                return Err(format!("invalid embedded asset: {name}"));
+            }
+            size += bytes.len() as u64;
+            content.files.push(name.to_owned());
+        }
+        content.files.sort();
+        if files.len() > MAX_FILES
+            || size > MAX_TOTAL
+            || content.files.windows(2).any(|p| p[0] == p[1])
+        {
+            return Err(format!("invalid embedded assets for {}", manifest.id));
+        }
+        Ok(content)
+    }
+
+    pub fn embedded_files(&self) -> Option<&'static [(&'static str, &'static [u8])]> {
+        match self.source {
+            Source::Embedded(files) => Some(files),
+            _ => None,
+        }
+    }
+
     /// Adds blocks and items a native mod declares in code (`native_blocks`,
     /// `native_items`), checked as declaration files are: ids in any of this
     /// mod's owned namespaces (its id and manifest `namespaces`) and declared once
@@ -1106,7 +1149,7 @@ impl Content {
             Source::Dir(path) => path,
             #[cfg(not(target_arch = "wasm32"))]
             Source::Zip(path) => path,
-            Source::Code => Path::new(""),
+            Source::Code | Source::Embedded(_) => Path::new(""),
         }
     }
 
@@ -1834,6 +1877,7 @@ fn reader_of(source: &Source) -> Result<FileReader<'_>, String> {
         #[cfg(not(target_arch = "wasm32"))]
         Source::Zip(path) => FileReader::Zip(Box::new(open_zip(path)?)),
         Source::Code => FileReader::Dir(Path::new("")),
+        Source::Embedded(files) => FileReader::Embedded(files),
     })
 }
 

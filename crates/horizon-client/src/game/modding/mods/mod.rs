@@ -23,10 +23,17 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+type ContentRequest<'a> = (
+    &'a Path,
+    &'a horizon_mod_package::Manifest,
+    Vec<String>,
+    Option<&'a horizon_mod_package::packages::AdjacentManifest>,
+);
+
 /// Read filesystem-bound package declarations concurrently, retaining dependency order and
 /// keeping an individual package's refusal attached to that package.
 fn read_contents(
-    requests: &[(&Path, &horizon_mod_package::Manifest, Vec<String>)],
+    requests: &[ContentRequest<'_>],
 ) -> Vec<Result<horizon_mod_package::Content, String>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let next = AtomicUsize::new(0);
@@ -38,12 +45,16 @@ fn read_contents(
                     let mut done = Vec::new();
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some((path, manifest, declared)) = requests.get(index) else {
+                        let Some((path, manifest, declared, native)) = requests.get(index) else {
                             return done;
                         };
-                        let content =
-                            horizon_mod_package::Content::read_declaring(path, manifest, declared);
-                        if declared.is_empty()
+                        let content = if let Some(native) = native {
+                            native.read_content(declared)
+                        } else {
+                            horizon_mod_package::Content::read_declaring(path, manifest, declared)
+                        };
+                        if !path.as_os_str().is_empty()
+                            && declared.is_empty()
                             && let Ok(content) = &content
                         {
                             remember_verdict(path, content);
@@ -178,15 +189,16 @@ impl ModsState {
         game_dir: &std::path::Path,
         enabled: &std::collections::BTreeSet<String>,
     ) {
-        self.selected =
-            horizon_mod_package::selection::content_packages(game_dir, enabled, &self.dev)
-                .filter(|selected| {
-                    let id = &selected.package.manifest.id;
-                    // A refused wasm mod's content stays out with its code.
-                    !self.native.built().iter().any(|built| built.id == *id)
-                        && !crate::entry::code_startup_refused(id)
-                })
-                .collect();
+        self.selected = self
+            .native
+            .content_packages(game_dir, enabled, &self.dev)
+            .filter(|selected| {
+                let id = &selected.package.manifest.id;
+                // A refused wasm mod's content stays out with its code.
+                !self.native.built().iter().any(|built| built.id == *id)
+                    && !crate::entry::code_startup_refused(id)
+            })
+            .collect();
         self.refused = Default::default();
     }
 
@@ -734,16 +746,19 @@ pub(super) fn content_overlay(
         path: &'a std::path::Path,
         manifest: &'a horizon_mod_package::Manifest,
         content_only: bool,
+        native: Option<&'a horizon_mod_package::packages::AdjacentManifest>,
     }
     let native = sources.native.packages().iter().map(|p| PackageSource {
         path: &p.path,
         manifest: &p.manifest,
         content_only: false,
+        native: Some(p),
     });
     let content = sources.selected.iter().map(|p| PackageSource {
         path: &p.path,
         manifest: &p.package.manifest,
         content_only: true,
+        native: None,
     });
     let mut seen = std::collections::HashSet::new();
     let packages: Vec<_> = native
@@ -775,7 +790,7 @@ pub(super) fn content_overlay(
             let source = &packages[index];
             let declared =
                 super::native_content_items::owned_item_ids(source.manifest, native_items);
-            (source.path, source.manifest, declared)
+            (source.path, source.manifest, declared, source.native)
         })
         .collect();
     let read = read_contents(&requests);
@@ -3211,7 +3226,7 @@ mod concurrent_content_tests {
             .collect();
         let requests: Vec<_> = packages
             .iter()
-            .map(|(path, package)| (path.as_path(), &package.manifest, Vec::new()))
+            .map(|(path, package)| (path.as_path(), &package.manifest, Vec::new(), None))
             .collect();
         let read = read_contents(&requests);
         assert_eq!(read.len(), 12);

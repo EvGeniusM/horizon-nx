@@ -31,6 +31,18 @@ pub fn main() {
     let startup = horizon_client::entry::prepare();
     #[cfg(not(target_os = "horizon"))]
     std::hint::black_box(&horizon_mod_package::holder::CAPABILITY);
+    #[cfg(all(target_os = "horizon", feature = "switch-mods"))]
+    horizon_mod_host::main_with_embedded(
+        vec![horizon_coords_hud::entry()],
+        &[horizon_coords_hud::BUILT],
+        &[horizon_mod_package::runtime::EmbeddedMod {
+            manifest: horizon_coords_hud::MANIFEST,
+            icon: horizon_coords_hud::ICON,
+            assets: horizon_coords_hud::ASSETS,
+        }],
+        startup,
+    );
+    #[cfg(not(all(target_os = "horizon", feature = "switch-mods")))]
     horizon_mod_host::main_with(Vec::new(), &[], &[], startup);
 }
 

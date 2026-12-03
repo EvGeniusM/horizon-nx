@@ -10,6 +10,17 @@ use mod_api::{
 
 /// The mod's id: its settings folder.
 pub const ID: &str = "coords_hud";
+pub const BUILT: mod_api::__private::native::BuiltMod = mod_api::__private::native::BuiltMod {
+    id: ID,
+    version: env!("CARGO_PKG_VERSION"),
+    side: mod_api::Side::Client,
+};
+pub const MANIFEST: &str = include_str!("../horizon-mod.toml");
+pub const ICON: &[u8] = include_bytes!("../icon.png");
+pub const ASSETS: &[(&str, &[u8])] = &[(
+    "assets/coords_hud/lang/en_us.json",
+    include_bytes!("../assets/coords_hud/lang/en_us.json"),
+)];
 /// The WebAssembly mods' panel: translucent black, white text with a shadow.
 pub const BACKGROUND: u32 = 0x7800_0000;
 /// Opaque white (2.0.0's `0xFFFFFF`, in `argb` as the SDK takes it).

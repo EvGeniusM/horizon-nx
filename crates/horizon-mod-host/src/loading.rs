@@ -8,6 +8,27 @@ pub fn main_with(
     built: &'static [mod_api::__private::native::BuiltMod],
     startup: horizon_client::entry::Startup,
 ) {
+    start(mods, slots, built, None, startup);
+}
+
+pub fn main_with_embedded(
+    mods: Vec<mod_api::ModEntry>,
+    built: &'static [mod_api::__private::native::BuiltMod],
+    packages: &[horizon_mod_package::runtime::EmbeddedMod],
+    startup: horizon_client::entry::Startup,
+) {
+    let runtime = horizon_mod_package::runtime::Runtime::embedded(built, packages)
+        .expect("built-in mod packages must match their compiled inventory");
+    start(mods, &[], built, Some(runtime), startup);
+}
+
+fn start(
+    mods: Vec<mod_api::ModEntry>,
+    slots: &[crate::SlotListener],
+    built: &'static [mod_api::__private::native::BuiltMod],
+    embedded: Option<horizon_mod_package::runtime::Runtime>,
+    startup: horizon_client::entry::Startup,
+) {
     horizon_engine_slots::install_seal(mod_points::__private::seal)
         .expect("engine seal provider must be installed once before startup");
     // Platform instrumentation must precede registration and the first mod guard.
@@ -28,26 +49,7 @@ pub fn main_with(
         eprintln!("Horizon: {error}");
         std::process::exit(1);
     }
-    #[cfg(not(target_os = "horizon"))]
-    let exe = std::env::current_exe();
-    #[cfg(not(target_os = "horizon"))]
-    let native: Result<_, Box<dyn std::error::Error + Send + Sync>> = exe
-        .as_ref()
-        .map_err(|e| e.to_string().into())
-        .and_then(|exe| {
-            horizon_mod_package::runtime::Runtime::load(exe, built).map_err(Into::into)
-        });
-    #[cfg(not(target_os = "horizon"))]
-    let native = match native {
-        Ok(native) => native,
-        Err(error) => {
-            eprintln!("Horizon: {error}");
-            std::process::exit(1);
-        }
-    };
-    // The NRO contains no native code mods, and libnx cannot resolve current_exe().
-    #[cfg(target_os = "horizon")]
-    let native = horizon_mod_package::runtime::Runtime::default();
+    let native = embedded.unwrap_or_else(|| load_adjacent(built));
     mod_render::render::install();
     horizon_client::entry::start(
         native,
@@ -94,12 +96,13 @@ pub fn main_with(
             let code_ids: std::collections::HashSet<_> =
                 mods.iter().map(|entry| entry.fields().id).collect();
             let settings = horizon_mod_package::mod_list::ModList::load(&launch.context.game_dir);
-            let content: Vec<_> = horizon_mod_package::selection::content_packages(
-                &launch.context.game_dir,
-                &settings.enabled,
-                &launch.context.dev_mods,
-            )
-            .collect();
+            let content: Vec<_> = native
+                .content_packages(
+                    &launch.context.game_dir,
+                    &settings.enabled,
+                    &launch.context.dev_mods,
+                )
+                .collect();
             let manifests: Vec<_> = code_manifests
                 .iter()
                 .copied()
@@ -175,6 +178,30 @@ pub fn main_with(
         code_runtime(),
         startup,
     );
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn load_adjacent(
+    built: &'static [mod_api::__private::native::BuiltMod],
+) -> horizon_mod_package::runtime::Runtime {
+    let result = std::env::current_exe()
+        .map_err(|error| error.to_string())
+        .and_then(|exe| {
+            horizon_mod_package::runtime::Runtime::load(&exe, built)
+                .map_err(|error| error.to_string())
+        });
+    result.unwrap_or_else(|error| {
+        eprintln!("Horizon: {error}");
+        std::process::exit(1);
+    })
+}
+
+#[cfg(target_os = "horizon")]
+fn load_adjacent(
+    _: &'static [mod_api::__private::native::BuiltMod],
+) -> horizon_mod_package::runtime::Runtime {
+    // libnx cannot resolve current_exe().
+    horizon_mod_package::runtime::Runtime::default()
 }
 
 /// The Switch's stand-in for the wasm runtime's load result: no manifests.
