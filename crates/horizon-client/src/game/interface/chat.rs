@@ -152,6 +152,16 @@ fn with_studio_commands(base: &Dispatcher) -> Dispatcher {
     d
 }
 
+/// A client's bare command can be executable alongside a server command's
+/// arguments at the same root. Keep the server nodes and their completions.
+fn add_bare_local_commands(tree: &mut Dispatcher, names: &[&str]) {
+    for name in names {
+        let root = tree.find(name).unwrap_or_else(|| tree.literal(0, name));
+        tree.executes(root, MOD_COMMAND);
+        tree.requires_execution(root, 0);
+    }
+}
+
 impl Game<'_> {
     pub(super) fn refresh_client_chat_tree(&mut self) {
         if let Some(remote) = &mut self.remote {
@@ -188,6 +198,13 @@ impl Game<'_> {
             }
             keep
         });
+        use horizon_client::gamepad::{COORDS_MOD, COORDS_TOGGLE_COMMAND, COORDS_WHERE_COMMAND};
+        let coords =
+            self.mods.native.is_embedded(COORDS_MOD) && self.mods.code_owner_enabled(COORDS_MOD);
+        let coords_commands = [COORDS_TOGGLE_COMMAND, COORDS_WHERE_COMMAND];
+        if coords {
+            commands.retain(|command| !coords_commands.contains(&command.usage.as_str()));
+        }
         let arguments = super::native_server::command_arguments();
         let (tree, _, problems) = super::native_server::command_tree(
             &commands,
@@ -204,6 +221,9 @@ impl Game<'_> {
             horizon_client::command::MOD_COMMAND,
             &arguments,
         );
+        if coords {
+            add_bare_local_commands(&mut tree_with_mods, &coords_commands);
+        }
         with_studio_commands(&with_native_commands(&tree_with_mods, &["studio"])).with_profiler()
     }
 }
@@ -2801,6 +2821,31 @@ mod tests {
             let offered = tree.client_suggestions(&parse, 3, &reg).1;
             assert!(offered.iter().any(|s| s.text == "studio"));
         });
+    }
+
+    #[test]
+    fn bare_coords_command_keeps_the_server_arguments() {
+        let reg = Registries::default();
+        let mut tree = Dispatcher::new();
+        let where_ = tree.literal(0, "where");
+        let target = tree.argument(where_, "target", ArgType::Word);
+        tree.executes(target, "server_where");
+        assert!(tree.parse("where", &reg).executable().is_err());
+
+        add_bare_local_commands(&mut tree, &["where", "coords"]);
+        assert_eq!(
+            tree.parse("where", &reg).executable().unwrap().1,
+            MOD_COMMAND
+        );
+        assert_eq!(
+            tree.parse("where Steve", &reg).executable().unwrap().1,
+            "server_where"
+        );
+        assert_eq!(
+            tree.parse("coords", &reg).executable().unwrap().1,
+            MOD_COMMAND
+        );
+        assert!(tree.parse("coords status", &reg).executable().is_err());
     }
 
     /// A native mod's command is in the tree the chat box uses (arismoko/horizon#456): known

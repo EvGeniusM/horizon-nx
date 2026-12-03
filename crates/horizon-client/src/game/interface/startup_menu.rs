@@ -4,6 +4,7 @@
 use super::event_loop::EventLoopCtl;
 use super::key_focus::{self, Act};
 use super::*;
+use horizon_assets::resource_source::{ResourceRoot, ResourceSource};
 use horizon_client::{
     clipboard::{self, AppendSelection, SystemClipboard},
     gamepad::{self, Button},
@@ -20,6 +21,7 @@ pub(super) struct StartupMenu {
     /// The credits from Credits & Attribution, and their last frame.
     win: Option<(horizon_client::win_screen::WinScreen, Instant)>,
     root: PathBuf,
+    source: ResourceSource,
     cursor: (f32, f32),
     pointer: (f64, f64),
     modifiers: ModifiersState,
@@ -99,9 +101,10 @@ impl StartupMenu {
         };
         let mut menu = Self {
             pending,
+            root: options.resources.clone(),
+            source: ResourceSource::directory(options.resources.clone()),
             ..Default::default()
         };
-        menu.root = options.resources.clone();
         if let Some(error) = pack_error {
             menu.options.open_at(false, Page::Packs);
             menu.options.resource_error = Some(error.to_owned());
@@ -112,21 +115,15 @@ impl StartupMenu {
 
     pub(super) fn set_root(
         &mut self,
-        root: PathBuf,
+        root: ResourceRoot,
         settings: &Settings,
         additional_data: Arc<[Arc<horizon_client::datapack::DataPack>]>,
         splashes: &str,
     ) {
-        horizon_client::ui::load_metadata(
-            &horizon_assets::resource_source::ResourceSource::directory(root.to_path_buf()),
-        );
-        horizon_client::lang::set(horizon_client::lang::Language::load(
-            &[&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )],
-            &settings.language,
-        ));
-        self.root = root;
+        self.source = root.source().clone();
+        self.root = root.prepared().to_path_buf();
+        horizon_client::ui::load_metadata(&self.source);
+        horizon_client::lang::set(self.language(&settings.language));
         if self.title.is_none() {
             let mut title = Title::new(
                 std::env::current_dir().unwrap_or_default().join("saves"),
@@ -144,6 +141,10 @@ impl StartupMenu {
         if let Some(title) = &mut self.title {
             title.set_additional_data_packs(additional_data);
         }
+    }
+
+    fn language(&self, code: &str) -> horizon_client::lang::Language {
+        horizon_client::lang::Language::load(&[&self.source], code)
     }
 
     pub(super) fn handoff(&mut self, game: &mut Game<'_>) {
@@ -921,7 +922,7 @@ pub(super) fn spawn_loader(
                         load_role,
                         &progress,
                         &mut |gui, root| {
-                            let _ = sender.send(LoaderMsg::Ui(gui, root.to_path_buf()));
+                            let _ = sender.send(LoaderMsg::Ui(gui, root.clone()));
                         },
                     )
                 })
@@ -1063,9 +1064,7 @@ impl Loading {
 
     fn open_menu_options(&mut self, page: Page) {
         self.menu.options.open_at(false, page);
-        self.menu.options.languages = horizon_client::lang::available(&[
-            &horizon_assets::resource_source::ResourceSource::directory(self.menu.root.clone()),
-        ]);
+        self.menu.options.languages = horizon_client::lang::available(&[&self.menu.source]);
         self.refresh_menu_pack_infos();
         self.menu.options.pack_selection = self.settings.resource_packs.clone();
         self.menu.options.pack_screen = None;
@@ -1102,12 +1101,7 @@ impl Loading {
                     self.save_menu_settings();
                 }
                 Event::Language(code) => {
-                    horizon_client::lang::set(horizon_client::lang::Language::load(
-                        &[&horizon_assets::resource_source::ResourceSource::directory(
-                            self.menu.root.clone(),
-                        )],
-                        &code,
-                    ));
+                    horizon_client::lang::set(self.menu.language(&code));
                     self.save_menu_settings();
                 }
                 Event::Packs(_) => {
@@ -1376,7 +1370,7 @@ impl Loading {
                     .options
                     .as_ref()
                     .map(|options| options.mods.native.as_ref());
-                list_menu_mods(&mut self.settings.mods, native);
+                list_menu_mods(&mut self.settings.mods, native, &Game::game_dir());
                 self.open_menu_options(Page::Mods);
             }
             Action::OpenUri(uri) => super::packs::open_uri(&uri),
@@ -2059,11 +2053,26 @@ impl Loading {
     }
 }
 
-/// The Mods screen before a game exists lists the installed packages as `Game::start_mods`
-/// does, without what loading finds out (refusals, the native mods built in).
+/// Make installed embedded mods visible from the first title screen.
+pub(super) fn prime_mods(
+    mods: &mut horizon_client::mod_list::ModList,
+    native: &horizon_mod_package::runtime::Runtime,
+    game_dir: &std::path::Path,
+) {
+    if native
+        .packages()
+        .iter()
+        .any(|package| package.embedded_icon().is_some())
+    {
+        list_menu_mods(mods, Some(native), game_dir);
+    }
+}
+
+/// List installed packages before the game has loaded their contents.
 fn list_menu_mods(
     mods: &mut horizon_client::mod_list::ModList,
     native: Option<&horizon_mod_package::runtime::Runtime>,
+    game_dir: &std::path::Path,
 ) {
     use horizon_client::mod_list::{DIR, Installed, ModInfo};
     mods.installed.clear();
@@ -2089,7 +2098,7 @@ fn list_menu_mods(
             }),
         });
     }
-    for path in horizon_mod_package::find(&Game::game_dir().join(DIR)) {
+    for path in horizon_mod_package::find(&game_dir.join(DIR)) {
         let Ok(package) = horizon_mod_package::Package::read(&path) else {
             continue;
         };
@@ -2113,6 +2122,33 @@ fn list_menu_mods(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enabled_embedded_mod_actions_are_available_when_title_options_open() {
+        use horizon_mod_package::runtime::{EmbeddedMod, Runtime};
+        let runtime = Runtime::embedded(
+            &[mod_api::__private::native::BuiltMod {
+                id: "coords_hud",
+                version: "3.0.0",
+                side: mod_api::Side::Client,
+            }],
+            &[EmbeddedMod {
+                manifest: include_str!("../../../../horizon-coords-hud/horizon-mod.toml"),
+                icon: include_bytes!("../../../../horizon-coords-hud/icon.png"),
+                assets: &[],
+            }],
+        )
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut settings = Settings::default();
+        settings.mods.enabled.insert("coords_hud".to_owned());
+        prime_mods(&mut settings.mods, &runtime, home.path());
+        assert_eq!(settings.mods.installed.len(), 1);
+
+        assert!(settings.coords_actions_enabled());
+        settings.mods.disabled.insert("coords_hud".to_owned());
+        assert!(!settings.coords_actions_enabled());
+    }
 
     #[test]
     fn a_server_joined_at_start_is_kept_in_the_server_list() {
@@ -2416,9 +2452,20 @@ mod tests {
         let (published, published_rx) = std::sync::mpsc::channel();
         let worker_root = root.clone();
         let worker = std::thread::spawn(move || {
-            sender
-                .send(LoaderMsg::Ui(gui(&worker_root), worker_root))
-                .unwrap();
+            let lang = ResourceSource::indexed(
+                [(
+                    "assets/coords_hud/lang/en_us.json".to_owned(),
+                    horizon_assets::resource_source::Resource::bytes(
+                        include_bytes!(
+                            "../../../../horizon-coords-hud/assets/coords_hud/lang/en_us.json"
+                        )
+                        .to_vec(),
+                    ),
+                )]
+                .into(),
+            );
+            let root = ResourceRoot::new(worker_root.clone(), worker_root.clone(), lang);
+            sender.send(LoaderMsg::Ui(gui(&worker_root), root)).unwrap();
             published.send(()).unwrap();
             wait.recv().unwrap();
             sender
@@ -2428,6 +2475,13 @@ mod tests {
         published_rx.recv().unwrap();
         let mut loading = loading(receiver);
         loading.poll_menu_resources().unwrap();
+        assert_eq!(
+            loading
+                .menu
+                .language("en_us")
+                .get("coords_hud.setting.shown"),
+            Some("Shown")
+        );
         assert!(loading.gui.is_some());
         assert!(loading.loaded.is_none());
         assert!(!worker.is_finished());
@@ -2442,7 +2496,7 @@ mod tests {
             options: Default::default(),
         };
         title.type_text("My world");
-        loading.set_ui(gui(&root), root);
+        loading.set_ui(gui(&root), ResourceRoot::directory(root));
         let action = loading.menu.title.as_ref().unwrap().create_action();
         loading.menu.queue_entry(action, "Player".into());
         assert!(

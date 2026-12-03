@@ -46,7 +46,7 @@ impl WorldToast {
                     ),
                     Event::Failed { reason } => (
                         lang::get_or("horizon.update.failed", "Update failed"),
-                        (*reason).to_owned(),
+                        lang::get_or(reason, reason),
                     ),
                     Event::Updated { version } => (
                         lang::get_or("horizon.update.updated", "Horizon updated"),

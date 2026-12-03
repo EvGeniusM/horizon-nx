@@ -165,6 +165,7 @@ impl ModsState {
             .native
             .packages()
             .iter()
+            .filter(|package| !embedded_client_assets(package))
             .map(|package| (&package.manifest, true));
         let selected = self.selected.iter().map(|selected| {
             (
@@ -696,6 +697,12 @@ pub(super) struct ContentOverlay {
     pub(super) content_mods: Vec<horizon_client::save::level_mods::ModRecord>,
 }
 
+fn embedded_client_assets(package: &horizon_mod_package::packages::AdjacentManifest) -> bool {
+    package.embedded_icon().is_some()
+        && package.manifest.side == horizon_mod_package::manifest::Side::Client
+        && package.manifest.jar.is_empty()
+}
+
 /// Builds the content overlay: every enabled or dev content mod's files
 /// merged over `root`. Registration of what the mods declare is
 /// [`content_root`]'s step.
@@ -730,6 +737,7 @@ pub(super) fn content_overlay(
 
     let mut known = None;
     let mut mods: Vec<ContentMod> = Vec::new();
+    let mut passive_assets = Vec::new();
     let mut content_mods = Vec::new();
     let announce = !horizon_protocol::mod_list::is_set();
     let mut announced: Vec<_> = if announce {
@@ -807,6 +815,16 @@ pub(super) fn content_overlay(
         // What every client must have refuses a server package outright, code or content alone.
         if let Some(e) = content.server_only_refusal(m) {
             return Err(e.into());
+        }
+        // Presentation resources are available even while their hooks are off.
+        // Leave them out of the prepared world tree so these files can be read in memory.
+        if source.native.is_some_and(embedded_client_assets) {
+            passive_assets.push(ContentMod {
+                id: m.id.clone(),
+                content,
+                jars: Vec::new(),
+            });
+            continue;
         }
         let known = match &mut known {
             Some(types) => types,
@@ -907,7 +925,13 @@ pub(super) fn content_overlay(
     let prepared = super::load_conditions::content_root_with_conditions(
         root, jar_store, &mods, &cache, &inventory, sources,
     )?;
-    let root = mod_content::resolved_resources(root, prepared, jar_store, &mods, cache)?;
+    let root = mod_content::resolved_resources(
+        root,
+        prepared,
+        jar_store,
+        mods.iter().chain(&passive_assets),
+        cache,
+    )?;
     let _ = sources.content_base.set(original_base);
     *sources.load_notices.lock().unwrap() = resolved.warnings;
     Ok(ContentOverlay {
@@ -917,6 +941,39 @@ pub(super) fn content_overlay(
         announce,
         content_mods,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_client_language_keeps_the_prepared_world_path() {
+    use horizon_mod_package::runtime::{EmbeddedMod, Runtime};
+    const LANG: &str = "assets/coords_hud/lang/en_us.json";
+    const TEXT: &[u8] = br#"{"coords_hud.setting.shown":"Shown"}"#;
+    let native = Runtime::embedded(
+        &[mod_api::__private::native::BuiltMod {
+            id: "coords_hud",
+            version: "3.0.0",
+            side: mod_api::Side::Client,
+        }],
+        &[EmbeddedMod {
+            manifest: include_str!("../../../../../horizon-coords-hud/horizon-mod.toml"),
+            icon: include_bytes!("../../../../../horizon-coords-hud/icon.png"),
+            assets: &[(LANG, TEXT)],
+        }],
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut sources = ModsState {
+        native: Arc::new(native),
+        ..Default::default()
+    };
+    for disabled in [Default::default(), ["coords_hud".into()].into()] {
+        sources.capture_code_switches(&disabled);
+        let overlay = content_overlay(home.path(), &sources, home.path()).unwrap();
+        assert_eq!(overlay.root.prepared(), home.path());
+        assert_eq!(overlay.root.source().read(LANG).unwrap(), TEXT);
+        assert!(overlay.mods.is_empty());
+    }
 }
 
 pub(in crate::game) fn resolve_particle_providers(

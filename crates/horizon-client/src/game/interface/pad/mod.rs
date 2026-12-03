@@ -765,9 +765,9 @@ impl Game<'_> {
                 }
                 Ok(())
             }
-            Route::CoordsHud => {
+            Route::CoordsHud(command) => {
                 if down && self.pad_coords_enabled() {
-                    self.client_mod_command(action);
+                    self.client_mod_command(command);
                 }
                 Ok(())
             }

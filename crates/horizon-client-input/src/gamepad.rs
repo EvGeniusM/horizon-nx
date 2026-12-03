@@ -269,6 +269,8 @@ const OPENER_LAYOUT: u32 = 2;
 pub const COORDS_MOD: &str = "coords_hud";
 pub const COORDS_TOGGLE: &str = crate::actions::Action::CoordsToggle.name();
 pub const COORDS_WHERE: &str = crate::actions::Action::CoordsWhere.name();
+pub const COORDS_TOGGLE_COMMAND: &str = "coords";
+pub const COORDS_WHERE_COMMAND: &str = "where";
 
 /// Is this a binding supplied by the optional Coordinates HUD mod?
 pub fn coords_action(action: &str) -> bool {
@@ -333,7 +335,7 @@ pub enum Route {
     Fullscreen,
     /// F3's debug screen, shown or hidden as F3 alone does.
     DebugOverlay,
-    CoordsHud,
+    CoordsHud(&'static str),
     /// Does nothing by itself: what reads it asks whether the button is held
     /// (`Minecraft.handleKeybinds`' toolbar keys, held with a hotbar key).
     Held,
@@ -352,7 +354,8 @@ pub fn route(action: &str) -> Option<Route> {
         "key.smoothCamera" => Some(Route::SmoothCamera),
         "key.fullscreen" => Some(Route::Fullscreen),
         "key.debug.overlay" => Some(Route::DebugOverlay),
-        COORDS_TOGGLE | COORDS_WHERE => Some(Route::CoordsHud),
+        COORDS_TOGGLE => Some(Route::CoordsHud(COORDS_TOGGLE_COMMAND)),
+        COORDS_WHERE => Some(Route::CoordsHud(COORDS_WHERE_COMMAND)),
         "key.saveToolbarActivator" | "key.loadToolbarActivator" => Some(Route::Held),
         _ => {
             let default = crate::keybinds::KeyBinds::default_of(action);

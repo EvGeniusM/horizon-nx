@@ -97,8 +97,9 @@ pub fn size(width: f32, lines: usize) -> [f32; 2] {
 }
 
 fn own_command(command: &str) -> Option<(&'static str, Action)> {
-    let name = command.split(' ').next().unwrap_or("");
-    COMMANDS.into_iter().find(|(command, _)| *command == name)
+    COMMANDS
+        .into_iter()
+        .find(|(name, _)| *name == command.trim())
 }
 
 fn player(host: &dyn ClientHost) -> Option<mod_api::EntityRef> {
@@ -158,12 +159,7 @@ impl Hooks for CoordsHud {
 
     /// `/where` puts the position in chat; `/coords` hides or shows the box, and keeps it.
     fn command(&self, host: &mut dyn ClientHost, event: &mut CommandEvent<'_>) -> Flow {
-        let action = match event.command {
-            TOGGLE_ID => Some(Action::Toggle),
-            WHERE_ID => Some(Action::Where),
-            command => own_command(command).map(|(_, action)| action),
-        };
-        let Some(action) = action else {
+        let Some((_, action)) = own_command(event.command) else {
             return Flow::Continue;
         };
         if !host.on(ID) {
@@ -383,25 +379,20 @@ mod tests {
     }
 
     #[test]
-    fn binding_ids_and_chat_commands_use_the_same_actions() {
+    fn chat_leaves_commands_with_arguments_and_binding_ids_available_to_the_server() {
         let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
-        for (command, binding) in [("coords", TOGGLE_ID), ("where", WHERE_ID)] {
-            let play = |id| {
-                let mut host = TestHost {
-                    position: Some([12.5, 70.2, -3.25]),
-                    ..Default::default()
-                };
-                let flow = CoordsHud.command(
-                    &mut host,
-                    &mut CommandEvent {
-                        command: id,
-                        cancelled: false,
-                    },
-                );
-                assert!(matches!(flow, Flow::Cancel));
-                (host.shown.get(), host.chat)
-            };
-            assert_eq!(play(command), play(binding));
+        for command in ["where Steve", "coords status", TOGGLE_ID, WHERE_ID] {
+            let mut host = TestHost::default();
+            let flow = CoordsHud.command(
+                &mut host,
+                &mut CommandEvent {
+                    command,
+                    cancelled: false,
+                },
+            );
+            assert!(matches!(flow, Flow::Continue), "{command}");
+            assert!(host.chat.is_empty());
+            assert!(host.shown.get().is_none());
         }
     }
 
@@ -549,10 +540,7 @@ mod tests {
     fn only_its_own_commands_are_taken() {
         assert_eq!(own_command("where").map(|(name, _)| name), Some("where"));
         assert_eq!(own_command("coords").map(|(name, _)| name), Some("coords"));
-        assert_eq!(
-            own_command("where now").map(|(name, _)| name),
-            Some("where")
-        );
+        assert_eq!(own_command("where now").map(|(name, _)| name), None);
         assert_eq!(own_command("coordsx").map(|(name, _)| name), None);
         assert_eq!(own_command("tp 0 0 0").map(|(name, _)| name), None);
         assert_eq!(own_command("").map(|(name, _)| name), None);

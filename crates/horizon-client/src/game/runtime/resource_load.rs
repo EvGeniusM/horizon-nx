@@ -555,7 +555,7 @@ pub(super) fn load_resources(
     menu: bool,
     role: impl Into<mods::LoadRole>,
     progress: &Progress,
-    publish: &mut dyn FnMut(UiResources, &std::path::Path),
+    publish: &mut dyn FnMut(UiResources, &horizon_assets::resource_source::ResourceRoot),
 ) -> Result<Loaded> {
     let load_role: mods::LoadRole = role.into();
     let role = load_role.execution;
@@ -611,7 +611,7 @@ pub(super) fn load_resources(
     // On Switch, finish and publish the menu before core-table work contends for the
     // same CPU and SD card. Core can still parallelize its own steps afterward.
     let core_alongside = parallel && !cfg!(target_os = "horizon");
-    let mut offer = |ui: UiResources, root: &std::path::Path| {
+    let mut offer = |ui: UiResources, root: &horizon_assets::resource_source::ResourceRoot| {
         if menu {
             log::info!(
                 "Horizon: UI bundle ready after {} ms",
@@ -642,7 +642,7 @@ pub(super) fn load_resources(
                     )
                 })
             });
-            let ui = load_ui(resolved.source()).map(|ui| offer(ui, &root));
+            let ui = load_ui(resolved.source()).map(|ui| offer(ui, &resolved));
             (ui, core.join())
         });
         let failure = match (ui, core) {

@@ -13,6 +13,10 @@ version=${HORIZON_SWITCH_VERSION:-}
 case "$version" in
     *[!0-9.M]*) printf 'error: invalid Switch release version\n' >&2; exit 2 ;;
 esac
+if [ "${#version}" -gt 15 ]; then
+    printf 'error: Switch release version does not fit in the NACP\n' >&2
+    exit 2
+fi
 if [ -n "$version" ]; then
     if [ "$version" != "${HX_NACP_VERSION:-$version}" ] ||
         ! printf '%s\n' "$version" | LC_ALL=C grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)M?$'; then

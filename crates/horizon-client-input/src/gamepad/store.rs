@@ -122,8 +122,11 @@ mod tests {
 
     #[test]
     fn coords_actions_survive_the_store_without_changing_old_pages() {
-        use super::super::{Button, COORDS_TOGGLE, COORDS_WHERE};
+        use super::super::{Button, COORDS_TOGGLE, COORDS_WHERE, Route, route};
         use crate::radial::{RadialAction, Slot};
+
+        assert_eq!(route(COORDS_TOGGLE), Some(Route::CoordsHud("coords")));
+        assert_eq!(route(COORDS_WHERE), Some(Route::CoordsHud("where")));
         let dir = scratch("coords");
         fs::write(
             dir.join(FILE),

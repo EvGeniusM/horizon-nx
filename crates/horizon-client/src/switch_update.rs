@@ -13,7 +13,7 @@
 //! Switch nothing here starts: the desktop game has the launcher.
 use std::{
     collections::VecDeque,
-    io::{Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -549,6 +549,12 @@ fn download_and_replace(release: &Release, nro: &Path, new: &Path) -> Result<(),
             detail: new.display().to_string(),
         });
     }
+    if release.version.channel == Channel::Modded {
+        std::fs::File::open(new)
+            .and_then(|file| check_nacp_version(file, release.version))
+            .map_err(|error| error.to_string())
+            .map_err(failure("horizon.update.invalid_nacp_version"))?;
+    }
     replace(nro, new).map_err(failure("the SD card can't be written"))
 }
 
@@ -603,6 +609,51 @@ fn is_nro(path: &Path) -> bool {
         .is_ok_and(|()| &head[0x10..] == b"NRO0")
 }
 
+/// Read the version from the downloaded NRO's embedded NACP. The ASET offsets
+/// are relative to the end of the executable image (libnx NroAssetHeader).
+fn check_nacp_version(mut file: impl Read + Seek, expected: Version) -> io::Result<()> {
+    const VERSION_OFFSET: u64 = 0x3060;
+    const VERSION_SIZE: usize = 0x10;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid NRO asset or NACP header");
+
+    let length = file.seek(SeekFrom::End(0))?;
+    let mut image_size = [0; 4];
+    file.seek(SeekFrom::Start(0x18))?;
+    file.read_exact(&mut image_size)?;
+    let assets = u64::from(u32::from_le_bytes(image_size));
+    if assets < 0x80 {
+        return Err(invalid());
+    }
+
+    let mut header = [0; 0x38];
+    file.seek(SeekFrom::Start(assets))?;
+    file.read_exact(&mut header)?;
+    if &header[..4] != b"ASET" || header[4..8] != [0; 4] {
+        return Err(invalid());
+    }
+    let offset = u64::from_le_bytes(header[0x18..0x20].try_into().unwrap());
+    let size = u64::from_le_bytes(header[0x20..0x28].try_into().unwrap());
+    if offset < header.len() as u64 || size < VERSION_OFFSET + VERSION_SIZE as u64 {
+        return Err(invalid());
+    }
+    let start = assets.checked_add(offset).ok_or_else(invalid)?;
+    if start.checked_add(size).is_none_or(|end| end > length) {
+        return Err(invalid());
+    }
+
+    let mut display = [0; VERSION_SIZE];
+    file.seek(SeekFrom::Start(start + VERSION_OFFSET))?;
+    file.read_exact(&mut display)?;
+    let version = display.split(|byte| *byte == 0).next().unwrap();
+    if version != expected.to_string().as_bytes() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("NACP version {:?} does not match {expected}", String::from_utf8_lossy(version)),
+        ));
+    }
+    Ok(())
+}
+
 /// Puts `new` in place of `nro`, keeping `nro` as `<nro>.old` (one step back, by renaming it
 /// back). If `new` can't take its place, `nro` goes back.
 fn replace(nro: &Path, new: &Path) -> Result<(), String> {
@@ -651,6 +702,27 @@ mod tests {
             .iter()
             .map(|r| r.version.to_string())
             .collect()
+    }
+
+    #[test]
+    fn modded_download_requires_the_matching_nacp_version() {
+        let version = Version::parse("0.3.6M").unwrap();
+        let image_size = 0x100;
+        let nacp = image_size + 0x38;
+        let mut bytes = vec![0; nacp + 0x4000];
+        bytes[0x10..0x14].copy_from_slice(b"NRO0");
+        bytes[0x18..0x1c].copy_from_slice(&(image_size as u32).to_le_bytes());
+        bytes[image_size..image_size + 4].copy_from_slice(b"ASET");
+        bytes[image_size + 0x18..image_size + 0x20].copy_from_slice(&0x38u64.to_le_bytes());
+        bytes[image_size + 0x20..image_size + 0x28].copy_from_slice(&0x4000u64.to_le_bytes());
+        let display = nacp + 0x3060;
+        bytes[display..display + 5].copy_from_slice(b"0.3.6");
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        assert!(verify(&digest, &digest, None).is_ok());
+        assert!(check_nacp_version(std::io::Cursor::new(&bytes), version).is_err());
+        bytes[display + 5] = b'M';
+        assert!(check_nacp_version(std::io::Cursor::new(&bytes), version).is_ok());
+        assert!(check_nacp_version(std::io::Cursor::new(&bytes[..display + 3]), version).is_err());
     }
 
     #[test]

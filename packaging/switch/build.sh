@@ -53,6 +53,10 @@ version=${HORIZON_SWITCH_VERSION:-}
 case "$version" in
     *[!0-9.M]*) printf 'error: invalid Switch release version\n' >&2; exit 2 ;;
 esac
+if [ "${#version}" -gt 15 ]; then
+    printf 'error: Switch release version does not fit in the NACP\n' >&2
+    exit 2
+fi
 case ",$(printf %s "$features" | tr '[:space:]' ',')," in
     *,switch-mods,*|*,horizon-game/switch-mods,*) required_suffix=M ;;
     *) required_suffix= ;;

@@ -319,6 +319,7 @@ pub(super) fn start_game<'a>(
         Some(settings) => settings,
         None => Settings::load(&Game::options_path()),
     };
+    options.mods.native.apply_mod_defaults(&mut settings.mods);
     if let Some(d) = options.distance_override {
         settings.render_distance = d;
     }

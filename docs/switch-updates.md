@@ -57,7 +57,7 @@ older NRO is kept.
   checks out. If it doesn't, the next highest is tried.
 - **`release.json`** must match its release exactly:
   `{"schema":2,"target":"switch","repository":"JohnUzoka/horizon-nx","version":"0.1.0","tag":"v0.1.0","revision":"<40 lowercase hex digits>"}`.
-  A modded manifest uses the fork repository and preserves M in both the version and tag.
+  A modded manifest uses the fork repository and preserves M in both the version and tag.\n  Before installation, a modded build compares the version inside the downloaded NRO with the release.
   The revision is the commit the NRO was built from.
 - **`horizon.nro.sha256`** is `sha256sum`'s line: 64 hex digits, then `horizon.nro`.
 - **Download.** The NRO must:

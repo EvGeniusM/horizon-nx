@@ -188,7 +188,7 @@ pub(super) struct Loaded {
 /// What the background loader publishes: the menu bundle as soon as it is
 /// ready, then the core bundle with a handle to the rest worker.
 pub(super) enum LoaderMsg {
-    Ui(UiResources, PathBuf),
+    Ui(UiResources, horizon_assets::resource_source::ResourceRoot),
     Done(std::result::Result<Loaded, String>),
 }
 
@@ -260,11 +260,12 @@ pub(super) fn write_report(game: &Game<'_>) -> Result<()> {
 /// the loading screen, then swap in the game on the main thread.
 pub(super) fn run_loading(
     options: Options,
-    settings: Settings,
+    mut settings: Settings,
     vanilla_root: PathBuf,
     pack_error: Option<String>,
     started: Instant,
 ) -> Result<()> {
+    startup_menu::prime_mods(&mut settings.mods, &options.mods.native, &Game::game_dir());
     let progress = Progress::new();
     let (receiver, loader) = startup_menu::spawn_loader(
         &options,

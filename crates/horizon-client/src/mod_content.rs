@@ -3116,9 +3116,13 @@ struct ModLayers<'a> {
 }
 
 /// Open every input before writing any decoded output.
-fn load_layers<'a>(jar_store: &Path, mods: &'a [ContentMod]) -> Result<Vec<ModLayers<'a>>> {
-    let requirements =
-        collect_jar_requirements(mods.iter().map(|m| (m.id.as_str(), m.jars.as_slice())))?;
+fn load_layers<'a>(
+    jar_store: &Path,
+    mods: impl IntoIterator<Item = &'a ContentMod> + Clone,
+) -> Result<Vec<ModLayers<'a>>> {
+    let requirements = collect_jar_requirements(
+        mods.clone().into_iter().map(|m| (m.id.as_str(), m.jars.as_slice())),
+    )?;
     if let Some(missing) = missing_jars(jar_store, &requirements)?.into_iter().next() {
         return Err(missing.into());
     }
@@ -3190,11 +3194,11 @@ const GENERATED_FILES: &str = "horizon-generated-content-files.json";
 
 /// Open the passive layers for one load. Assets and data retain the same jar
 /// readers; only files the table builder generated override the raw data.
-pub fn resolved_resources(
+pub fn resolved_resources<'a>(
     base: &Path,
     prepared: PathBuf,
     jar_store: &Path,
-    mods: &[ContentMod],
+    mods: impl IntoIterator<Item = &'a ContentMod> + Clone,
     cache: PathBuf,
 ) -> Result<horizon_assets::resource_source::ResourceRoot> {
     use horizon_assets::resource_source::{Resource, ResourceRoot, ResourceSource};
