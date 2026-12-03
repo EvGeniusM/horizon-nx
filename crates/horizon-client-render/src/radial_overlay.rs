@@ -87,6 +87,8 @@ pub fn icon(action: RadialAction) -> Icon {
         // Vanilla's own info mark, as on its dialogs.
         RadialAction::QuickActions => Icon::Sprite("icon/info"),
         RadialAction::DebugOverlay => Icon::Item("minecraft:debug_stick"),
+        RadialAction::CoordsToggle => Icon::Item("minecraft:compass"),
+        RadialAction::CoordsWhere => Icon::Item("minecraft:paper"),
     }
 }
 

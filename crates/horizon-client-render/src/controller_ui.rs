@@ -581,7 +581,7 @@ impl Screen for ControllerScreen {
     }
     /// The rows read the controller settings and the game's context.
     fn stamp(&self, s: &Settings) -> u64 {
-        shell::stamp_of(&(&s.controller, &self.context))
+        shell::stamp_of(&(&s.controller, &self.context, s.coords_actions_enabled()))
     }
     fn sheets(&self, s: &Settings) -> Vec<Sheet<Page, Item>> {
         let sheet = |(page, groups): (Page, Vec<(&'static str, Vec<Setting>)>)| Sheet {
@@ -595,6 +595,10 @@ impl Screen for ControllerScreen {
                     name,
                     rows: settings
                         .into_iter()
+                        .filter(|setting| {
+                            !matches!(setting.item, Item::Bind(action)
+                            if gamepad::coords_action(action) && !s.coords_actions_enabled())
+                        })
                         .map(|setting| row(setting, s, &self.context))
                         .collect(),
                 })
@@ -751,6 +755,8 @@ mod tests {
     #[test]
     fn tab_reaches_every_setting_on_every_page() {
         let mut s = Settings::default();
+        let id = gamepad::COORDS_MOD;
+        s.mods.info.entry(id.into()).or_default().built_in = true;
         for (page, groups) in rows() {
             let mut ui = ui(page);
             let want: Vec<Item> = groups

@@ -765,6 +765,12 @@ impl Game<'_> {
                 }
                 Ok(())
             }
+            Route::CoordsHud => {
+                if down && self.pad_coords_enabled() {
+                    self.client_mod_command(action);
+                }
+                Ok(())
+            }
             Route::Held => Ok(()),
             Route::Mouse(button) => {
                 let playing = self.title.is_none() && self.screen == Screen::Playing;

@@ -266,9 +266,16 @@ const BIND_LAYOUT: u32 = 2;
 /// The layout from which the file, not the default, says where the opener is.
 const OPENER_LAYOUT: u32 = 2;
 
-/// Bindable actions and their default buttons: vanilla key mappings (the
-/// game acts as their default key) and Horizon's pad-only actions. Start is
-/// always pause / back and isn't listed.
+pub const COORDS_MOD: &str = "coords_hud";
+pub const COORDS_TOGGLE: &str = crate::actions::Action::CoordsToggle.name();
+pub const COORDS_WHERE: &str = crate::actions::Action::CoordsWhere.name();
+
+/// Is this a binding supplied by the optional Coordinates HUD mod?
+pub fn coords_action(action: &str) -> bool {
+    matches!(action, COORDS_TOGGLE | COORDS_WHERE)
+}
+
+/// Bindable actions and their default buttons. Start always pauses or goes back.
 pub const ACTIONS: &[(&str, Option<Button>)] = &[
     ("key.jump", Some(Button::South)),
     ("key.drop", Some(Button::DPadDown)),
@@ -306,6 +313,8 @@ pub const ACTIONS: &[(&str, Option<Button>)] = &[
     ("key.hotbar.7", None),
     ("key.hotbar.8", None),
     ("key.hotbar.9", None),
+    (COORDS_TOGGLE, None),
+    (COORDS_WHERE, None),
 ];
 
 /// How a bindable action reaches the game: one of its own handlers, shared
@@ -324,6 +333,7 @@ pub enum Route {
     Fullscreen,
     /// F3's debug screen, shown or hidden as F3 alone does.
     DebugOverlay,
+    CoordsHud,
     /// Does nothing by itself: what reads it asks whether the button is held
     /// (`Minecraft.handleKeybinds`' toolbar keys, held with a hotbar key).
     Held,
@@ -342,6 +352,7 @@ pub fn route(action: &str) -> Option<Route> {
         "key.smoothCamera" => Some(Route::SmoothCamera),
         "key.fullscreen" => Some(Route::Fullscreen),
         "key.debug.overlay" => Some(Route::DebugOverlay),
+        COORDS_TOGGLE | COORDS_WHERE => Some(Route::CoordsHud),
         "key.saveToolbarActivator" | "key.loadToolbarActivator" => Some(Route::Held),
         _ => {
             let default = crate::keybinds::KeyBinds::default_of(action);
@@ -2176,6 +2187,7 @@ bind_key.hotbar.2:north
         for (action, _) in ACTIONS {
             assert!(
                 action.starts_with("pad.")
+                    || coords_action(action)
                     || crate::keybinds::all_mappings().any(|m| m.0 == *action),
                 "{action}"
             );

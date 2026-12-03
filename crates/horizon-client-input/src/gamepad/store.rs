@@ -120,6 +120,46 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn coords_actions_survive_the_store_without_changing_old_pages() {
+        use super::super::{Button, COORDS_TOGGLE, COORDS_WHERE};
+        use crate::radial::{RadialAction, Slot};
+        let dir = scratch("coords");
+        fs::write(
+            dir.join(FILE),
+            concat!(
+                "bindLayout:2\nbind_key.jump:east\n",
+                "radial_0_label:Old\nradial_0_slots:key.chat,,,,,,,key.screenshot\n",
+                "radial_1_label:Other\nradial_1_slots:key.drop,,,,,,,key.inventory\n",
+            ),
+        )
+        .unwrap();
+        let mut settings = load(&dir, 12);
+        let before = settings.radial.clone();
+        assert_eq!(settings.radial.len(), 2);
+        assert_eq!(settings.binding(COORDS_TOGGLE), None);
+        assert_eq!(settings.binding(COORDS_WHERE), None);
+        save(&dir, 12, &settings);
+        assert_eq!(load(&dir, 12), settings);
+
+        settings.bind(COORDS_TOGGLE, Some(Button::West));
+        settings.bind(COORDS_WHERE, Some(Button::DPadLeft));
+        settings
+            .radial
+            .set_slot(1, 2, Slot::Action(RadialAction::CoordsToggle));
+        settings
+            .radial
+            .set_slot(1, 3, Slot::Action(RadialAction::CoordsWhere));
+        save(&dir, 12, &settings);
+        let mut reloaded = load(&dir, 12);
+        assert_eq!(reloaded, settings);
+        assert_eq!(reloaded.binding("key.jump"), Some(Button::East));
+        reloaded.radial.set_slot(1, 2, Slot::Empty);
+        reloaded.radial.set_slot(1, 3, Slot::Empty);
+        assert_eq!(reloaded.radial, before);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     // Each test takes seats of its own: the seats are statics the test threads share.
     #[test]
     fn a_players_file_reads_back_as_it_was_written() {

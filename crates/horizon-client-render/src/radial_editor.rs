@@ -42,11 +42,22 @@ fn slot_label(slot: &Slot) -> String {
     slot_caption(slot).unwrap_or_else(|| lang::get("horizon.radial.empty"))
 }
 
+fn available(action: RadialAction, coords: bool) -> bool {
+    coords || !gamepad::coords_action(action.action())
+}
+
+const WHY_COORDS_DISABLED: &str = "horizon.radial.why.mod_disabled";
+
 /// What the slot after `slot` (before, `back`) holds: Empty between the last action and the first.
 /// A missing action steps as Empty does.
-fn step(slot: &Slot, back: bool) -> Slot {
+fn step(slot: &Slot, back: bool, coords: bool) -> Slot {
     let order: Vec<_> = std::iter::once(None)
-        .chain(RadialAction::ALL.map(Some))
+        .chain(
+            RadialAction::ALL
+                .into_iter()
+                .filter(|&action| available(action, coords))
+                .map(Some),
+        )
         .collect();
     let at = order
         .iter()
@@ -101,12 +112,15 @@ fn opener_about(stick: gamepad::RadialStick) -> &'static str {
 }
 
 /// The page's rows: its slots, then what changes it.
-fn page_groups(pages: &Pages, page: usize) -> [Group<RadialRow>; 2] {
+fn page_groups(pages: &Pages, page: usize, coords: bool) -> [Group<RadialRow>; 2] {
     let slots = (0..SLOTS).map(|slot| {
         let name = lang::get(&format!("horizon.radial.slot.{slot}"));
         let cell = pages.page(page).slot(slot);
         let value = Value::Choice(slot_label(cell));
         let missing = match cell {
+            Slot::Action(action) if !available(*action, coords) => {
+                Some(lang::get(WHY_COORDS_DISABLED))
+            }
             Slot::Missing(id) => Some(lang::tr("horizon.radial.missing.about", &[id])),
             _ => None,
         };
@@ -184,7 +198,13 @@ impl Screen for RadialScreen {
     fn stamp(&self, s: &Settings) -> u64 {
         let pad = &s.controller;
         let opener = (pad.binding(OPENER), pad.conflicts(OPENER));
-        shell::stamp_of(&(&pad.radial, opener, pad.radial_stick, self.glyphs))
+        shell::stamp_of(&(
+            &pad.radial,
+            opener,
+            pad.radial_stick,
+            self.glyphs,
+            s.coords_actions_enabled(),
+        ))
     }
     fn sheets(&self, s: &Settings) -> Vec<Sheet<usize, RadialRow>> {
         let pages = &s.controller.radial;
@@ -204,7 +224,7 @@ impl Screen for RadialScreen {
         };
         (0..pages.len())
             .map(|page| {
-                let [slots, changes] = page_groups(pages, page);
+                let [slots, changes] = page_groups(pages, page, s.coords_actions_enabled());
                 let all = Group {
                     name: all.name,
                     rows: all.rows.clone(),
@@ -219,10 +239,11 @@ impl Screen for RadialScreen {
             .collect()
     }
     fn press(&mut self, s: &mut Settings, row: RadialRow, back: bool) -> Vec<Output> {
+        let coords = s.coords_actions_enabled();
         let pages = &mut s.controller.radial;
         match row {
             RadialRow::Slot(page, slot) => {
-                let next = step(pages.page(page).slot(slot), back);
+                let next = step(pages.page(page).slot(slot), back, coords);
                 pages.set_slot(page, slot, next);
             }
             RadialRow::Rename(page) => {
@@ -318,7 +339,11 @@ impl Screen for PickScreen {
     }
     fn stamp(&self, s: &Settings) -> u64 {
         let (page, slot) = self.at;
-        shell::stamp_of(&(self.at, s.controller.radial.page(page).slot(slot)))
+        shell::stamp_of(&(
+            self.at,
+            s.controller.radial.page(page).slot(slot),
+            s.coords_actions_enabled(),
+        ))
     }
     fn sheets(&self, s: &Settings) -> Vec<Sheet<(), PickRow>> {
         let pages = &s.controller.radial;
@@ -334,13 +359,21 @@ impl Screen for PickScreen {
             vec![Row::new(PickRow::Slot, named.clone(), Value::Note).about(about.clone())];
         for action in std::iter::once(None).chain(RadialAction::ALL.map(Some)) {
             let id = PickRow::Pick(action);
+            let off = action.is_some_and(|action| !available(action, s.coords_actions_enabled()));
+            if off && current != Some(id) {
+                continue;
+            }
             let value = if current == Some(id) {
                 Value::Choice(lang::get("horizon.radial.pick.current"))
             } else {
                 Value::Press
             };
             let name = slot_label(&action.into());
-            rows.push(Row::new(id, name, value).about(about.clone()));
+            rows.push(
+                Row::new(id, name, value)
+                    .about(about.clone())
+                    .blocked(off.then(|| lang::get(WHY_COORDS_DISABLED))),
+            );
         }
         vec![Sheet::new(
             (),
@@ -356,6 +389,9 @@ impl Screen for PickScreen {
         let PickRow::Pick(action) = row else {
             return Vec::new();
         };
+        if action.is_some_and(|action| !available(action, s.coords_actions_enabled())) {
+            return Vec::new();
+        }
         let (page, slot) = self.at;
         s.controller.radial.set_slot(page, slot, action.into());
         self.picked = true;
@@ -542,21 +578,25 @@ mod tests {
         let mut seen = vec![Slot::Empty];
         let mut slot = Slot::Empty;
         for _ in RadialAction::ALL {
-            slot = step(&slot, false);
+            slot = step(&slot, false, true);
             seen.push(slot.clone());
         }
-        assert_eq!(step(&slot, false), Slot::Empty, "the last wraps to Empty");
+        assert_eq!(
+            step(&slot, false, true),
+            Slot::Empty,
+            "the last wraps to Empty"
+        );
         let actions: Vec<_> = seen.iter().filter_map(Slot::action).collect();
         assert_eq!(actions, RadialAction::ALL.to_vec());
         assert_eq!(
-            step(&Slot::Empty, true).action(),
+            step(&Slot::Empty, true, true).action(),
             RadialAction::ALL.last().copied()
         );
         let chat = Slot::Action(RadialAction::Chat);
-        assert_eq!(step(&step(&chat, true), false), chat);
+        assert_eq!(step(&step(&chat, true, true), false, true), chat);
         // A missing action steps on as Empty would.
         let missing = Slot::Missing("mymod:dash".to_owned());
-        assert_eq!(step(&missing, false), step(&Slot::Empty, false));
+        assert_eq!(step(&missing, false, true), step(&Slot::Empty, false, true));
     }
 
     #[test]
@@ -574,8 +614,47 @@ mod tests {
         // Right on the focused row steps it.
         shell.set_focus(Some(shell::Target::Row(RadialRow::Slot(0, 2))));
         shell.key(&mut s, K::ArrowRight, None, false, SIZE);
-        let stepped = step(before.page(0).slot(2), false);
+        let stepped = step(before.page(0).slot(2), false, false);
         assert_eq!(*s.controller.radial.page(0).slot(2), stepped);
+    }
+
+    #[test]
+    fn disabled_coordinates_keep_the_slot_but_cannot_be_picked() {
+        let mut settings = Settings::default();
+        let id = gamepad::COORDS_MOD;
+        settings.mods.info.entry(id.into()).or_default().built_in = true;
+        let mut picker = PickScreen::default();
+        let action = Some(RadialAction::CoordsToggle);
+        let row = PickRow::Pick(action);
+        picker.open_on((0, 0), &settings.controller.radial);
+        assert!(
+            picker
+                .press(&mut settings, row, false)
+                .contains(&Output::Done)
+        );
+        assert_eq!(settings.controller.radial.page(0).slot(0).action(), action);
+
+        settings.mods.disabled.insert(id.into());
+        assert!(
+            picker
+                .press(
+                    &mut settings,
+                    PickRow::Pick(Some(RadialAction::CoordsWhere)),
+                    false
+                )
+                .is_empty()
+        );
+        assert_eq!(settings.controller.radial.page(0).slot(0).action(), action);
+        settings.mods.disabled.remove(id);
+        assert!(
+            picker
+                .press(
+                    &mut settings,
+                    PickRow::Pick(Some(RadialAction::CoordsWhere)),
+                    false
+                )
+                .contains(&Output::Done)
+        );
     }
 
     #[test]
@@ -596,7 +675,12 @@ mod tests {
         // Empty, then every action, each once; only the slot's own marked.
         let picks: Vec<_> = rows[1..].iter().map(|row| row.id).collect();
         let every: Vec<_> = std::iter::once(None)
-            .chain(RadialAction::ALL.map(Some))
+            .chain(
+                RadialAction::ALL
+                    .into_iter()
+                    .filter(|&action| available(action, false))
+                    .map(Some),
+            )
             .map(PickRow::Pick)
             .collect();
         assert_eq!(picks, every);
@@ -638,7 +722,7 @@ mod tests {
         let outputs = shell.key(&mut s, K::ArrowRight, None, false, SIZE);
         assert!(outputs.contains(&Output::Event(Event::Changed)));
         let after = s.controller.radial.page(0);
-        assert_eq!(*after.slot(0), step(before.slot(0), false));
+        assert_eq!(*after.slot(0), step(before.slot(0), false, false));
         assert_eq!(after.slots()[1..], before.slots()[1..]);
         assert!(shell.changed());
         undo(&mut shell, &mut s);

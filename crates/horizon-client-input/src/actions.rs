@@ -14,7 +14,7 @@ macro_rules! actions {
             /// In `Options.keyMappings` order, then Horizon's own mappings, the pad-only actions last.
             pub const ALL: &[Action] = &[$(Action::$variant,)*];
             /// The saved name: vanilla's for a mapping, `pad.*` for Horizon's own.
-            pub fn name(self) -> &'static str {
+            pub const fn name(self) -> &'static str {
                 match self {
                     $(Action::$variant => $name,)*
                 }
@@ -99,6 +99,8 @@ actions! {
     HotbarPrevious, "pad.hotbarPrevious", None;
     HotbarNext, "pad.hotbarNext", None;
     Radial, "pad.radial", None;
+    CoordsToggle, "coords_hud.toggle", None;
+    CoordsWhere, "coords_hud.where", None;
 }
 
 impl Action {
@@ -121,7 +123,10 @@ mod tests {
         let end = mappings.len() + horizon.len();
         assert_eq!(names[mappings.len()..end], horizon[..]);
         for action in &names[end..] {
-            assert!(action.starts_with("pad."), "{action}");
+            assert!(
+                action.starts_with("pad.") || crate::gamepad::coords_action(action),
+                "{action}"
+            );
         }
     }
 

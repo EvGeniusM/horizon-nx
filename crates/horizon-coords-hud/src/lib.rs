@@ -158,7 +158,12 @@ impl Hooks for CoordsHud {
 
     /// `/where` puts the position in chat; `/coords` hides or shows the box, and keeps it.
     fn command(&self, host: &mut dyn ClientHost, event: &mut CommandEvent<'_>) -> Flow {
-        let Some((_, action)) = own_command(event.command) else {
+        let action = match event.command {
+            TOGGLE_ID => Some(Action::Toggle),
+            WHERE_ID => Some(Action::Where),
+            command => own_command(command).map(|(_, action)| action),
+        };
+        let Some(action) = action else {
             return Flow::Continue;
         };
         if !host.on(ID) {
@@ -375,6 +380,29 @@ mod tests {
             host.chat.pop(),
             Some(Text::translate("coords_hud.chat.save_failed", vec![]))
         );
+    }
+
+    #[test]
+    fn binding_ids_and_chat_commands_use_the_same_actions() {
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        for (command, binding) in [("coords", TOGGLE_ID), ("where", WHERE_ID)] {
+            let play = |id| {
+                let mut host = TestHost {
+                    position: Some([12.5, 70.2, -3.25]),
+                    ..Default::default()
+                };
+                let flow = CoordsHud.command(
+                    &mut host,
+                    &mut CommandEvent {
+                        command: id,
+                        cancelled: false,
+                    },
+                );
+                assert!(matches!(flow, Flow::Cancel));
+                (host.shown.get(), host.chat)
+            };
+            assert_eq!(play(command), play(binding));
+        }
     }
 
     #[test]

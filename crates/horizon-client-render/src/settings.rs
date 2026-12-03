@@ -335,6 +335,11 @@ fn put_s(f: &mut OptionsFile, key: &str, v: &str) {
     }
 }
 impl Settings {
+    pub fn coords_actions_enabled(&self) -> bool {
+        let id = crate::gamepad::COORDS_MOD;
+        self.mods.info.get(id).is_some_and(|info| info.built_in) && !self.mods.disabled.contains(id)
+    }
+
     /// The index in `video_modes` of the preferred fullscreen mode, -1 (the desktop's own mode)
     /// when none is set or the monitor lacks it: `Monitor.indexOfMode`.
     pub fn video_mode_index(&self) -> i32 {

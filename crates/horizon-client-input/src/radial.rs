@@ -128,6 +128,8 @@ pub enum RadialAction {
     QuickActions,
     /// F3's debug screen.
     DebugOverlay,
+    CoordsToggle,
+    CoordsWhere,
 }
 /// Horizon's own actions are named in its namespace; vanilla's by their key mapping.
 #[cfg(test)]
@@ -143,7 +145,7 @@ const ALIASES: [(&str, RadialAction); 3] = [
 ];
 impl RadialAction {
     /// Every action a slot can hold.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 20] = [
         Self::Inventory,
         Self::Chat,
         Self::Command,
@@ -162,6 +164,8 @@ impl RadialAction {
         Self::Fullscreen,
         Self::QuickActions,
         Self::DebugOverlay,
+        Self::CoordsToggle,
+        Self::CoordsWhere,
     ];
     /// Its id in the settings file: a vanilla key mapping's name (`key.chat`), or one of
     /// Horizon's own in its namespace (`horizon:emote`).
@@ -194,6 +198,8 @@ impl RadialAction {
             Self::Fullscreen => "key.fullscreen",
             Self::QuickActions => "key.quickActions",
             Self::DebugOverlay => "key.debug.overlay",
+            Self::CoordsToggle => crate::gamepad::COORDS_TOGGLE,
+            Self::CoordsWhere => crate::gamepad::COORDS_WHERE,
         }
     }
     /// The action saved under `id`, its own or one it had before (`ALIASES`).
@@ -234,6 +240,8 @@ impl RadialAction {
             Self::Fullscreen => "horizon.radial.action.key_fullscreen",
             Self::QuickActions => "horizon.radial.action.key_quickActions",
             Self::DebugOverlay => "horizon.radial.action.key_debug_overlay",
+            Self::CoordsToggle => "coords_hud.radial.toggle",
+            Self::CoordsWhere => "coords_hud.radial.where",
         }
     }
 }
@@ -1728,7 +1736,10 @@ mod tests {
             // Vanilla's by their key mapping, Horizon's own in its namespace.
             if !action.is_horizons() {
                 assert_eq!(action.id(), action.action(), "{action:?}");
-                assert!(action.id().starts_with("key."), "{action:?}");
+                assert!(
+                    action.id().starts_with("key.") || crate::gamepad::coords_action(action.id()),
+                    "{action:?}"
+                );
             }
         }
         use RadialAction as A;

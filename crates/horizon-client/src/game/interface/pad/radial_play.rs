@@ -151,10 +151,19 @@ impl Game<'_> {
         self.pad_radial_why(action).is_none()
     }
 
+    pub(super) fn pad_coords_enabled(&self) -> bool {
+        self.settings.coords_actions_enabled() && self.mods.code_owner_enabled(gamepad::COORDS_MOD)
+    }
+
     /// Why `action` wouldn't do anything now, as a language key for the overlay's hub; `None`
     /// when it runs.
     fn pad_radial_why(&self, action: RadialAction) -> Option<&'static str> {
         match action {
+            RadialAction::CoordsToggle | RadialAction::CoordsWhere
+                if !self.pad_coords_enabled() =>
+            {
+                Some("horizon.radial.why.mod_disabled")
+            }
             RadialAction::Emote if !super::super::cosmetics::enabled() => Some(WHY_COSMETICS),
             RadialAction::QuickActions if !self.has_quick_actions() => Some(WHY_QUICK_ACTIONS),
             RadialAction::SocialInteractions if !self.is_multiplayer_server() => Some(WHY_SOCIAL),

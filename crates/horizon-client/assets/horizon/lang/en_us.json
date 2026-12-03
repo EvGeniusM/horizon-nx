@@ -213,6 +213,7 @@
   "horizon.radial.why.missing": "Unknown action",
   "horizon.radial.why.cosmetics": "Needs cosmetics on",
   "horizon.radial.why.quick_actions": "This server has no Quick Actions",
+  "horizon.radial.why.mod_disabled": "Coordinates HUD is disabled.",
   "horizon.radial.why.social": "Only on a server",
   "horizon.radial.next": "→ %s",
   "horizon.radial.state.first_person": "First Person",

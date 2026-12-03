@@ -12,6 +12,8 @@
   "coords_hud.chat.shown": "Coordinates panel shown",
   "coords_hud.chat.hidden": "Coordinates panel hidden",
   "coords_hud.chat.save_failed": "Could not save the coordinates panel setting",
+  "coords_hud.radial.toggle": "Coordinates",
+  "coords_hud.radial.where": "Where am I?",
   "coords_hud.toggle": "Show or hide coordinates",
   "coords_hud.where": "Print coordinates in chat"
 }
