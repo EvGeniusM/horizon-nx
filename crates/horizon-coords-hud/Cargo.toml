@@ -1,0 +1,12 @@
+[package]
+name = "horizon-coords-hud"
+version = "3.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+mod-api = { package = "horizon-mod-api", path = "../horizon-mod-api" }
+
+[lints]
+workspace = true

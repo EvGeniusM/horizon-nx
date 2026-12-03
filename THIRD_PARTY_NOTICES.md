@@ -1,5 +1,10 @@
 # Third-party notices
 
+## Coordinates HUD
+
+Coordinates HUD 3.0.0 is distributed under the MIT license. The original copyright
+and license text are in [the mod's LICENSE](crates/horizon-coords-hud/LICENSE).
+
 ## cap-std / cap-fs-ext
 
 `horizon-client` directly uses `cap-std` and `cap-fs-ext` 3.4.6 from

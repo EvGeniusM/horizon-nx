@@ -1,0 +1,17 @@
+{
+  "coords_hud.setting.shown": "Shown",
+  "coords_hud.setting.shown.tooltip": "Whether the box with your coordinates and facing shows in the top left. /coords switches it too. It gives way to the debug screen (F3).",
+  "coords_hud.hud.xyz": "XYZ %1$s / %2$s / %3$s",
+  "coords_hud.hud.facing": "Facing %1$s",
+  "coords_hud.direction.south": "South (+Z)",
+  "coords_hud.direction.west": "West (-X)",
+  "coords_hud.direction.north": "North (-Z)",
+  "coords_hud.direction.east": "East (+X)",
+  "coords_hud.chat.where": "%s, %s, %s in %s",
+  "coords_hud.chat.no_world": "Not in a world",
+  "coords_hud.chat.shown": "Coordinates panel shown",
+  "coords_hud.chat.hidden": "Coordinates panel hidden",
+  "coords_hud.chat.save_failed": "Could not save the coordinates panel setting",
+  "coords_hud.toggle": "Show or hide coordinates",
+  "coords_hud.where": "Print coordinates in chat"
+}

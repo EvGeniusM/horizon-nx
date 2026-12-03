@@ -2064,6 +2064,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-coords-hud"
+version = "3.0.0"
+dependencies = [
+ "horizon-mod-api",
+]
+
+[[package]]
 name = "horizon-core"
 version = "0.1.0"
 dependencies = [
