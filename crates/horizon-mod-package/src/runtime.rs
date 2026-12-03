@@ -70,17 +70,20 @@ impl Runtime {
         }
     }
 
+    pub fn is_embedded(&self, id: &str) -> bool {
+        self.packages
+            .iter()
+            .any(|package| package.embedded.is_some() && package.manifest.id == id)
+    }
+
     pub fn content_packages<'a>(
         &'a self,
         game_dir: &Path,
         enabled: &'a std::collections::BTreeSet<String>,
         dev: &'a [PathBuf],
     ) -> impl Iterator<Item = crate::selection::SelectedPackage> + 'a {
-        crate::selection::content_packages(game_dir, enabled, dev).filter(|source| {
-            !self.packages.iter().any(|package| {
-                package.embedded.is_some() && package.manifest.id == source.package.manifest.id
-            })
-        })
+        crate::selection::content_packages(game_dir, enabled, dev)
+            .filter(|source| !self.is_embedded(&source.package.manifest.id))
     }
 
     pub fn load(executable: &Path, built: &'static [BuiltMod]) -> Result<Self, RuntimeError> {

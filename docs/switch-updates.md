@@ -1,7 +1,8 @@
 # Switch updates
 
-The Switch build (an NRO started from hbmenu) updates itself from GitHub releases of
-[`JohnUzoka/horizon-nx`](https://github.com/JohnUzoka/horizon-nx/releases), following the release
+The standard Switch NRO updates from [JohnUzoka/horizon-nx](https://github.com/JohnUzoka/horizon-nx/releases).
+The Switch NRO built with the switch-mods feature updates from
+[EvGeniusM/horizon-nx](https://github.com/EvGeniusM/horizon-nx/releases). Both use the release
 updater protocol of Skate 3's Rust engine, with versions where Skate 3 has build numbers
 (`release.json` schema 2). The code is `crates/horizon-client/src/switch_update.rs`. Other
 platforms don't use it; they have the launcher.
@@ -9,7 +10,7 @@ platforms don't use it; they have the launcher.
 ## What the player sees
 
 1. The title's version line, bottom left, names the release: `Horizon 26.3 (Rust), Switch 0.1.0`,
-   or `Switch dev build` for a build that isn't a release.
+   `Horizon 26.3 (Rust), Switch 0.3.5M` for a modded release, or `Switch dev build` for a development build.
 2. With the first title screen of a launch, a background thread asks GitHub's API for the
    repository's releases. Without a connection the check fails quietly. Only the log records it.
 3. If there's a newer Switch release, a toast says so, and the title's Realms button (disabled on
@@ -38,23 +39,25 @@ older NRO is kept.
 
 ## The protocol
 
-- **Source.** Releases come only from `https://api.github.com/repos/JohnUzoka/horizon-nx/releases`,
+- **Source.** Each variant reads its own repository at `https://api.github.com/repos/<repository>/releases`,
   read 100 per page. A page with fewer than 100 releases is the last. A list longer than 10 pages
   is an error rather than a partial answer.
 - **Versions.** `major.minor.patch`: three whole numbers, each written without leading zeros,
-  nothing after them (no `-rc1`). They compare part by part, so 0.10.0 is above 0.9.0. 0.0.0 is
-  the development build's and never a release.
+  followed by uppercase M for the modded variant. The updater selects tags of its own variant
+  and compares the numeric parts, so 0.10.0M is above 0.9.0M. 0.0.0 and 0.0.0M identify
+  development builds and are never releases.
 - **Which releases count.** Each release must meet all of these:
   - It is published: not a draft, not a pre-release, and it has `published_at`.
   - It is tagged `v<version>`, as `v0.1.0`.
   - It has three assets, all in the `uploaded` state: `horizon.nro`, `horizon.nro.sha256` and
     `release.json`.
   - Each asset's `browser_download_url` is exactly
-    `https://github.com/JohnUzoka/horizon-nx/releases/download/<tag>/<name>`.
+    `https://github.com/<repository>/releases/download/<tag>/<name>` for the running variant.
 - **Which release wins.** The highest version above the running one, provided its `release.json`
   checks out. If it doesn't, the next highest is tried.
 - **`release.json`** must match its release exactly:
   `{"schema":2,"target":"switch","repository":"JohnUzoka/horizon-nx","version":"0.1.0","tag":"v0.1.0","revision":"<40 lowercase hex digits>"}`.
+  A modded manifest uses the fork repository and preserves M in both the version and tag.
   The revision is the commit the NRO was built from.
 - **`horizon.nro.sha256`** is `sha256sum`'s line: 64 hex digits, then `horizon.nro`.
 - **Download.** The NRO must:
@@ -69,10 +72,20 @@ older NRO is kept.
   - No token is ever sent. GitHub's unauthenticated limit is 60 API requests an hour per address,
     and a check makes one or two.
 
-A build knows its version from `HORIZON_SWITCH_VERSION` at compile time. A development build has
-none and counts as 0.0.0, so any release updates it.
+The build reads `HORIZON_SWITCH_VERSION` at compile time and uses the same value in the NACP.
+A development build compares as 0.0.0 in its own update channel.
 
 ## Making a release
+
+These commands build the standard 0.3.5 and modded 0.3.5M NROs from the same commit.
+
+```sh
+HORIZON_SWITCH_VERSION=0.3.5 HX_NACP_VERSION=0.3.5 sh packaging/switch/build.sh vulkan /tmp/horizon-0.3.5.nro
+HORIZON_SWITCH_VERSION=0.3.5M HX_NACP_VERSION=0.3.5M HX_FEATURES=audio,controllers,horizon-extras,switch-mods sh packaging/switch/build.sh vulkan /tmp/horizon-0.3.5M.nro
+```
+
+The versioned pack step writes a schema 2 manifest alongside each output as `<output.nro>.release.json`.
+In the release bundle, name the NRO `horizon.nro` and its manifest `release.json`.
 
 The port's workshop (`horizon-port/scripts/hx-release.sh VERSION`) does the build:
 

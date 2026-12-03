@@ -21,7 +21,8 @@
 #   HX_FEATURES      horizon-game's features besides the renderer's
 #                    (default audio,controllers,horizon-extras)
 #   HX_TARGET_DIR    a cargo target directory to mount instead of this checkout's target/
-#   HORIZON_SWITCH_VERSION, HX_NACP_VERSION  passed through (release builds)
+#   HORIZON_SWITCH_VERSION  release version (uppercase M with switch-mods)
+#   HX_NACP_VERSION  optional assertion of the same version
 #   HORIZON_MSA_CLIENT_ID  passed through: the Azure app's public client ID, built in for Microsoft
 #                    sign-in (msa.rs option_env!; env.txt still overrides it). Release builds set it
 #                    from the repository variable of the same name (docs/microsoft-account.md)
@@ -48,6 +49,28 @@ out_name=$(basename -- "$out")
 bevy_horizon=${HX_BEVY_HORIZON:-$HOME/workshop/horizon-port/bevy-horizon}
 patches=${HX_PATCHES:-$HOME/workshop/horizon-port/patches}
 features=${HX_FEATURES:-audio,controllers,horizon-extras}
+version=${HORIZON_SWITCH_VERSION:-}
+case "$version" in
+    *[!0-9.M]*) printf 'error: invalid Switch release version\n' >&2; exit 2 ;;
+esac
+case ",$(printf %s "$features" | tr '[:space:]' ',')," in
+    *,switch-mods,*|*,horizon-game/switch-mods,*) required_suffix=M ;;
+    *) required_suffix= ;;
+esac
+if [ "$required_suffix" = M ] && [ -z "$version" ]; then
+    printf 'error: switch-mods requires HORIZON_SWITCH_VERSION ending in M\n' >&2
+    exit 2
+fi
+if [ -n "$version" ] && ! printf '%s\n' "$version" | LC_ALL=C grep -Eq "^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)${required_suffix}$"; then
+    printf 'error: version %s does not match the Switch build variant\n' "$version" >&2
+    exit 2
+fi
+HX_NACP_VERSION=${HX_NACP_VERSION:-${version:-dev}}
+if [ "$HX_NACP_VERSION" != "${version:-dev}" ]; then
+    printf 'error: HX_NACP_VERSION must match HORIZON_SWITCH_VERSION\n' >&2
+    exit 2
+fi
+export HX_NACP_VERSION
 
 case $renderer in
 vulkan)

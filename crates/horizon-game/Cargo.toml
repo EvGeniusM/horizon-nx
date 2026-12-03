@@ -28,7 +28,7 @@ path = "src/main.rs"
 test = false
 
 [features]
-switch-mods = ["dep:horizon-coords-hud"]
+switch-mods = ["dep:horizon-coords-hud", "horizon-client/switch-mods"]
 # horizon-client/client-lib-default: one build of the game whether or not horizon-client-lib is also named.
 default = ["audio", "controllers", "horizon-extras", "horizon-client/client-lib-default"]
 audio = ["horizon-client/audio"]

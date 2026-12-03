@@ -1584,22 +1584,25 @@ impl Game<'_> {
         let mut info = std::collections::BTreeMap::new();
         self.settings.mods.installed = paths
             .iter()
-            .map(|path| {
+            .filter_map(|path| {
                 let file = path.file_name().unwrap_or_default().to_string_lossy();
                 let package = match horizon_mod_package::Package::read(path) {
                     Ok(package) => package,
                     Err(e) => {
-                        return Installed {
+                        return Some(Installed {
                             id: String::new(),
                             title: file.into_owned(),
                             description: String::new(),
                             problem: Some(format!("Can't be read: {e}")),
                             dev: false,
                             native: None,
-                        };
+                        });
                     }
                 };
                 let m = &package.manifest;
+                if self.mods.native.is_embedded(&m.id) {
+                    return None;
+                }
                 let refused = crate::entry::code_refusal(&m.id);
                 live_switch_of(
                     path,
@@ -1612,14 +1615,14 @@ impl Game<'_> {
                     m.id.clone(),
                     mod_list::ModInfo::of(m, package.icon.as_ref()),
                 );
-                Installed {
+                Some(Installed {
                     id: m.id.clone(),
                     title: format!("{} {}", m.name, m.version),
                     description: m.description.clone(),
                     problem: refused.map(|why| format!("Not loaded: {why}")),
                     dev: self.mods.dev.contains(path),
                     native: None,
-                }
+                })
             })
             .collect();
         for (id, info) in &mut info {

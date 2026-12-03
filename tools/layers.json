@@ -80,6 +80,7 @@
     "xtask": "tool",
     "horizon-internals": "platform",
     "horizon-mod-api": "platform",
+    "horizon-coords-hud": "platform",
     "horizon-mod-api-macros": "engine",
     "horizon-mod-point-shape": "engine",
     "horizon-mod-surface": "engine",

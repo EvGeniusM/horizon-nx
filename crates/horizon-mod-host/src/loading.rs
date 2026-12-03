@@ -141,17 +141,15 @@ fn start(
                 log::warn!("Horizon: {warning}");
             }
             // What every level.dat this game saves records (`fml.LoadingModList`).
-            horizon_client::save::level_mods::set_loaded(Some(
-                order
-                    .order
-                    .iter()
-                    .filter(|&&i| code_ids.contains(manifests[i].id.as_str()))
-                    .map(|&i| horizon_client::save::level_mods::ModRecord {
-                        id: manifests[i].id.clone(),
-                        version: manifests[i].version.clone(),
-                    })
-                    .collect(),
-            ));
+            let installed_code = order
+                .order
+                .iter()
+                .map(|&i| manifests[i])
+                .filter(|m| code_ids.contains(m.id.as_str()));
+            horizon_client::save::level_mods::set_loaded(Some(world_code_records(
+                native,
+                installed_code,
+            )));
             let mut entries: std::collections::BTreeMap<_, _> = mods
                 .into_iter()
                 .map(|entry| (entry.fields().id, entry))
@@ -178,6 +176,58 @@ fn start(
         code_runtime(),
         startup,
     );
+}
+
+/// Built-in client widgets do not define saved world data. Keep those mods out
+/// of the world's code dependencies so the standard NRO can open that save.
+fn world_code_records<'a>(
+    native: &horizon_mod_package::runtime::Runtime,
+    installed_code: impl Iterator<Item = &'a horizon_mod_package::Manifest>,
+) -> Vec<horizon_client::save::level_mods::ModRecord> {
+    installed_code
+        .filter(|mod_| mod_.side != mod_api::Side::Client || !native.is_embedded(&mod_.id))
+        .map(|mod_| horizon_client::save::level_mods::ModRecord {
+            id: mod_.id.clone(),
+            version: mod_.version.clone(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_mod_package::{
+        Manifest,
+        runtime::{EmbeddedMod, Runtime},
+    };
+    use mod_api::{__private::native::BuiltMod, Side};
+
+    #[test]
+    fn embedded_client_hud_is_not_a_saved_world_dependency() {
+        let runtime = Runtime::embedded(
+            &[BuiltMod {
+                id: "coords_hud",
+                version: "3.0.0",
+                side: Side::Client,
+            }],
+            &[EmbeddedMod {
+                manifest: include_str!("../../horizon-coords-hud/horizon-mod.toml"),
+                icon: include_bytes!("../../horizon-coords-hud/icon.png"),
+                assets: &[],
+            }],
+        )
+        .unwrap();
+        let other = Manifest::parse(
+            "id='other'\nname='Other'\nversion='1.0.0'\napi='0.2'\ncapabilities=['registries']\n",
+        )
+        .unwrap();
+        let records = world_code_records(
+            &runtime,
+            [&runtime.packages()[0].manifest, &other].into_iter(),
+        );
+        assert_eq!(records.len(), 1);
+        assert_eq!((&*records[0].id, &*records[0].version), ("other", "1.0.0"));
+    }
 }
 
 #[cfg(not(target_os = "horizon"))]
