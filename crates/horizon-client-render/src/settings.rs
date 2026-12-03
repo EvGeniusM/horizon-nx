@@ -747,7 +747,9 @@ impl Settings {
             extras.emote_key = self.keys.get("key.emote").to_owned();
             extras.save(dir);
             horizon_hooks::settings::engine::save_own(dir, &[crate::extras::FILE]);
-            self.mods.save(&crate::logging::shared_dir(dir));
+            if let Err(error) = self.mods.save(&crate::logging::shared_dir(dir)) {
+                log::warn!("Horizon: mod settings were not saved: {error}");
+            }
         }
     }
     /// Volume of a sound source (master excluded).

@@ -60,6 +60,16 @@ impl Runtime {
         Ok(Self { built, packages })
     }
 
+    pub fn apply_mod_defaults(&self, settings: &mut crate::mod_list::ModList) {
+        for package in self
+            .packages
+            .iter()
+            .filter(|package| package.embedded.is_some())
+        {
+            settings.default_off(&package.manifest.id);
+        }
+    }
+
     pub fn content_packages<'a>(
         &'a self,
         game_dir: &Path,

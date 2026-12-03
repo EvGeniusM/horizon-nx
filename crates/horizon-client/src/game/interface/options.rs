@@ -534,6 +534,20 @@ impl Game<'_> {
                     let _ = std::fs::create_dir_all(&dir);
                     super::packs::open_folder(&dir);
                 }
+                Event::SwitchMod(index) => {
+                    let path = Self::options_path();
+                    if let Some(dir) = path.parent()
+                        && self.ui.options.switch_mod_saved(
+                            &mut self.settings.mods,
+                            index,
+                            &horizon_client::logging::shared_dir(dir),
+                        )
+                    {
+                        self.switch_mods();
+                        self.sync_native_switches();
+                        self.refresh_client_chat_tree();
+                    }
+                }
                 Event::NativeSettings(i) => self.native_settings_refresh(i),
                 Event::NativeSetting(i, j) => self.native_setting_event(i, j),
                 Event::Credits => self.open_win_screen(false, super::win::Finish::Options),

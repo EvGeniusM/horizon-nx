@@ -153,6 +153,17 @@ fn with_studio_commands(base: &Dispatcher) -> Dispatcher {
 }
 
 impl Game<'_> {
+    pub(super) fn refresh_client_chat_tree(&mut self) {
+        if let Some(remote) = &mut self.remote {
+            let base = remote.server_chat_tree.take();
+            let tree = self.chat_tree_for(base.as_ref());
+            if let Some(remote) = &mut self.remote {
+                remote.chat_tree = tree;
+                remote.server_chat_tree = base;
+            }
+        }
+    }
+
     /// The tree the chat box colours, completes and parses with for the
     /// world's connection: `base`, the tree the server sent, or the game's own
     /// before it does. Built where that base changes — once per connection —

@@ -1771,6 +1771,7 @@ pub enum Event {
     NativePackOptions(usize),
     /// Native mod `.0`'s page opened: the game reads its settings' kept values again.
     NativeSettings(usize),
+    SwitchMod(usize),
     /// Setting `.1` of native mod `.0`'s page changed (`settings.mods`): the game keeps it and
     /// tells the mod (`setting_changed`).
     NativeSetting(usize, usize),
@@ -1853,6 +1854,7 @@ pub struct OptionsUi {
     pub mod_project: String,
     /// The line about mods that wait for a restart to switch, for Browse mods' message.
     pub mods_note: Option<String>,
+    pub native_setting_error: bool,
     /// The Mods screen (`Page::Mods`), made when the page opens.
     pub mods_screen: Option<crate::mods_screen::ModsScreen>,
     /// Horizon's `packBrowser` extra: the pack screen's Add button.
@@ -1977,6 +1979,7 @@ impl Default for OptionsUi {
             mod_browser_kind: ProjectKind::default(),
             mod_project: String::new(),
             mods_note: None,
+            native_setting_error: false,
             mods_screen: None,
             pack_browser: false,
             pack_infos: Vec::new(),
@@ -2756,6 +2759,9 @@ impl OptionsUi {
             return Vec::new();
         };
         let mut rows = vec![Row::Note(m.title.clone())];
+        if self.native_setting_error {
+            rows.push(Row::Note(lang::get("horizon.mods.screen.save_failed")));
+        }
         let Some(page) = &m.native else {
             return rows;
         };
@@ -3336,6 +3342,7 @@ impl OptionsUi {
                 Do::None => {}
                 Do::OpenFolder => events.push(Event::OpenModFolder),
                 Do::Back => events.extend(self.back(s)),
+                Do::Switch(i) => events.push(Event::SwitchMod(i)),
                 Do::Config(i) => {
                     self.push(Page::NativeMod(i));
                     events.push(Event::NativeSettings(i));
@@ -3872,6 +3879,22 @@ impl OptionsUi {
         vec![Event::Changed]
     }
     /// The Mods screen at this GUI size, made on first use from the installed mods.
+    pub fn switch_mod_saved(
+        &mut self,
+        mods: &mut crate::mod_list::ModList,
+        index: usize,
+        dir: &std::path::Path,
+    ) -> bool {
+        let result = mods.toggle_saved(index, dir);
+        if let Err(error) = &result {
+            log::warn!("Horizon: mod switch was not saved: {error}");
+        }
+        if let Some(screen) = &mut self.mods_screen {
+            screen.switch_result(index, mods.is_on(index), result.is_err());
+        }
+        result.is_ok()
+    }
+
     fn mods_page(&mut self, s: &Settings, size: (f32, f32)) -> &mut crate::mods_screen::ModsScreen {
         let (w, h) = (size.0 as i32, size.1 as i32);
         let in_world = self.in_world;

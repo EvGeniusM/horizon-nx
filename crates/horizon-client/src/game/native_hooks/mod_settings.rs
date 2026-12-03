@@ -69,7 +69,9 @@ pub(super) fn store(dir: &Path, owner: &str, key: &str, value: &str) -> bool {
         return false;
     }
     if fs::create_dir_all(dir)
-        .and_then(|()| fs::write(dir.join(key), value))
+        .and_then(|()| {
+            horizon_mod_package::mod_list::write_config(&dir.join(key), value.as_bytes())
+        })
         .is_err()
     {
         return false;

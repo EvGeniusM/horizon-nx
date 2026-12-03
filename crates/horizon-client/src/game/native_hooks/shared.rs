@@ -3247,6 +3247,7 @@ impl Game<'_> {
             let m = &package.manifest;
             let mut info = horizon_client::mod_list::ModInfo::of(m, None);
             info.icon = package.embedded_icon().map(std::sync::Arc::from);
+            info.built_in = info.icon.is_some();
             self.settings.mods.info.insert(m.id.clone(), info);
             Installed {
                 id: m.id.clone(),
@@ -3262,7 +3263,7 @@ impl Game<'_> {
             .installed
             .retain(|row| !rows.iter().any(|code| code.id == row.id));
         for mut row in rows {
-            let settings = self.native_page_settings(&row.id);
+            let settings = Self::native_page_settings(&row.id);
             let mappings: Vec<KeyMapping> = registered
                 .iter()
                 .filter(|(owner, _)| *owner == row.id)
@@ -3284,12 +3285,13 @@ impl Game<'_> {
         }
     }
     /// The settings mod `mod_id` registered, with their kept values, as its page shows them.
-    fn native_page_settings(&self, mod_id: &str) -> Vec<NativeSetting> {
+    pub(super) fn native_page_settings(mod_id: &str) -> Vec<NativeSetting> {
         mod_api::__private::settings()
             .iter()
             .filter(|(owner, _)| *owner == mod_id)
             .map(|(_, spec)| {
-                let kept = self.stored_setting(mod_id, &spec.key);
+                let kept =
+                    mod_settings::read_raw(&Self::mod_data_root().join(mod_id), mod_id, &spec.key);
                 let value = match (&spec.kind, spec.read(kept.as_deref())) {
                     (_, mod_api::SettingValue::Toggle(on)) => NativeSettingValue::Toggle(on),
                     (
@@ -3323,12 +3325,21 @@ impl Game<'_> {
     /// Setting `j` of native mod `i`'s page (its index in Options > Mods) changed on the page:
     /// kept as the mod registered it, then the mod is told (`setting_changed`).
     pub(super) fn native_setting_event(&mut self, i: usize, j: usize) {
-        let Some(row) = self.settings.mods.installed.get(i) else {
-            return;
-        };
-        let Some(setting) = row.native.as_ref().and_then(|page| page.settings.get(j)) else {
-            return;
-        };
+        if let Some((id, key, saved)) = Self::save_native_setting(&mut self.settings.mods, i, j) {
+            self.ui.options.native_setting_error = !saved;
+            if saved {
+                self.native_setting_changed(&id, &key);
+            }
+        }
+    }
+
+    pub(super) fn save_native_setting(
+        mods: &mut mod_list::ModList,
+        i: usize,
+        j: usize,
+    ) -> Option<(String, String, bool)> {
+        let row = mods.installed.get(i)?;
+        let setting = row.native.as_ref()?.settings.get(j)?;
         let (id, key) = (row.id.clone(), setting.key.clone());
         let value = match &setting.value {
             NativeSettingValue::Toggle(on) => mod_api::SettingValue::Toggle(*on),
@@ -3336,23 +3347,22 @@ impl Game<'_> {
             NativeSettingValue::Range { value, .. } => mod_api::SettingValue::Range(*value),
             NativeSettingValue::Color(rgb) => mod_api::SettingValue::Color(*rgb),
         };
-        let kept = mod_api::__private::setting(&id, &key).and_then(|spec| spec.store(value));
-        let Some(kept) = kept else {
-            return;
-        };
-        if self.store_setting(&id, &key, &kept) {
-            self.native_setting_changed(&id, &key);
-        }
+        let kept = mod_api::__private::setting(&id, &key)?.store(value)?;
+        let saved = mod_settings::store(&Self::mod_data_root().join(&id), &id, &key, &kept);
+        Self::refresh_native_settings(mods, i);
+        Some((id, key, saved))
     }
     /// Native mod `i`'s page opened: its settings' kept values read again.
     pub(super) fn native_settings_refresh(&mut self, i: usize) {
-        let Some(id) = self.settings.mods.installed.get(i).map(|m| m.id.clone()) else {
-            return;
-        };
-        let settings = self.native_page_settings(&id);
-        let row = self.settings.mods.installed.get_mut(i);
-        if let Some(page) = row.and_then(|m| m.native.as_mut()) {
-            page.settings = settings;
+        self.ui.options.native_setting_error = false;
+        Self::refresh_native_settings(&mut self.settings.mods, i);
+    }
+
+    pub(super) fn refresh_native_settings(mods: &mut mod_list::ModList, i: usize) {
+        if let Some(row) = mods.installed.get_mut(i)
+            && let Some(page) = row.native.as_mut()
+        {
+            page.settings = Self::native_page_settings(&row.id);
         }
     }
     /// A client mod's command (the `command` hook); a server never asks.

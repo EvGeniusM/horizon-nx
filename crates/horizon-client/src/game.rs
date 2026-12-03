@@ -11322,6 +11322,10 @@ pub(crate) fn run_with(
         .as_deref()
         .and_then(|dir| horizon_client::gfx::safe_start::take_watchdog(dir, std::env::consts::OS));
     let mut early_settings = Settings::load(&Game::options_path());
+    options
+        .mods
+        .native
+        .apply_mod_defaults(&mut early_settings.mods);
     #[cfg(target_os = "horizon")]
     Game::apply_switch_clock_settings(&early_settings);
     if device_loss_hold.is_some() {

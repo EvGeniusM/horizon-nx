@@ -1,7 +1,7 @@
 //! The Mods screen, based on NeoForge's `ModListScreen`: a searchable, sortable list of the
 //! mods on the left and, for the selected one, a scrollable panel with its name, id, version,
 //! license, authors, credits and description over Homepage, Issues and Config buttons. There is
-//! no switch on it: which mods run is the launcher's choice, as the loader's is in NeoForge.
+//! a runtime switch for the build's optional built-in mods.
 //! [`ModsScreen::draw`] gives the screen's GUI calls; the options screens host it as
 //! `Page::Mods`.
 use crate::{
@@ -53,6 +53,7 @@ pub enum Action {
     Back,
     /// Config: the settings page of the native mod at this index of `ModList::installed`.
     Config(usize),
+    Switch(usize),
     /// Homepage, Issues or the license: this link, through a confirmation.
     Link(String),
     /// A click to copy the mod id or version.
@@ -78,6 +79,8 @@ struct Entry {
     index: Option<usize>,
     /// It has a settings page for Config to open.
     config: bool,
+    switch_on: Option<bool>,
+    switch_error: bool,
     /// Why it is not running, or that it is not on; stays above the scroller.
     status: Option<Text>,
     /// Dependency-policy notices, independently scrollable below the status.
@@ -289,9 +292,10 @@ impl ModsScreen {
             if let Some(png) = png {
                 icons.insert(key.clone(), png);
             }
+            let switch_on = info.filter(|i| i.built_in).map(|_| mods.is_on(index));
             let status = if let Some(problem) = &installed.problem {
                 Some(Text::literal(problem.clone()).with_color(RED))
-            } else if !mods.is_on(index) {
+            } else if switch_on.is_none() && !mods.is_on(index) {
                 Some(tr("horizon.mods.screen.off").with_color(d::GRAY))
             } else {
                 None
@@ -321,6 +325,8 @@ impl ModsScreen {
                 description: installed.description.clone(),
                 icon: has_icon.then_some(key),
                 index: Some(index),
+                switch_on,
+                switch_error: false,
                 config: installed
                     .native
                     .as_ref()
@@ -351,6 +357,13 @@ impl ModsScreen {
         screen.place();
         screen.refresh();
         screen
+    }
+
+    pub fn switch_result(&mut self, index: usize, on: bool, failed: bool) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.index == Some(index)) {
+            entry.switch_on = Some(on);
+            entry.switch_error = failed;
+        }
     }
 
     fn geo(&self) -> Geo {
@@ -577,7 +590,10 @@ impl ModsScreen {
         });
         // Room for an update notice, and its spacer.
         y += 9 + 10;
-        if let Some(status) = &e.status {
+        let error = e
+            .switch_error
+            .then(|| tr("horizon.mods.screen.save_failed").with_color(RED));
+        if let Some(status) = error.as_ref().or(e.status.as_ref()) {
             let status = lines(status.clone());
             let rows = status.len() as i32;
             out.push(Placed {
@@ -739,6 +755,7 @@ impl ModsScreen {
             let link = |url: &Option<String>| url.clone().map_or(Action::None, Action::Link);
             let action = match i {
                 0 => link(&e.homepage),
+                1 if e.switch_on.is_some() => e.index.map_or(Action::None, Action::Switch),
                 1 => link(&e.issues),
                 _ => match (e.config, e.index) {
                     (true, Some(index)) => Action::Config(index),
@@ -1006,14 +1023,23 @@ impl ModsScreen {
         let e = selected;
         let enabled = [
             e.is_some_and(|e| e.homepage.is_some()),
-            e.is_some_and(|e| e.issues.is_some()),
+            e.is_some_and(|e| e.switch_on.is_some() || e.issues.is_some()),
             e.is_some_and(|e| e.config && e.index.is_some()),
         ];
-        let labels = ["homepage", "issues", "config"];
+        let switch = match e.and_then(|e| e.switch_on) {
+            Some(true) => "horizon.mods.screen.enabled",
+            Some(false) => "horizon.mods.screen.disabled",
+            None => "horizon.mods.screen.issues",
+        };
+        let labels = [
+            "horizon.mods.screen.homepage",
+            switch,
+            "horizon.mods.screen.config",
+        ];
         for ((r, active), label) in g.buttons.into_iter().zip(enabled).zip(labels) {
             let hover = d::inside(mouse, r[0], r[1], r[2], r[3]);
             crate::widgets::widget_cursor(hover, active);
-            let text = tr(&format!("horizon.mods.screen.{label}"));
+            let text = tr(label);
             crate::widgets::record(
                 &text.plain(),
                 [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32],

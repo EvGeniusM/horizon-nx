@@ -9,6 +9,35 @@ use std::{
     path::Path,
 };
 
+/// Replace a settings file after its complete new contents have been written.
+pub fn write_config(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::{
+        io::Write,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (temporary, mut file) = loop {
+        let count = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temporary = path.with_extension(format!("tmp-{}-{count}", std::process::id()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let written = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
 pub const FILE: &str = "horizon-mods.txt";
 /// The `horizon-mods.txt` key of [`ModList::wasm_memory_cap_mib`].
 const WASM_MEMORY_CAP: &str = "wasm.memory_cap_mib";
@@ -56,6 +85,8 @@ pub struct ModInfo {
     pub icon: Option<std::sync::Arc<[u8]>>,
     /// Registration and dependency-policy warnings: translation key and literal arguments.
     pub warnings: Vec<(String, Vec<String>)>,
+    /// A built-in optional mod the game can switch from this screen.
+    pub built_in: bool,
 }
 impl ModInfo {
     pub fn of(manifest: &crate::Manifest, icon: Option<&crate::icon::Icon>) -> Self {
@@ -70,6 +101,7 @@ impl ModInfo {
             issues: manifest.issues.clone(),
             icon: icon.map(|icon| icon.bytes().into()),
             warnings: Vec::new(),
+            built_in: false,
         }
     }
 }
@@ -422,7 +454,7 @@ impl ModList {
             keys.remove(name);
         }
     }
-    pub fn save(&self, dir: &Path) {
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         let path = dir.join(FILE);
         if self.enabled.is_empty()
             && self.disabled.is_empty()
@@ -430,9 +462,25 @@ impl ModList {
             && self.wasm_memory_cap_mib.is_none()
             && !path.exists()
         {
-            return;
+            return Ok(());
         }
-        let _ = fs::write(path, self.serialize());
+        write_config(&path, self.serialize().as_bytes())
+    }
+
+    /// Keep a compiled optional mod inactive until it has an explicit true entry.
+    pub fn default_off(&mut self, id: &str) {
+        if !self.enabled.contains(id) {
+            self.disabled.insert(id.to_owned());
+        }
+    }
+
+    pub fn toggle_saved(&mut self, index: usize, dir: &Path) -> std::io::Result<()> {
+        let mut updated = self.clone();
+        updated.toggle(index);
+        updated.save(dir)?;
+        self.enabled = updated.enabled;
+        self.disabled = updated.disabled;
+        Ok(())
     }
     pub fn is_on(&self, i: usize) -> bool {
         self.installed.get(i).is_some_and(|m| {
@@ -477,6 +525,37 @@ impl ModList {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn embedded_switch_is_opt_in_and_only_changes_after_a_successful_save() {
+        let home = tempfile::tempdir().unwrap();
+        let mut mods = ModList::load(home.path());
+        mods.default_off("coords_hud");
+        mods.installed.push(Installed {
+            id: "coords_hud".into(),
+            title: "Coordinates HUD".into(),
+            description: String::new(),
+            problem: None,
+            dev: false,
+            native: Some(NativePage::default()),
+        });
+        assert!(!mods.is_on(0));
+        mods.enabled.insert("another".into());
+        fs::create_dir(home.path().join(FILE)).unwrap();
+        assert!(mods.toggle_saved(0, home.path()).is_err());
+        assert!(!mods.is_on(0));
+        assert!(mods.enabled.contains("another"));
+        fs::remove_dir(home.path().join(FILE)).unwrap();
+        mods.toggle_saved(0, home.path()).unwrap();
+        assert!(mods.is_on(0));
+        let mut restarted = ModList::load(home.path());
+        restarted.default_off("coords_hud");
+        assert_eq!(restarted.enabled, mods.enabled);
+        assert_eq!(restarted.disabled, mods.disabled);
+        mods.toggle_saved(0, home.path()).unwrap();
+        assert!(!mods.is_on(0));
+        assert_eq!(ModList::load(home.path()).disabled, mods.disabled);
+    }
+
     use super::*;
 
     #[test]
@@ -507,7 +586,7 @@ mod tests {
             wasm_memory_cap_mib: Some(64),
             ..ModList::default()
         };
-        only_cap.save(dir.path());
+        only_cap.save(dir.path()).unwrap();
         assert_eq!(ModList::load(dir.path()).wasm_memory_cap(), 64);
     }
 

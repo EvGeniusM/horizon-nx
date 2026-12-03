@@ -211,7 +211,9 @@ mod tests {
     struct TestHost {
         position: Option<[f64; 3]>,
         corner_shown: bool,
-        shown: Option<bool>,
+        shown: std::cell::Cell<Option<bool>>,
+        disabled: bool,
+        fail_save: bool,
         chat: Vec<Text>,
     }
 
@@ -229,7 +231,14 @@ mod tests {
 
     impl mod_api::prelude::ConfigHost for TestHost {
         fn on(&self, _: &str) -> bool {
-            true
+            !self.disabled
+        }
+
+        fn set_setting(&self, id: &str, key: &str, value: &str) {
+            assert_eq!((id, key), (ID, "shown"));
+            if !self.fail_save {
+                self.shown.set(Some(value.parse().unwrap()));
+            }
         }
         fn dimension(&self) -> &'static str {
             "minecraft:the_nether"
@@ -253,7 +262,7 @@ mod tests {
     }
     impl mod_api::prelude::ConfigClientHost for TestHost {
         fn setting_bool(&self, _: &str) -> Option<bool> {
-            self.shown
+            self.shown.get()
         }
 
         fn translate(&self, key: &str) -> Option<String> {
@@ -313,6 +322,62 @@ mod tests {
     }
 
     #[test]
+    fn disabled_commands_pass_through_and_failed_toggles_keep_the_saved_value() {
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = TestHost {
+            disabled: true,
+            ..Default::default()
+        };
+        let mut event = CommandEvent {
+            command: "coords",
+            cancelled: false,
+        };
+        assert!(matches!(
+            CoordsHud.command(&mut host, &mut event),
+            Flow::Continue
+        ));
+        let mut commands = Vec::new();
+        CoordsHud.register_client_commands(
+            &mut host,
+            &mut RegisterClientCommandsEvent {
+                commands: &mut commands,
+            },
+        );
+        assert!(commands.is_empty());
+        assert!(host.chat.is_empty());
+
+        host.disabled = false;
+        CoordsHud.register_client_commands(
+            &mut host,
+            &mut RegisterClientCommandsEvent {
+                commands: &mut commands,
+            },
+        );
+        assert_eq!(
+            commands
+                .iter()
+                .map(|command| command.usage.as_str())
+                .collect::<Vec<_>>(),
+            ["where", "coords"]
+        );
+        assert!(matches!(
+            CoordsHud.command(&mut host, &mut event),
+            Flow::Cancel
+        ));
+        assert_eq!(host.shown.get(), Some(false));
+        host.fail_save = true;
+        assert!(matches!(
+            CoordsHud.command(&mut host, &mut event),
+            Flow::Cancel
+        ));
+        assert_eq!(host.shown.get(), Some(false));
+        assert_eq!(
+            host.chat.pop(),
+            Some(Text::translate("coords_hud.chat.save_failed", vec![]))
+        );
+    }
+
+    #[test]
     fn hud_only_draws_for_a_visible_panel_in_a_free_corner_with_a_player() {
         use mod_api::{Corners, DrawContext};
         #[derive(Default)]
@@ -338,7 +403,7 @@ mod tests {
             (true, None, Some([0.0; 3]), vec![[2.0, 2.0, 104.0, 22.0]]),
         ] {
             host.corner_shown = corner;
-            host.shown = shown;
+            host.shown.set(shown);
             host.position = position;
             let mut draw = Draw::default();
             let mut corners = Corners::new(320.0, 240.0, 0.0);

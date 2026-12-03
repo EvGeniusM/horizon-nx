@@ -1242,7 +1242,28 @@ impl Loading {
                 }
                 // Mods' settings pages open only in a running game.
                 // The HUD editor needs a world: its button is inactive here.
-                Event::NativeSettings(_) | Event::NativeSetting(..) | Event::HudEditor => {}
+                Event::SwitchMod(index) => {
+                    let path = Game::options_path();
+                    if let Some(dir) = path.parent() {
+                        self.menu.options.switch_mod_saved(
+                            &mut self.settings.mods,
+                            index,
+                            &horizon_client::logging::shared_dir(dir),
+                        );
+                    }
+                }
+                Event::NativeSettings(i) => {
+                    self.menu.options.native_setting_error = false;
+                    Game::refresh_native_settings(&mut self.settings.mods, i);
+                }
+                Event::NativeSetting(i, j) => {
+                    if let Some((_, _, saved)) =
+                        Game::save_native_setting(&mut self.settings.mods, i, j)
+                    {
+                        self.menu.options.native_setting_error = !saved;
+                    }
+                }
+                Event::HudEditor => {}
                 // The startup menu runs before the game opens a control socket,
                 // and before its sound engine (no clicks, no volume previews,
                 // and no music tracks to list or play).
@@ -1351,7 +1372,11 @@ impl Loading {
             Action::Sounds => self.open_menu_options(Page::Sound),
             Action::Credits => self.open_menu_options(Page::Credits),
             Action::Mods => {
-                list_menu_mods(&mut self.settings.mods);
+                let native = self
+                    .options
+                    .as_ref()
+                    .map(|options| options.mods.native.as_ref());
+                list_menu_mods(&mut self.settings.mods, native);
                 self.open_menu_options(Page::Mods);
             }
             Action::OpenUri(uri) => super::packs::open_uri(&uri),
@@ -2036,15 +2061,42 @@ impl Loading {
 
 /// The Mods screen before a game exists lists the installed packages as `Game::start_mods`
 /// does, without what loading finds out (refusals, the native mods built in).
-fn list_menu_mods(mods: &mut horizon_client::mod_list::ModList) {
+fn list_menu_mods(
+    mods: &mut horizon_client::mod_list::ModList,
+    native: Option<&horizon_mod_package::runtime::Runtime>,
+) {
     use horizon_client::mod_list::{DIR, Installed, ModInfo};
     mods.installed.clear();
     mods.info.clear();
+    for package in native.into_iter().flat_map(|native| native.packages()) {
+        let Some(icon) = package.embedded_icon() else {
+            continue;
+        };
+        let m = &package.manifest;
+        let mut info = ModInfo::of(m, None);
+        info.icon = Some(icon.into());
+        info.built_in = true;
+        mods.info.insert(m.id.clone(), info);
+        mods.installed.push(Installed {
+            id: m.id.clone(),
+            title: format!("{} {}", m.name, m.version),
+            description: m.description.clone(),
+            problem: None,
+            dev: false,
+            native: Some(horizon_client::mod_list::NativePage {
+                mappings: Vec::new(),
+                settings: Game::native_page_settings(&m.id),
+            }),
+        });
+    }
     for path in horizon_mod_package::find(&Game::game_dir().join(DIR)) {
         let Ok(package) = horizon_mod_package::Package::read(&path) else {
             continue;
         };
         let m = &package.manifest;
+        if mods.info.get(&m.id).is_some_and(|info| info.built_in) {
+            continue;
+        }
         mods.info
             .insert(m.id.clone(), ModInfo::of(m, package.icon.as_ref()));
         mods.installed.push(Installed {
