@@ -14,7 +14,10 @@ pub mod entry;
 // shares (arismoko/horizon#2394, arismoko/horizon#3877).
 #[cfg(not(any(
     feature = "system-allocator",
-    all(target_os = "horizon", feature = "nx-allocator")
+    all(
+        target_os = "horizon",
+        any(feature = "nx-allocator", feature = "nx-allocator-cache")
+    )
 )))]
 #[global_allocator]
 static ALLOCATOR: horizon_threads::GameAllocator = horizon_threads::GAME_ALLOCATOR;

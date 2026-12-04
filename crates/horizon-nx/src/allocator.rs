@@ -1,5 +1,5 @@
-//! The `top_down_alloc` feature's global allocator. Rust's blocks of 256 KiB and up go in the
-//! top-down region at the top of the heap, the one NVK takes GPU memory from (bevy-horizon's
+//! The `allocator_cache` feature's global allocator. With `top_down_alloc`, Rust's blocks of
+//! 256 KiB and up go in the top-down region that NVK takes GPU memory from (bevy-horizon's
 //! `patches/mesa-switch/`); smaller ones go to newlib's malloc, as with Rust's `System`.
 //!
 //! On a desktop, malloc puts large blocks in their own `mmap` mappings, away from its small ones,
@@ -37,14 +37,19 @@ pub(crate) const LARGE: usize = 256 << 10;
 pub(crate) const MEDIUM: usize = 64 << 10;
 /// The region's granule (`NOUVEAU_HORIZON_REGION_GRANULE_B`): its blocks are whole granules,
 /// aligned to at least one.
+#[cfg(feature = "top_down_alloc")]
 const GRANULE: usize = 64 << 10;
 
+#[cfg(feature = "top_down_alloc")]
 unsafe extern "C" {
     /// A block in the region, or null when the region can't place it.
     fn nouveau_horizon_region_alloc(align: usize, size: usize) -> *mut u8;
     /// Frees a block, or the granules at the end of one, given the size asked for. Returns
     /// false, freeing nothing, when `ptr` isn't in the region.
     fn nouveau_horizon_region_free(ptr: *mut u8, size: usize) -> bool;
+}
+
+unsafe extern "C" {
     // newlib's (libc/stdlib/_mallocr.c). `malloc_usable_size` reads the block's own header and the
     // next block's, without malloc's lock.
     fn malloc(size: usize) -> *mut c_void;
@@ -114,23 +119,29 @@ pub(crate) fn configure_from_env() {
 }
 
 /// Bytes, in whole granules, in Rust's blocks in the region.
+#[cfg(feature = "top_down_alloc")]
 static REGION_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// Bytes in Rust's malloc blocks of [`LARGE`] and up.
 static MALLOC_LARGE_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// Bytes in Rust's malloc blocks from [`MEDIUM`] up to [`LARGE`].
 static MALLOC_MEDIUM_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// Large blocks the region couldn't place, which malloc took.
+#[cfg(feature = "top_down_alloc")]
 static LARGE_FALLBACKS: AtomicUsize = AtomicUsize::new(0);
 /// Small blocks malloc couldn't place, which the region took.
+#[cfg(feature = "top_down_alloc")]
 static SMALL_RESCUES: AtomicUsize = AtomicUsize::new(0);
 
 /// Where Rust's memory is, for the `[Memory]` lines. Reading it doesn't allocate.
 #[derive(Clone, Copy)]
 pub(crate) struct Figures {
+    #[cfg(feature = "top_down_alloc")]
     pub(crate) region: u64,
     pub(crate) malloc_large: u64,
     pub(crate) malloc_medium: u64,
+    #[cfg(feature = "top_down_alloc")]
     pub(crate) large_fallbacks: usize,
+    #[cfg(feature = "top_down_alloc")]
     pub(crate) small_rescues: usize,
     pub(crate) cache: small_blocks::Stats,
     pub(crate) medium: medium_blocks::Stats,
@@ -138,10 +149,13 @@ pub(crate) struct Figures {
 
 pub(crate) fn figures() -> Figures {
     Figures {
+        #[cfg(feature = "top_down_alloc")]
         region: REGION_BYTES.load(Relaxed) as u64,
         malloc_large: MALLOC_LARGE_BYTES.load(Relaxed) as u64,
         malloc_medium: MALLOC_MEDIUM_BYTES.load(Relaxed) as u64,
+        #[cfg(feature = "top_down_alloc")]
         large_fallbacks: LARGE_FALLBACKS.load(Relaxed),
+        #[cfg(feature = "top_down_alloc")]
         small_rescues: SMALL_RESCUES.load(Relaxed),
         cache: CACHE.stats(),
         medium: MCACHE.stats(),
@@ -150,6 +164,7 @@ pub(crate) fn figures() -> Figures {
 
 /// The granules a block of `size` bytes takes in the region. Can't overflow: a `Layout`'s size is
 /// at most `isize::MAX`.
+#[cfg(feature = "top_down_alloc")]
 fn rounded(size: usize) -> usize {
     size.div_ceil(GRANULE) * GRANULE
 }
@@ -158,6 +173,7 @@ fn rounded(size: usize) -> usize {
 /// `fake_heap_end`, and the region's lie at or above it. NVK moves `fake_heap_end` only past free
 /// memory (it grows the region only 16 MiB or more above the break, and shrinks it only up to
 /// its lowest block), so the answer for a live block never changes and needs no lock.
+#[cfg(feature = "top_down_alloc")]
 fn in_region(ptr: *mut u8) -> bool {
     ptr as usize >= crate::memory::heap_limit()
 }
@@ -177,6 +193,7 @@ fn count_malloc(size: usize, added: bool) {
     }
 }
 
+#[cfg(feature = "top_down_alloc")]
 unsafe fn region_alloc(layout: Layout, zeroed: bool) -> *mut u8 {
     let ptr = unsafe { nouveau_horizon_region_alloc(layout.align(), layout.size()) };
     if !ptr.is_null() {
@@ -218,11 +235,14 @@ fn or_after_drain(ptr: *mut u8, again: impl FnOnce() -> *mut u8) -> *mut u8 {
 
 unsafe fn allocate(layout: Layout, zeroed: bool) -> *mut u8 {
     if layout.size() >= LARGE {
-        let ptr = unsafe { region_alloc(layout, zeroed) };
-        if !ptr.is_null() {
-            return ptr;
+        #[cfg(feature = "top_down_alloc")]
+        {
+            let ptr = unsafe { region_alloc(layout, zeroed) };
+            if !ptr.is_null() {
+                return ptr;
+            }
+            LARGE_FALLBACKS.fetch_add(1, Relaxed);
         }
-        LARGE_FALLBACKS.fetch_add(1, Relaxed);
         let ptr = unsafe { malloc_alloc(layout, zeroed) };
         return or_after_drain(ptr, || unsafe { malloc_alloc(layout, zeroed) });
     }
@@ -240,18 +260,20 @@ unsafe fn allocate(layout: Layout, zeroed: bool) -> *mut u8 {
         },
     };
     let ptr = or_after_drain(small(), small);
-    if !ptr.is_null() {
-        return ptr;
-    }
     // malloc is full, but a free run in the region can still hold the block.
-    let ptr = unsafe { region_alloc(layout, zeroed) };
-    if !ptr.is_null() {
-        SMALL_RESCUES.fetch_add(1, Relaxed);
+    #[cfg(feature = "top_down_alloc")]
+    if ptr.is_null() {
+        let ptr = unsafe { region_alloc(layout, zeroed) };
+        if !ptr.is_null() {
+            SMALL_RESCUES.fetch_add(1, Relaxed);
+        }
+        return ptr;
     }
     ptr
 }
 
 unsafe fn deallocate(ptr: *mut u8, layout: Layout) {
+    #[cfg(feature = "top_down_alloc")]
     if in_region(ptr) {
         // False can't happen, by `in_region`'s reasoning; leaking the block is safer than giving
         // malloc memory that isn't its own.
@@ -272,6 +294,7 @@ unsafe fn deallocate(ptr: *mut u8, layout: Layout) {
 }
 
 /// Shrinks a region block in place, freeing its granules past `new_rounded`.
+#[cfg(feature = "top_down_alloc")]
 unsafe fn release_tail(ptr: *mut u8, new_rounded: usize, old_rounded: usize) {
     let tail = old_rounded - new_rounded;
     if unsafe { nouveau_horizon_region_free(ptr.add(new_rounded), tail) } {
@@ -306,6 +329,7 @@ unsafe impl GlobalAlloc for HorizonAllocator {
         // alignment, doesn't overflow `isize`.
         let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
 
+        #[cfg(feature = "top_down_alloc")]
         if in_region(ptr) {
             let (old_rounded, new_rounded) = (rounded(layout.size()), rounded(new_size));
             if new_rounded == old_rounded {
@@ -360,6 +384,7 @@ unsafe impl GlobalAlloc for HorizonAllocator {
             return unsafe { moved(ptr, layout, new, new_size) };
         }
 
+        #[cfg(feature = "top_down_alloc")]
         if new_size >= LARGE {
             let new = unsafe { region_alloc(new_layout, false) };
             if !new.is_null() {
@@ -375,15 +400,15 @@ unsafe impl GlobalAlloc for HorizonAllocator {
             count_malloc(new_size, true);
             return new;
         }
-        if new_size >= LARGE {
-            return new;
-        }
         // malloc is full, but a free run in the region can still hold the block.
-        let new = unsafe { region_alloc(new_layout, false) };
-        if new.is_null() {
-            return new;
+        #[cfg(feature = "top_down_alloc")]
+        if new_size < LARGE {
+            let new = unsafe { region_alloc(new_layout, false) };
+            if !new.is_null() {
+                SMALL_RESCUES.fetch_add(1, Relaxed);
+                return unsafe { moved(ptr, layout, new, new_size) };
+            }
         }
-        SMALL_RESCUES.fetch_add(1, Relaxed);
-        unsafe { moved(ptr, layout, new, new_size) }
+        new
     }
 }

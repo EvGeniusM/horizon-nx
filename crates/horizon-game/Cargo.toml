@@ -43,6 +43,7 @@ alloc-count = ["horizon-client/alloc-count"]
 windows-mimalloc = ["horizon-client/windows-mimalloc"]
 windows-segment-heap = ["horizon-client/windows-segment-heap"]
 nx-allocator = ["horizon-client/nx-allocator"]
+nx-allocator-cache = ["horizon-client/nx-allocator-cache"]
 deko3d = ["horizon-client/deko3d"]
 
 [build-dependencies]

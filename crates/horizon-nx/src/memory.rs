@@ -211,7 +211,7 @@ pub(crate) struct MallocFigures {
     region: u64,
     #[cfg(feature = "vulkan")]
     region_blocks: RegionBlocks,
-    #[cfg(feature = "top_down_alloc")]
+    #[cfg(feature = "allocator_cache")]
     rust: crate::allocator::Figures,
 }
 
@@ -254,7 +254,7 @@ impl MallocFigures {
             region,
             #[cfg(feature = "vulkan")]
             region_blocks,
-            #[cfg(feature = "top_down_alloc")]
+            #[cfg(feature = "allocator_cache")]
             rust: crate::allocator::figures(),
         }
     }
@@ -297,7 +297,7 @@ impl core::fmt::Display for MallocFigures {
                 self.region_blocks.gpu_fallbacks
             )?;
         }
-        #[cfg(feature = "top_down_alloc")]
+        #[cfg(feature = "allocator_cache")]
         {
             let rust = &self.rust;
             write!(
@@ -306,6 +306,7 @@ impl core::fmt::Display for MallocFigures {
                 mib(rust.malloc_large),
                 mib(rust.malloc_medium),
             )?;
+            #[cfg(feature = "top_down_alloc")]
             if rust.large_fallbacks != 0 {
                 write!(
                     f,
@@ -313,6 +314,7 @@ impl core::fmt::Display for MallocFigures {
                     rust.large_fallbacks
                 )?;
             }
+            #[cfg(feature = "top_down_alloc")]
             if rust.small_rescues != 0 {
                 write!(
                     f,

@@ -13,9 +13,10 @@ default = []
 # Without it, compat provides a null vkGetInstanceProcAddr so wgpu's Vulkan
 # backend links and reports no driver.
 vulkan = []
+# Enables the global allocator with small- and medium-block caches in front of newlib.
+allocator_cache = []
 # Rust's blocks of 256 KiB and up go in NVK's top-down heap region (allocator.rs).
-# Sets the `#[global_allocator]`, so a game with its own can't use it.
-top_down_alloc = ["vulkan"]
+top_down_alloc = ["allocator_cache", "vulkan"]
 # The game draws through deko3d (horizon-client's `deko3d`, third_party/wgpu_deko3d), which links
 # deko3d and UAM itself: NVK stays out, and `vulkan` (with `top_down_alloc`) is refused alongside
 # it (lib.rs). wgpu's Vulkan backend still links against compat's null vkGetInstanceProcAddr.
