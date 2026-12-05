@@ -92,18 +92,20 @@ impl BlockBehavior {
     /// Files: `block-properties.nbt`, `cached-collision.nbt`,
     /// `cached-support.nbt`, `survival-rules.json`,
     /// `survival-extra-definitions.json` and `placement-definitions.json`.
-    /// `asks_their_ground` is the block behaviours' answer to which templates ask the
+    /// `asks_their_ground` supplies the block behaviours' answer when survival needs it.
+    /// These are the templates that ask the
     /// ground they stand on (`Behaviours::states_asking_their_ground`), empty without them.
     pub(super) fn load(
         dir: &Path,
         registry: &'static BlockRegistry,
         tags: &BTreeMap<String, Vec<String>>,
         fluid_tags: &BTreeMap<String, Vec<String>>,
-        asks_their_ground: BTreeSet<BlockStateId>,
+        asks_their_ground: impl FnOnce() -> BTreeSet<BlockStateId>,
     ) -> Result<Option<Self>, GeneratorError> {
         if !dir.join("block-properties.nbt").exists() {
             return Ok(None);
         }
+        let started = std::time::Instant::now();
         let read = |name: &str| -> Result<BlockTableFile<'static>, GeneratorError> {
             BlockTableFile::open(&dir.join(name), registry)
                 .map_err(|e| resource(format!("{name}: {e}")))
@@ -149,6 +151,10 @@ impl BlockBehavior {
             ignition_odds: serde_json::from_value(extra["ignition_odds"].clone())?,
             fence_gates: serde_json::from_value(extra["fence_gates"].clone())?,
         };
+        let tables = started.elapsed();
+        let waiting = std::time::Instant::now();
+        let asks_their_ground = asks_their_ground();
+        let waited = waiting.elapsed();
         let survival = BlockSurvivalRegistry::new(
             registry,
             &properties,
@@ -160,6 +166,10 @@ impl BlockBehavior {
             asks_their_ground,
         )?;
         let placement = json("placement-definitions.json")?;
+        log::info!(
+            "Worldgen block tables ready in {:?}, prepared in {tables:?}, waited {waited:?} for behaviours",
+            started.elapsed()
+        );
         Ok(Some(Self {
             double_plants: serde_json::from_value(placement["double_plants"].clone())?,
             mossy_carpets: serde_json::from_value(placement["mossy_carpets"].clone())?,
