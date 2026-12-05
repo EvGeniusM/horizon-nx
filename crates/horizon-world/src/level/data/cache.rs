@@ -832,6 +832,8 @@ fn write_snapshot(
             .open(&tmp)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
+        // The Switch's SD filesystem refuses to rename an open file.
+        drop(file);
         fs::rename(&tmp, &path)
     })();
     if result.is_err() {
