@@ -4,19 +4,19 @@
 use winit::keyboard::KeyCode;
 
 macro_rules! actions {
-    ($($variant:ident, $name:literal, $key:expr;)*) => {
+    ($($(#[$attr:meta])* $variant:ident, $name:literal, $key:expr;)*) => {
         /// A key mapping, or a pad-only action.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum Action {
-            $($variant,)*
+            $($(#[$attr])* $variant,)*
         }
         impl Action {
             /// In `Options.keyMappings` order, then Horizon's own mappings, the pad-only actions last.
-            pub const ALL: &[Action] = &[$(Action::$variant,)*];
+            pub const ALL: &[Action] = &[$($(#[$attr])* Action::$variant,)*];
             /// The saved name: vanilla's for a mapping, `pad.*` for Horizon's own.
             pub fn name(self) -> &'static str {
                 match self {
-                    $(Action::$variant => $name,)*
+                    $($(#[$attr])* Action::$variant => $name,)*
                 }
             }
             /// The default key the game's held state keeps this action under. `None` for what
@@ -25,7 +25,7 @@ macro_rules! actions {
             /// defaults are other mappings' keys.
             pub fn key(self) -> Option<KeyCode> {
                 match self {
-                    $(Action::$variant => $key,)*
+                    $($(#[$attr])* Action::$variant => $key,)*
                 }
             }
         }
@@ -99,6 +99,8 @@ actions! {
     HotbarPrevious, "pad.hotbarPrevious", None;
     HotbarNext, "pad.hotbarNext", None;
     Radial, "pad.radial", None;
+    #[cfg(feature = "switch-mods")]
+    Zoom, "pad.zoom", None;
 }
 
 impl Action {

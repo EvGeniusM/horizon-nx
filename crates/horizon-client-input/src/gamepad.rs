@@ -255,6 +255,8 @@ pub const HOTBAR_PREVIOUS: &str = "pad.hotbarPrevious";
 pub const HOTBAR_NEXT: &str = "pad.hotbarNext";
 /// Held, opens the radial menu (`radial.rs`).
 pub const RADIAL: &str = "pad.radial";
+#[cfg(feature = "switch-mods")]
+pub const ZOOM: &str = "pad.zoom";
 
 mod radial_file;
 pub mod store;
@@ -284,6 +286,8 @@ pub const ACTIONS: &[(&str, Option<Button>)] = &[
     ("key.pickItem", Some(Button::DPadLeft)),
     ("key.chat", Some(Button::DPadUp)),
     (RADIAL, Some(Button::DPadRight)),
+    #[cfg(feature = "switch-mods")]
+    (ZOOM, None),
     ("key.advancements", None),
     ("key.playerlist", None),
     ("key.command", None),
@@ -337,6 +341,8 @@ pub fn route(action: &str) -> Option<Route> {
         HOTBAR_PREVIOUS => Some(Route::HotbarStep { next: false }),
         HOTBAR_NEXT => Some(Route::HotbarStep { next: true }),
         RADIAL => Some(Route::Radial),
+        #[cfg(feature = "switch-mods")]
+        ZOOM => Some(Route::Held),
         "key.sneak" => Some(Route::Sneak),
         "key.screenshot" => Some(Route::Screenshot),
         "key.smoothCamera" => Some(Route::SmoothCamera),
@@ -362,6 +368,8 @@ pub fn action_caption(action: &str) -> &str {
         HOTBAR_PREVIOUS => "Hotbar: Previous Slot",
         HOTBAR_NEXT => "Hotbar: Next Slot",
         RADIAL => RADIAL_CAPTION,
+        #[cfg(feature = "switch-mods")]
+        ZOOM => "horizon.pad.action.zoom",
         other => other,
     }
 }
@@ -2014,6 +2022,17 @@ mod tests {
         for (action, _) in ACTIONS {
             assert!(route(action).is_some(), "{action} has nowhere to go");
         }
+    }
+
+    #[cfg(feature = "switch-mods")]
+    #[test]
+    fn zoom_hold_keeps_its_own_saved_gamepad_binding() {
+        let saved = PadSettings::parse("bindLayout:2\nbind_pad.zoom:east\n");
+        assert_eq!(saved.actions_of(Button::East), ["pad.zoom"]);
+        assert_eq!(saved.actions_of(Button::LeftBumper), [HOTBAR_PREVIOUS]);
+        assert_eq!(saved.actions_of(Button::RightBumper), [HOTBAR_NEXT]);
+        assert_eq!(route("pad.zoom"), Some(Route::Held));
+        assert_eq!(PadSettings::default().binding("pad.zoom"), None);
     }
 
     #[test]

@@ -495,6 +495,8 @@ impl Game<'_> {
         }
         let threshold = self.settings.controller.trigger_threshold;
         let edges = self.pad.edges.update(&state, threshold);
+        #[cfg(feature = "switch-mods")]
+        let edges = self.switch_pad_zoom_order(edges);
         if activity && self.pad_focused() {
             self.last_input = Instant::now();
             self.pad.in_use = true;
@@ -633,6 +635,63 @@ impl Game<'_> {
             && self.pad.in_use
     }
 
+    /// The actual button state avoids extending zoom until the next simulation tick.
+    #[cfg(feature = "switch-mods")]
+    pub(in crate::game) fn switch_pad_zoom_held(&self) -> bool {
+        self.settings.controller.enabled
+            && self.pad_focused()
+            && !self.pad_in_menu()
+            && !self.pad_radial_captures()
+            && self.on("zoom")
+            && Button::ALL.into_iter().any(|button| {
+                self.pad.edges.is_held(button)
+                    && self.pad.actions[button as usize].contains(&gamepad::ZOOM)
+            })
+    }
+
+    #[cfg(feature = "switch-mods")]
+    fn switch_zoom_is_loaded(&self) -> bool {
+        use mod_api::__private::game::Fields;
+        self.on("zoom")
+            && mod_api::__private::mods()
+                .iter()
+                .any(|entry| entry.fields().id == "zoom")
+    }
+
+    /// A hold and a bumper pressed in the same poll act as a chord.
+    #[cfg(feature = "switch-mods")]
+    fn switch_pad_zoom_order(&self, mut edges: Vec<(Button, bool)>) -> Vec<(Button, bool)> {
+        if let Some(hold) = self.settings.controller.binding(gamepad::ZOOM)
+            && edges.contains(&(hold, true))
+            && !self.pad_in_menu()
+            && !self.pad_radial_captures()
+            && self.switch_zoom_is_loaded()
+        {
+            edges.sort_by_key(|&(button, down)| {
+                down && button != hold && matches!(button, Button::LeftBumper | Button::RightBumper)
+            });
+        }
+        edges
+    }
+
+    /// While Zoom supplies the view, a bumper is reserved for its scroll step.
+    #[cfg(feature = "switch-mods")]
+    fn switch_pad_zoom_scroll(&mut self, button: Button) -> bool {
+        let step = match button {
+            Button::LeftBumper => -1,
+            Button::RightBumper => 1,
+            _ => return false,
+        };
+        if !self.is_down("zoom", "zoom")
+            || !self.switch_zoom_is_loaded()
+            || self.native_zoom_now().is_none()
+        {
+            return false;
+        }
+        self.hotbar_scroll_canceled([0.0, f64::from(step)], [0, step]);
+        true
+    }
+
     fn pad_button(
         &mut self,
         event_loop: &dyn EventLoopCtl,
@@ -666,6 +725,10 @@ impl Game<'_> {
             }
         } else if button == Button::Start {
             return if down { self.pad_back() } else { Ok(()) };
+        }
+        #[cfg(feature = "switch-mods")]
+        if down && playing && self.switch_pad_zoom_scroll(button) {
+            return Ok(());
         }
         // Releases always reach the mappings, so nothing stays held when a
         // screen opened in between.

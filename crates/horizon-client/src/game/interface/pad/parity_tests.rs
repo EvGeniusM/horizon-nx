@@ -161,6 +161,87 @@ fn bumpers_step_the_hotbar_where_the_wheel_does() {
     });
 }
 
+#[cfg(feature = "switch-mods")]
+#[test]
+#[ignore = "daily"]
+fn bumpers_adjust_held_zoom_without_changing_the_hotbar_slot() {
+    struct Zoom(std::sync::Arc<std::sync::Mutex<Vec<f64>>>);
+
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for Zoom {
+        fn zoom(
+            &self,
+            host: &dyn mod_api::ClientHost,
+            _: &mut mod_api::ZoomEvent,
+        ) -> Option<mod_api::Zoom> {
+            host.is_down("zoom", "zoom").then_some(mod_api::Zoom {
+                factor: 4.0,
+                smooth: true,
+                turn: 0.25,
+            })
+        }
+
+        fn mouse_scrolling(
+            &self,
+            host: &mut dyn mod_api::ClientHost,
+            event: &mut mod_api::MouseScrollingEvent,
+        ) -> mod_api::Flow {
+            if host.is_down("zoom", "zoom") {
+                self.0.lock().unwrap().push(event.scroll[1]);
+            }
+            mod_api::Flow::Continue
+        }
+    }
+
+    let scroll = std::sync::Arc::default();
+    let mods = vec![mod_api::ModEntry::new(
+        "zoom",
+        Box::new(Zoom(std::sync::Arc::clone(&scroll))),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        playing(|game| {
+            use horizon_client::gamepad::{HOTBAR_NEXT, HOTBAR_PREVIOUS, ZOOM};
+            with_player(game);
+            game.settings.controller.bind("key.sneak", None);
+            game.settings
+                .controller
+                .bind(ZOOM, Some(Button::RightStick));
+            game.selected = 4;
+            game.pad.virtual_input = true;
+
+            let mut state = PadState::default();
+            state.set(Button::RightStick, true);
+            state.set(Button::RightBumper, true);
+            let edges = game.pad.edges.update(&state, 0.4);
+            for (button, down) in game.switch_pad_zoom_order(edges) {
+                game.pad_button(&NoEventLoop, button, down).unwrap();
+            }
+            assert!(game.is_down("zoom", "zoom"));
+            assert_eq!(game.selected, 4);
+
+            let mut edge = |game: &mut Game, button, down| {
+                state.set(button, down);
+                game.pad.edges.update(&state, 0.4);
+                game.pad_button(&NoEventLoop, button, down).unwrap();
+            };
+
+            edge(game, Button::RightBumper, false);
+            edge(game, Button::LeftBumper, true);
+            assert_eq!(game.selected, 4);
+            edge(game, Button::LeftBumper, false);
+            edge(game, Button::RightStick, false);
+            assert!(!game.is_down("zoom", "zoom"));
+            pad_press(game, Button::RightBumper, HOTBAR_NEXT);
+            assert_eq!(game.selected, 5);
+            pad_release(game, Button::RightBumper);
+            pad_press(game, Button::LeftBumper, HOTBAR_PREVIOUS);
+            assert_eq!(game.selected, 4);
+        });
+    });
+    assert_eq!(*scroll.lock().unwrap(), [1.0, -1.0]);
+}
+
 #[test]
 #[ignore = "daily"]
 fn a_spectators_bumpers_set_the_flying_speed_as_the_wheel_does() {

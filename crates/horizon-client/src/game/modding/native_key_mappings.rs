@@ -123,11 +123,16 @@ impl Game<'_> {
     /// `KeyMapping.isDown`: held, while its conflict context and modifiers are active. Nothing is
     /// down behind a screen, which released them all.
     pub(in crate::game) fn is_down(&self, mod_id: &str, id: &str) -> bool {
-        !self.mod_mappings_screen_open()
-            && self
-                .native_input
+        if self.mod_mappings_screen_open() {
+            return false;
+        }
+        let held =
+            self.native_input
                 .mappings
-                .is_down(mod_id, id, glfw_modifiers(self.modifiers), false)
+                .is_down(mod_id, id, glfw_modifiers(self.modifiers), false);
+        #[cfg(feature = "switch-mods")]
+        let held = held || ((mod_id, id) == ("zoom", "zoom") && self.switch_pad_zoom_held());
+        held
     }
     /// `KeyMapping.consumeClick`. Behind a screen there is none: the screen released them all.
     pub(in crate::game) fn consume_click(&mut self, mod_id: &str, id: &str) -> bool {

@@ -23,6 +23,7 @@ horizon-theme = { path = "../horizon-theme" }
 
 [features]
 controllers = []
+switch-mods = []
 
 [lints]
 workspace = true
