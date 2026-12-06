@@ -1,0 +1,3 @@
+# Use prepared resources in HORIZON_TEST_RESOURCES and run the feature-gated gameplay check.
+# cargo test -p horizon-client --features switch-mods --lib -- game::pad::parity_tests::bumpers_adjust_held_zoom_without_changing_the_hotbar_slot --exact --ignored
+horizon-client game::pad::parity_tests::bumpers_adjust_held_zoom_without_changing_the_hotbar_slot by-hand manual # requires switch-mods and prepared resources

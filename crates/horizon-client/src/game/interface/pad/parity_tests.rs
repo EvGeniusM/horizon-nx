@@ -163,7 +163,7 @@ fn bumpers_step_the_hotbar_where_the_wheel_does() {
 
 #[cfg(feature = "switch-mods")]
 #[test]
-#[ignore = "daily"]
+#[ignore = "requires switch-mods and prepared game resources"]
 fn bumpers_adjust_held_zoom_without_changing_the_hotbar_slot() {
     struct Zoom(std::sync::Arc<std::sync::Mutex<Vec<f64>>>);
 

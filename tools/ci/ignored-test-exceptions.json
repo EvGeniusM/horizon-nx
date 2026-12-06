@@ -456,6 +456,14 @@
     "rationale": "The Rust side of the interaction-click parity harness, run by its own driver: python tools/test_interaction_click_parity.py compiles the vanilla oracle, runs it, then exact-selects this test with --ignored --exact and HORIZON_INTERACTION_CLICK_TRACE pointing at its trace file, and compares the two JSON outputs case by case. The test writes no trace and asserts nothing without that variable, so daily shards have nothing to run here; the driver runs it wherever the harness runs (the parity job, which a maintainer starts on a fork's pull request, and main's own parity run)."
   },
   {
+    "package": "horizon-client",
+    "target": "lib",
+    "test": "game::pad::parity_tests::bumpers_adjust_held_zoom_without_changing_the_hotbar_slot",
+    "path": "crates/horizon-client/src/game/interface/pad/parity_tests.rs",
+    "reason": "requires switch-mods and prepared game resources",
+    "rationale": "The Switch mod support feature is outside the daily matrix. The manual policy row provides the exact command and resource fixture for the controller gameplay test."
+  },
+  {
     "package": "horizon-client-core",
     "target": "lib",
     "test": "lang::tests::every_lang_file_of_a_pack_reads",
