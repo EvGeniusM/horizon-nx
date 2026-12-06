@@ -255,7 +255,8 @@ impl Game<'_> {
             .to_path_buf();
         let data = next_root
             .as_ref()
-            .map_or(&self.pack.data_source, |root| root.data());
+            .map_or(&self.pack.data_source, |root| root.data())
+            .clone();
         let changes = next_root
             .as_ref()
             .map_or(&self.pack.data_changes, |root| root.data_changes());
@@ -263,7 +264,7 @@ impl Game<'_> {
         let stack = pack_stack(
             &self.world_root,
             &resources,
-            data,
+            &data,
             changes,
             self.cmds.vanilla_disabled,
             enabled_features,
@@ -284,7 +285,7 @@ impl Game<'_> {
         }
         let prepared = self.begin_condition_reload(&stack, &resources)?;
         let context = self
-            .prepare_loop_context(&resources)
+            .prepare_loop_context(&resources, &data)
             .map_err(|error| ReloadStageError::DataSource(error.to_string()))?;
         let prepared = self.apply_server_reload_callbacks(prepared);
         let world = if run_load && self.remote.is_none() {
@@ -357,8 +358,13 @@ impl Game<'_> {
         registries.item_modifiers = store.item_modifiers.keys().cloned().collect();
         // On world open the content tables get the world's packs only after this: the
         // candidate's own loot tables are named here, as its predicates and modifiers are.
-        let pack_tables = store.files.keys().filter_map(|id| id.strip_prefix("loot_table/"));
-        registries.loot_tables.extend(pack_tables.map(str::to_owned));
+        let pack_tables = store
+            .files
+            .keys()
+            .filter_map(|id| id.strip_prefix("loot_table/"));
+        registries
+            .loot_tables
+            .extend(pack_tables.map(str::to_owned));
         registries.loot_tables.sort();
         registries.loot_tables.dedup();
         let sources = registries
@@ -1440,7 +1446,7 @@ impl Game<'_> {
             }
         };
         let root = self.options.resources.clone();
-        let context = match self.prepare_loop_context(&root) {
+        let context = match self.prepare_loop_context(&root, &self.pack.data_source) {
             Ok(context) => context,
             Err(error) => {
                 self.fns.enabled = previous_enabled;

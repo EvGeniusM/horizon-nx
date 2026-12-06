@@ -521,7 +521,7 @@ impl Game<'_> {
             ui_metadata,
             language,
         } = staged;
-        let loop_context = self.prepare_loop_context(&root)?;
+        let loop_context = self.prepare_loop_context(&root, &pack.data_source)?;
         // Refresh modifiers from the newly staged packs, including removals.
         let tab_modifiers = horizon_client::polytone_creative_tabs::TabModifier::read_all(&root);
         self.creative_screen.set_pack_modifiers(tab_modifiers);
@@ -722,14 +722,19 @@ struct ServerStack {
 /// replaces thousands of small SD requests when reading a typical downloaded ZIP.
 fn open_server_packs(load: &[(u128, PathBuf)]) -> horizon_client::Result<Vec<Pack>> {
     use horizon_assets::{resource_source::ResourceSource, zip::Zip};
-    let mut budget = if cfg!(target_os = "horizon") { 24 << 20 } else { 0 };
+    let mut budget = if cfg!(target_os = "horizon") {
+        24 << 20
+    } else {
+        0
+    };
     let initial_budget = budget;
     let packs = load
         .iter()
         .map(|(id, path)| {
             let archive = Zip::open_with_read_ahead(path, &mut budget)?;
-            packs::server_pack(*id, path, ResourceSource::opened_archive(archive))
-                .ok_or_else(|| format!("invalid resource pack metadata in {}", path.display()).into())
+            packs::server_pack(*id, path, ResourceSource::opened_archive(archive)).ok_or_else(
+                || format!("invalid resource pack metadata in {}", path.display()).into(),
+            )
         })
         .collect::<horizon_client::Result<_>>()?;
     if initial_budget != budget {

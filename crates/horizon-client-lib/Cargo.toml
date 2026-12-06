@@ -128,6 +128,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 wgpu = { version = "30.0.1", default-features = false, features = ["gles"] }
 
 [features]
+switch-mods = []
 # Scoped observations for compiled-guest executor tests only.
 test-payload-probe = []
 # Isolated server-publication slots for resource-backed game fixtures only.

@@ -27,6 +27,7 @@ path = "src/main.rs"
 test = false
 
 [features]
+switch-mods = ["horizon-client/switch-mods", "horizon-mod-host/switch-mods"]
 # horizon-client/client-lib-default: one build of the game whether or not horizon-client-lib is also named.
 default = ["audio", "controllers", "horizon-extras", "horizon-client/client-lib-default"]
 audio = ["horizon-client/audio"]
@@ -41,6 +42,7 @@ alloc-count = ["horizon-client/alloc-count"]
 windows-mimalloc = ["horizon-client/windows-mimalloc"]
 windows-segment-heap = ["horizon-client/windows-segment-heap"]
 nx-allocator = ["horizon-client/nx-allocator"]
+nx-allocator-cache = ["horizon-client/nx-allocator-cache"]
 deko3d = ["horizon-client/deko3d"]
 
 [build-dependencies]

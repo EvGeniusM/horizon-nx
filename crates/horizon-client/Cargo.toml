@@ -140,6 +140,7 @@ winit = { version = "0.30.13", features = ["android-native-activity"] }
 wgpu = { version = "30.0.1", default-features = false, features = ["gles"] }
 
 [features]
+switch-mods = ["horizon-client-lib/switch-mods"]
 # Source retention only: not compiled/tested on the fork; incompatible with typed residency.
 # Do not enable (including via --all-features); integration is tracked in arismoko/horizon#3491.
 upstream-parallel-mobs = ["horizon-gameplay/upstream-parallel-mobs"]
@@ -186,6 +187,8 @@ windows-segment-heap = []
 # Switch: horizon-nx's allocator (caches in front of newlib's malloc, and the top-down region) as
 # the global allocator instead of mimalloc.
 nx-allocator = ["horizon-nx/top_down_alloc"]
+# Use the newlib caches with any Switch renderer.
+nx-allocator-cache = ["horizon-nx/allocator_cache"]
 # Switch: draw through deko3d, the console's own GPU API (third_party/wgpu_deko3d), instead of
 # Vulkan and NVK (`horizon-nx/vulkan`). Exclusive with `horizon-nx/vulkan` and `nx-allocator`,
 # which takes NVK's top-down region (horizon-nx's `deko3d`).

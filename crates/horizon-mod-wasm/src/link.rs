@@ -11,13 +11,51 @@
 //! std serves its whole group.
 //!
 //! Every module here comes from a mod: no input panics, and every refusal names the member.
+use crate::vm::{
+    self, Engine, Extern, ExternType, Func, Global, Instance, Memory, MemoryType, Module,
+    Mutability, RefType, Store, Table, TableType, Val,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 use wasmparser::{KnownCustom, Parser, Payload};
-use wasmtime::{
-    Engine, Extern, ExternType, Global, GlobalType, Instance, Memory, MemoryType, Module,
-    Mutability, RefType, Store, Table, TableType, Val, ValType,
-};
+#[cfg(not(target_os = "horizon"))]
+use wasmtime::{GlobalType, ValType};
+
+#[cfg(not(target_os = "horizon"))]
+const FUNCREF: RefType = RefType::FUNCREF;
+#[cfg(target_os = "horizon")]
+const FUNCREF: RefType = RefType::Func;
+
+fn global_i32<T: 'static>(
+    store: &mut Store<T>,
+    value: i32,
+    mutability: Mutability,
+) -> Result<Global, vm::Error> {
+    #[cfg(not(target_os = "horizon"))]
+    return Global::new(
+        store,
+        GlobalType::new(ValType::I32, mutability),
+        Val::I32(value),
+    );
+    #[cfg(target_os = "horizon")]
+    Ok(Global::new(store, Val::I32(value), mutability))
+}
+
+fn set_table_func<T: 'static>(
+    table: &Table,
+    store: &mut Store<T>,
+    slot: u32,
+    function: Func,
+) -> Result<(), vm::Error> {
+    #[cfg(not(target_os = "horizon"))]
+    return table.set(store, u64::from(slot), function.into());
+    #[cfg(target_os = "horizon")]
+    Ok(table.set(
+        store,
+        u64::from(slot),
+        wasmi::Nullable::Val(function).into(),
+    )?)
+}
 
 const PAGE: u64 = 65536;
 /// The shadow stack the members share, below their data.
@@ -52,11 +90,13 @@ pub enum LinkError {
     /// The member did not compile or instantiate (a type that doesn't match its provider's).
     Instantiate { member: String, why: String },
     /// A child compile exceeded its runtime budget; this is not malformed code.
+    #[cfg(not(target_os = "horizon"))]
     CompileTimeout {
         member: String,
         budget: crate::compile_budget::CompileBudget,
     },
     /// Bounded compilation was unavailable; never retry without the applied budget.
+    #[cfg(not(target_os = "horizon"))]
     CompileUnavailable {
         member: String,
         budget: crate::compile_budget::CompileBudget,
@@ -88,9 +128,11 @@ impl fmt::Display for LinkError {
                 second,
             } => write!(f, "{second}: exports {symbol}, which {first} already does"),
             Self::Instantiate { member, why } => write!(f, "{member}: {why}"),
+            #[cfg(not(target_os = "horizon"))]
             Self::CompileTimeout { member, budget } => {
                 write!(f, "{member}: compilation time limit exceeded: {budget}")
             }
+            #[cfg(not(target_os = "horizon"))]
             Self::CompileUnavailable {
                 member,
                 budget,
@@ -125,9 +167,11 @@ impl fmt::Display for LinkError {
 
 impl std::error::Error for LinkError {}
 
+#[cfg(not(target_os = "horizon"))]
 impl LinkError {
     pub(crate) fn compile(member: &str, error: wasmtime::Error) -> Self {
         if let Some(timeout) = error.downcast_ref::<crate::module_cache::CompileTimeout>() {
+            #[cfg(not(target_os = "horizon"))]
             Self::CompileTimeout {
                 member: member.to_owned(),
                 budget: timeout.0,
@@ -135,6 +179,7 @@ impl LinkError {
         } else if let Some(unavailable) =
             error.downcast_ref::<crate::module_cache::CompileUnavailable>()
         {
+            #[cfg(not(target_os = "horizon"))]
             Self::CompileUnavailable {
                 member: member.to_owned(),
                 budget: unavailable.budget,
@@ -170,20 +215,31 @@ impl<T: 'static> Group<T> {
         members: &[Member<'_>],
         host: impl FnMut(&mut Store<T>, &str, &str) -> Option<Extern>,
     ) -> Result<Self, LinkError> {
-        Self::link_cached_with(store, members, None, host)
+        Self::link_cached_with(
+            store,
+            members,
+            #[cfg(not(target_os = "horizon"))]
+            None,
+            host,
+        )
     }
 
     pub(crate) fn link_cached_with(
         mut store: Store<T>,
         members: &[Member<'_>],
-        cache: Option<&crate::module_cache::ModuleCache>,
+        #[cfg(not(target_os = "horizon"))] cache: Option<&crate::module_cache::ModuleCache>,
         mut host: impl FnMut(&mut Store<T>, &str, &str) -> Option<Extern>,
     ) -> Result<Self, LinkError> {
         let _timer = crate::load_times::timer(crate::load_times::Phase::Group);
         let engine = store.engine();
         let mut parsed = Vec::with_capacity(members.len());
         for member in members {
-            parsed.push(Layout::read(engine, member, cache)?);
+            parsed.push(Layout::read(
+                engine,
+                member,
+                #[cfg(not(target_os = "horizon"))]
+                cache,
+            )?);
         }
         let mut next = STACK;
         let mut table_next = 1u64;
@@ -219,7 +275,7 @@ impl<T: 'static> Group<T> {
                 })?;
             got_funcs += layout.got_funcs;
         }
-        let load = |why: wasmtime::Error, member: &str| LinkError::Instantiate {
+        let load = |why: vm::Error, member: &str| LinkError::Instantiate {
             member: member.to_owned(),
             why: format!("{why:#}"),
         };
@@ -231,16 +287,15 @@ impl<T: 'static> Group<T> {
         let table_len = table_next + got_funcs;
         let table = Table::new(
             &mut store,
-            TableType::new(RefType::FUNCREF, table_len as u32, None),
+            TableType::new(FUNCREF, table_len as u32, None),
+            #[cfg(not(target_os = "horizon"))]
             wasmtime::Ref::Func(None),
+            #[cfg(target_os = "horizon")]
+            wasmi::Ref::null(FUNCREF),
         )
         .map_err(|e| load(e, "group"))?;
-        let stack = Global::new(
-            &mut store,
-            GlobalType::new(ValType::I32, Mutability::Var),
-            Val::I32(STACK as i32),
-        )
-        .map_err(|e| load(e, "group"))?;
+        let stack =
+            global_i32(&mut store, STACK as i32, Mutability::Var).map_err(|e| load(e, "group"))?;
 
         // Where each exported function and data symbol is, by name.
         let mut symbols: BTreeMap<String, (usize, Extern)> = BTreeMap::new();
@@ -252,7 +307,12 @@ impl<T: 'static> Group<T> {
             let own_exports: BTreeMap<_, _> = layout
                 .module
                 .exports()
-                .map(|e| (e.name().to_owned(), e.ty()))
+                .map(|e| {
+                    let ty = e.ty();
+                    #[cfg(target_os = "horizon")]
+                    let ty = ty.clone();
+                    (e.name().to_owned(), ty)
+                })
                 .collect();
             let mut self_funcs = BTreeMap::new();
             let mut self_data = Vec::new();
@@ -270,33 +330,29 @@ impl<T: 'static> Group<T> {
                         ("env", "__indirect_function_table", _) => Extern::Table(table),
                         ("env", "__stack_pointer", _) => Extern::Global(stack),
                         ("env", "__memory_base", _) => Extern::Global(
-                            Global::new(
-                                &mut store,
-                                GlobalType::new(ValType::I32, Mutability::Const),
-                                Val::I32(layout.memory_base as i32),
-                            )
-                            .map_err(|e| load(e, member.name))?,
+                            global_i32(&mut store, layout.memory_base as i32, Mutability::Const)
+                                .map_err(|e| load(e, member.name))?,
                         ),
                         ("env", "__table_base", _) => Extern::Global(
-                            Global::new(
-                                &mut store,
-                                GlobalType::new(ValType::I32, Mutability::Const),
-                                Val::I32(layout.table_base as i32),
-                            )
-                            .map_err(|e| load(e, member.name))?,
+                            global_i32(&mut store, layout.table_base as i32, Mutability::Const)
+                                .map_err(|e| load(e, member.name))?,
                         ),
                         (
                             "GOT.mem" | "env",
                             "__heap_base" | "__data_end",
                             ExternType::Global(ty),
                         ) => Extern::Global(
-                            Global::new(&mut store, ty, Val::I32(next.next_multiple_of(16) as i32))
-                                .map_err(|e| load(e, member.name))?,
+                            global_i32(
+                                &mut store,
+                                next.next_multiple_of(16) as i32,
+                                ty.mutability(),
+                            )
+                            .map_err(|e| load(e, member.name))?,
                         ),
                         ("GOT.mem" | "env", "__heap_end", ExternType::Global(ty)) => {
                             let end = memory.data_size(&store) as i32;
                             Extern::Global(
-                                Global::new(&mut store, ty, Val::I32(end))
+                                global_i32(&mut store, end, ty.mutability())
                                     .map_err(|e| load(e, member.name))?,
                             )
                         }
@@ -308,12 +364,8 @@ impl<T: 'static> Group<T> {
                                 if !matches!(own_exports.get(symbol), Some(ExternType::Global(_))) {
                                     return Err(unresolved());
                                 }
-                                let global = Global::new(
-                                    &mut store,
-                                    GlobalType::new(ValType::I32, Mutability::Var),
-                                    Val::I32(0),
-                                )
-                                .map_err(|e| load(e, member.name))?;
+                                let global = global_i32(&mut store, 0, Mutability::Var)
+                                    .map_err(|e| load(e, member.name))?;
                                 self_data.push((symbol.to_owned(), global));
                                 imports.push(Extern::Global(global));
                                 continue;
@@ -323,12 +375,8 @@ impl<T: 'static> Group<T> {
                             };
                             let address = parsed[*owner].memory_base as i64 + i64::from(offset);
                             Extern::Global(
-                                Global::new(
-                                    &mut store,
-                                    GlobalType::new(ValType::I32, Mutability::Var),
-                                    Val::I32(address as i32),
-                                )
-                                .map_err(|e| load(e, member.name))?,
+                                global_i32(&mut store, address as i32, Mutability::Var)
+                                    .map_err(|e| load(e, member.name))?,
                             )
                         }
                         ("GOT.func", symbol, _) => {
@@ -352,12 +400,8 @@ impl<T: 'static> Group<T> {
                                     }
                                 };
                                 imports.push(Extern::Global(
-                                    Global::new(
-                                        &mut store,
-                                        GlobalType::new(ValType::I32, Mutability::Var),
-                                        Val::I32(slot as i32),
-                                    )
-                                    .map_err(|e| load(e, member.name))?,
+                                    global_i32(&mut store, slot as i32, Mutability::Var)
+                                        .map_err(|e| load(e, member.name))?,
                                 ));
                                 continue;
                             };
@@ -366,20 +410,15 @@ impl<T: 'static> Group<T> {
                                 None => {
                                     let slot = table_slot as u32;
                                     table_slot += 1;
-                                    table
-                                        .set(&mut store, u64::from(slot), (*func).into())
+                                    set_table_func(&table, &mut store, slot, *func)
                                         .map_err(|e| load(e, member.name))?;
                                     func_slots.insert(symbol.to_owned(), slot);
                                     slot
                                 }
                             };
                             Extern::Global(
-                                Global::new(
-                                    &mut store,
-                                    GlobalType::new(ValType::I32, Mutability::Var),
-                                    Val::I32(slot as i32),
-                                )
-                                .map_err(|e| load(e, member.name))?,
+                                global_i32(&mut store, slot as i32, Mutability::Var)
+                                    .map_err(|e| load(e, member.name))?,
                             )
                         }
                         ("env", symbol, ExternType::Func(_)) => match symbols.get(symbol) {
@@ -409,9 +448,7 @@ impl<T: 'static> Group<T> {
                             member: member.name.to_owned(),
                             why: format!("self GOT.func {name} is not a function"),
                         })?;
-                table
-                    .set(&mut store, u64::from(slot), func.into())
-                    .map_err(|e| load(e, member.name))?;
+                set_table_func(&table, &mut store, slot, func).map_err(|e| load(e, member.name))?;
             }
             for (name, imported) in self_data {
                 let exported =
@@ -430,7 +467,7 @@ impl<T: 'static> Group<T> {
                 let address = layout.memory_base as i64 + i64::from(offset);
                 imported
                     .set(&mut store, Val::I32(address as i32))
-                    .map_err(|e| load(e, member.name))?;
+                    .map_err(|e| load(e.into(), member.name))?;
             }
             let exports: Vec<_> = instance
                 .exports(&mut store)
@@ -560,7 +597,7 @@ impl Layout {
     fn read(
         engine: &Engine,
         member: &Member<'_>,
-        cache: Option<&crate::module_cache::ModuleCache>,
+        #[cfg(not(target_os = "horizon"))] cache: Option<&crate::module_cache::ModuleCache>,
     ) -> Result<Self, LinkError> {
         let _timer = crate::load_times::timer(crate::load_times::Phase::Modules);
         let malformed = |why: String| LinkError::Malformed {
@@ -622,6 +659,7 @@ impl Layout {
             });
         }
         let info = info.ok_or_else(|| malformed("dylink.0 has no memory info".into()))?;
+        #[cfg(not(target_os = "horizon"))]
         let module = match cache {
             Some(cache) => cache
                 .load_or_compile(engine, member.module)
@@ -629,6 +667,9 @@ impl Layout {
             None => Module::new(engine, member.module),
         }
         .map_err(|error| LinkError::compile(member.name, error))?;
+        #[cfg(target_os = "horizon")]
+        let module =
+            Module::new(engine, member.module).map_err(|error| malformed(error.to_string()))?;
         let got_funcs = module
             .imports()
             .filter(|import| import.module() == "GOT.func")

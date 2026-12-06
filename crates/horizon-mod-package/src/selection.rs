@@ -55,35 +55,37 @@ pub fn package_errors(paths: impl IntoIterator<Item = PathBuf>) -> Vec<(String, 
         .into_iter()
         .filter_map(|path| {
             let error = Package::read(&path).err()?;
-            use std::io::Read;
-            let limit = crate::manifest::MAX_MANIFEST + 1;
-            let text = if path.is_dir() {
-                let mut text = String::new();
-                std::fs::File::open(path.join(crate::manifest::MANIFEST))
-                    .ok()?
-                    .take(limit)
-                    .read_to_string(&mut text)
-                    .ok()?;
-                text
-            } else {
-                let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).ok()?).ok()?;
-                let mut text = String::new();
-                zip.by_name(crate::manifest::MANIFEST)
-                    .ok()?
-                    .take(limit)
-                    .read_to_string(&mut text)
-                    .ok()?;
-                text
-            };
-            if text.len() as u64 > crate::manifest::MAX_MANIFEST {
-                return None;
-            }
-            // Invalid manifests still need an identity for the player-visible refusal.
-            let manifest: toml::Table = toml::from_str(&text).ok()?;
-            let id = manifest.get("id")?.as_str()?;
-            crate::manifest::valid_mod_id(id).then(|| (id.to_owned(), error))
+            Some((package_error_id(&path)?, error))
         })
         .collect()
+}
+
+/// Reads only the identity from a rejected package for player-visible diagnostics.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn package_error_id(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let limit = crate::manifest::MAX_MANIFEST + 1;
+    let mut text = String::new();
+    if path.is_dir() {
+        std::fs::File::open(path.join(crate::manifest::MANIFEST))
+            .ok()?
+            .take(limit)
+            .read_to_string(&mut text)
+            .ok()?;
+    } else {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
+        zip.by_name(crate::manifest::MANIFEST)
+            .ok()?
+            .take(limit)
+            .read_to_string(&mut text)
+            .ok()?;
+    }
+    if text.len() as u64 > crate::manifest::MAX_MANIFEST {
+        return None;
+    }
+    let manifest: toml::Table = toml::from_str(&text).ok()?;
+    let id = manifest.get("id")?.as_str()?;
+    crate::manifest::valid_mod_id(id).then(|| id.to_owned())
 }
 
 #[cfg(test)]

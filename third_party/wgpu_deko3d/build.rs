@@ -29,7 +29,7 @@ fn main() {
         Some(dir) => PathBuf::from(dir),
         None => PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../deko3d/lib"),
     };
-    // BEVY_HORIZON_DEKO3D_DEBUG=1 links deko3d's debug library, which validates every call and
+    // Setting BEVY_HORIZON_DEKO3D_DEBUG links deko3d's debug library, which validates every call and
     // reports misuse through the bridge's log (sdmc:/switch/deko3d.log). Both are the patched
     // builds, named apart from devkitPro's libdeko3d{,d}.a in libnx/lib so search order can't pick those.
     let deko3d = if env::var_os("BEVY_HORIZON_DEKO3D_DEBUG").is_some() { "deko3dd_bh" } else { "deko3d_bh" };
@@ -41,6 +41,7 @@ fn main() {
         }
         println!("cargo:rerun-if-changed={}", lib.display());
     }
+    println!("cargo:warning=Switch deko3d link library: lib{deko3d}.a");
     // The shader cache (src/shader_cache.rs) keys programs by the compiler that made them.
     let bytes = std::fs::read(uam.join("libuam.a")).expect("read libuam.a");
     let id = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3));

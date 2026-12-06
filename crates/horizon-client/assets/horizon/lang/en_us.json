@@ -1374,6 +1374,7 @@
   "horizon.update.dev_build": "Switch dev build",
   "horizon.update.downloading": "Downloading %s: %s%%",
   "horizon.update.failed": "Update failed",
+  "horizon.update.invalid_nacp_version": "The downloaded game has a different Switch version.",
   "horizon.update.installed": "Horizon %s installed",
   "horizon.update.installed.message": "Quit Horizon to start it",
   "horizon.update.quit": "Quit to finish the update",

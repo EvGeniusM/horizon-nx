@@ -892,7 +892,15 @@ pub(super) fn content_overlay(
     let prepared = super::load_conditions::content_root_with_conditions(
         root, jar_store, &mods, &cache, &inventory, sources,
     )?;
-    let root = mod_content::resolved_resources(root, prepared, jar_store, &mods, cache)?;
+    let shared_inventory = (prepared == root && !inventory.is_empty()).then_some(&inventory);
+    let root = mod_content::resolved_resources_with_inventory(
+        root,
+        prepared,
+        jar_store,
+        &mods,
+        cache,
+        shared_inventory,
+    )?;
     let _ = sources.content_base.set(original_base);
     *sources.load_notices.lock().unwrap() = resolved.warnings;
     Ok(ContentOverlay {
@@ -1483,7 +1491,7 @@ impl Game<'_> {
         let context = if load.origin() == role.data_load_origin() {
             self.loop_context_readers(load.captured_loop_context(role.loop_side()))
         } else {
-            self.prepare_loop_context(&self.options.resources)?
+            self.prepare_loop_context(&self.options.resources, &self.pack.data_source)?
         };
         self.install_loop_context(context);
         Ok(())
@@ -1492,9 +1500,10 @@ impl Game<'_> {
     pub(super) fn prepare_loop_context(
         &self,
         resources: &std::path::Path,
+        data: &horizon_assets::resource_source::ResourceSource,
     ) -> horizon_client::Result<PreparedLoopContext> {
         let side = self.options.execution_role.loop_side();
-        let inventory = horizon_mod_package::enabled::EnabledMods::read(resources)?;
+        let inventory = horizon_client::mod_content::enabled_inventory_at(resources, data)?;
         let ids: Vec<_> = if self.is_logical_server() {
             inventory.server_ids().collect()
         } else {
@@ -1540,7 +1549,10 @@ impl Game<'_> {
     pub(super) fn stage_enabled_inventory(
         &self,
     ) -> horizon_client::Result<Option<horizon_assets::resource_source::ResourceRoot>> {
-        let previous = horizon_mod_package::enabled::EnabledMods::read(&self.options.resources)?;
+        let previous = horizon_client::mod_content::enabled_inventory_at(
+            &self.options.resources,
+            &self.pack.data_source,
+        )?;
         let next = self
             .mods
             .enabled_inventory(|id| previous.client_ids().any(|loaded| loaded == id));

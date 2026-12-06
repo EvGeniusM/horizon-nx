@@ -5,6 +5,7 @@ use mod_api::__private::game::Fields;
 pub fn main_with(
     mods: Vec<mod_api::ModEntry>,
     slots: &[crate::SlotListener],
+    #[cfg_attr(target_os = "horizon", allow(unused_variables))]
     built: &'static [mod_api::__private::native::BuiltMod],
     startup: horizon_client::entry::Startup,
 ) {
@@ -55,12 +56,16 @@ pub fn main_with(
             #[cfg(not(target_os = "horizon"))]
             let mut wasm =
                 horizon_mod_wasm::load_installed(launch, &horizon_client::logging::player_dir());
-            // The Switch loads no wasm code (docs/switch-next.md): nothing to add.
-            #[cfg(target_os = "horizon")]
+            #[cfg(all(target_os = "horizon", feature = "switch-mods"))]
+            let mut wasm = horizon_mod_wasm::load_installed(launch);
+            #[cfg(all(target_os = "horizon", not(feature = "switch-mods")))]
             let wasm = NoWasm::default();
-            #[cfg_attr(target_os = "horizon", allow(unused_mut))]
+            #[cfg_attr(
+                all(target_os = "horizon", not(feature = "switch-mods")),
+                allow(unused_mut)
+            )]
             let mut mods = mods;
-            #[cfg(not(target_os = "horizon"))]
+            #[cfg(any(not(target_os = "horizon"), feature = "switch-mods"))]
             mods.extend(std::mem::take(&mut wasm.mods));
             // One installed dispatch order for both targets; ties retain bundle order.
             let code_manifests: Vec<_> = native
@@ -109,6 +114,13 @@ pub fn main_with(
                         .filter(|source| {
                             let manifest = &source.package.manifest;
                             let code = manifest.native.is_some() || manifest.wasm.is_some();
+                            #[cfg(all(target_os = "horizon", feature = "switch-mods"))]
+                            if horizon_mod_wasm::refused()
+                                .iter()
+                                .any(|(id, _)| id == &manifest.id)
+                            {
+                                return false;
+                            }
                             !code || !code_ids.contains(manifest.id.as_str())
                         })
                         .map(|source| &source.package.manifest),
@@ -177,14 +189,14 @@ pub fn main_with(
     );
 }
 
-/// The Switch's stand-in for the wasm runtime's load result: no manifests.
-#[cfg(target_os = "horizon")]
+/// The standard Switch build supports content mods.
+#[cfg(all(target_os = "horizon", not(feature = "switch-mods")))]
 #[derive(Default)]
 struct NoWasm {
     manifests: Vec<horizon_mod_package::Manifest>,
 }
 
-#[cfg(target_os = "horizon")]
+#[cfg(all(target_os = "horizon", not(feature = "switch-mods")))]
 fn code_runtime() -> horizon_client::entry::CodeRuntime {
     horizon_client::entry::CodeRuntime {
         initialize: |_| {},
@@ -193,12 +205,25 @@ fn code_runtime() -> horizon_client::entry::CodeRuntime {
     }
 }
 
+#[cfg(all(target_os = "horizon", feature = "switch-mods"))]
+fn code_runtime() -> horizon_client::entry::CodeRuntime {
+    horizon_client::entry::CodeRuntime {
+        initialize: horizon_mod_wasm::initialize,
+        refusal: |id| horizon_mod_wasm::refusal(id).map(|why| why.to_string()),
+        startup_refused: |id| {
+            horizon_mod_wasm::refused()
+                .iter()
+                .any(|(owner, _)| owner == id)
+        },
+    }
+}
+
 #[cfg(not(target_os = "horizon"))]
 fn code_runtime() -> horizon_client::entry::CodeRuntime {
-        horizon_client::entry::CodeRuntime {
-            initialize: horizon_mod_wasm::initialize,
-            refusal: |id| {
-                horizon_mod_wasm::refusal(id).map(|reason| {
+    horizon_client::entry::CodeRuntime {
+        initialize: horizon_mod_wasm::initialize,
+        refusal: |id| {
+            horizon_mod_wasm::refusal(id).map(|reason| {
                 use horizon_client::text::Text;
                 match reason {
                     horizon_mod_wasm::Refusal::CompileTimeout { member, budget } => {
@@ -238,11 +263,11 @@ fn code_runtime() -> horizon_client::entry::CodeRuntime {
                     other => other.to_string(),
                 }
             })
-            },
-            startup_refused: |id| {
-                horizon_mod_wasm::refused()
-                    .iter()
-                    .any(|(owner, _)| owner == id)
-            },
-        }
+        },
+        startup_refused: |id| {
+            horizon_mod_wasm::refused()
+                .iter()
+                .any(|(owner, _)| owner == id)
+        },
+    }
 }

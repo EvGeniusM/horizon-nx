@@ -3187,6 +3187,18 @@ pub fn resolved_resources(
     mods: &[ContentMod],
     cache: PathBuf,
 ) -> Result<horizon_assets::resource_source::ResourceRoot> {
+    resolved_resources_with_inventory(base, prepared, jar_store, mods, cache, None)
+}
+
+/// Keep the accepted client inventory in the resolved layer when reusing the base tables.
+pub fn resolved_resources_with_inventory(
+    base: &Path,
+    prepared: PathBuf,
+    jar_store: &Path,
+    mods: &[ContentMod],
+    cache: PathBuf,
+    shared_inventory: Option<&horizon_mod_package::enabled::EnabledMods>,
+) -> Result<horizon_assets::resource_source::ResourceRoot> {
     use horizon_assets::resource_source::{Resource, ResourceRoot, ResourceSource};
     let base_source = ResourceSource::directory(base.to_path_buf());
     let loaded = load_layers(jar_store, mods)?;
@@ -3264,10 +3276,31 @@ pub fn resolved_resources(
     }
     let assets = crate::packs::resources(assets_base, &layers)?;
     data.extend(changes.clone());
+    if let Some(inventory) = shared_inventory {
+        data.insert(
+            horizon_mod_package::enabled::MARKER.to_owned(),
+            Resource::bytes(serde_json::to_vec(inventory)?),
+        );
+    }
     Ok(ResourceRoot::new(prepared, cache, assets).with_data(
         ResourceSource::indexed(data),
         ResourceSource::indexed(changes),
     ))
+}
+
+/// Read a resolved generation's virtual client snapshot, or its on-disk snapshot.
+pub fn enabled_inventory_at(
+    prepared: &Path,
+    data: &horizon_assets::resource_source::ResourceSource,
+) -> std::io::Result<horizon_mod_package::enabled::EnabledMods> {
+    use horizon_mod_package::enabled::{EnabledMods, MARKER};
+    use std::io::{Error, ErrorKind};
+    match data.read(MARKER) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|error| Error::new(ErrorKind::InvalidData, error)),
+        Err(error) if error.kind() == ErrorKind::NotFound => EnabledMods::read(prepared),
+        Err(error) => Err(error),
+    }
 }
 
 /// The root to load: `base` itself with no content, else the mods' overlay

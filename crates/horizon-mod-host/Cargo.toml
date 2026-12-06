@@ -22,11 +22,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 
-# Not on the Switch: wasmtime needs mmap and signals and libloading needs dlopen, which libnx
-# lacks. The Switch build loads content mods only (docs/switch-next.md).
+# Desktop uses Wasmtime and can load native builds. Switch M uses the Wasmi backend.
 [target.'cfg(not(target_os = "horizon"))'.dependencies]
 horizon-mod-wasm = { path = "../horizon-mod-wasm" }
 libloading = "0.8"
+
+[target.'cfg(target_os = "horizon")'.dependencies]
+horizon-mod-wasm = { path = "../horizon-mod-wasm", optional = true }
 
 [lints]
 workspace = true
@@ -36,6 +38,7 @@ default = ["audio", "controllers", "horizon-extras"]
 audio = ["horizon-client/audio"]
 controllers = ["horizon-client/controllers"]
 horizon-extras = ["horizon-client/horizon-extras"]
+switch-mods = ["dep:horizon-mod-wasm"]
 testing = ["horizon-client/testing"]
 friends = ["horizon-client/friends"]
 rng-trace = ["horizon-client/rng-trace"]

@@ -546,6 +546,30 @@ pub fn resource_root_with_conditions(
     inventory: &horizon_mod_package::enabled::EnabledMods,
     conditions: &horizon_world::conditions::LoadConditions,
 ) -> Result<PathBuf> {
+    // Client-only translations do not change prepared tables or the server
+    // inventory. Keep the tables in place on Switch, where an overlay copies
+    // them. resolved_resources opens the translation layers from the archives.
+    #[cfg(all(target_os = "horizon", feature = "switch-mods"))]
+    if inventory.server_ids().next().is_none()
+        && !conditions.has_registered()
+        && inventory
+            .client_ids()
+            .all(|id| mods.iter().any(|package| package.id == id))
+        && mods.iter().all(|package| {
+            let translations = format!("assets/{}/lang/", package.id);
+            package.jars.is_empty()
+                && package.content.blocks.is_empty()
+                && package.content.items.is_empty()
+                && package.content.block_entity_types.is_empty()
+                && package
+                    .content
+                    .files
+                    .iter()
+                    .all(|file| file.starts_with(&translations))
+        })
+    {
+        return Ok(base.to_owned());
+    }
     let has_content = mods.iter().any(|m| {
         !m.jars.is_empty()
             || !m.content.is_empty()

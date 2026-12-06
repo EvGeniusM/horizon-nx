@@ -21,7 +21,8 @@
 #   HX_FEATURES      horizon-game's features besides the renderer's
 #                    (default audio,controllers,horizon-extras)
 #   HX_TARGET_DIR    a cargo target directory to mount instead of this checkout's target/
-#   HORIZON_SWITCH_VERSION, HX_NACP_VERSION  passed through (release builds)
+#   HORIZON_SWITCH_VERSION  release version (uppercase M with switch-mods)
+#   HX_NACP_VERSION  optional assertion of the same version
 #   HORIZON_MSA_CLIENT_ID  passed through: the Azure app's public client ID, built in for Microsoft
 #                    sign-in (msa.rs option_env!; env.txt still overrides it). Release builds set it
 #                    from the repository variable of the same name (docs/microsoft-account.md)
@@ -39,6 +40,7 @@ set -eu
 
 renderer=${1:-vulkan}
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/version.sh"
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 out=${2:-$root/target/aarch64-nintendo-horizon/release/horizon-$renderer.nro}
 mkdir -p "$(dirname -- "$out")"
@@ -48,6 +50,28 @@ out_name=$(basename -- "$out")
 bevy_horizon=${HX_BEVY_HORIZON:-$HOME/workshop/horizon-port/bevy-horizon}
 patches=${HX_PATCHES:-$HOME/workshop/horizon-port/patches}
 features=${HX_FEATURES:-audio,controllers,horizon-extras}
+version=${HORIZON_SWITCH_VERSION:-}
+if [ -n "$version" ] && ! valid_switch_version "$version"; then
+    printf 'error: invalid Switch release version: %s\n' "$version" >&2
+    exit 2
+fi
+case ",$(printf %s "$features" | tr '[:space:]' ',')," in
+    *,switch-mods,*|*,*/switch-mods,*) required_suffix=M ;;
+    *) required_suffix= ;;
+esac
+case "$required_suffix:$version" in
+    M:*M) ;;
+    M:*|:*M)
+        printf 'error: version %s does not match the Switch build variant\n' "$version" >&2
+        exit 2
+        ;;
+esac
+HX_NACP_VERSION=${HX_NACP_VERSION:-${version:-dev}}
+if [ -n "$version" ] && [ "$HX_NACP_VERSION" != "$version" ]; then
+    printf 'error: HX_NACP_VERSION must match HORIZON_SWITCH_VERSION\n' >&2
+    exit 2
+fi
+export HX_NACP_VERSION
 
 case $renderer in
 vulkan)
@@ -85,7 +109,7 @@ if [ -z "${HORIZON_GAME_BUILD_ID:-}" ]; then
 fi
 export HORIZON_GAME_BUILD_ID
 
-echo "renderer: $renderer; features: $features; output: $out_dir/$out_name"
+echo "renderer: $renderer; features: $features; profile: release; revision: $HORIZON_GAME_BUILD_ID; output: $out_dir/$out_name"
 # shellcheck disable=SC2086 # target_mount is empty or one -v argument
 docker run --rm --ulimit core=0 \
     -v "$root:/src/horizon" \
@@ -105,9 +129,14 @@ docker run --rm --ulimit core=0 \
     -e HX_NACP_VERSION \
     -e HORIZON_MSA_CLIENT_ID \
     -e BEVY_HORIZON_DEKO3D_DEBUG \
+    -e HX_DEKO3D_DIAGNOSTICS="${HX_DEKO3D_DIAGNOSTICS:-0}" \
     -e HORIZON_GAME_BUILD_ID \
     "${HX_IMAGE:-bevy-horizon-toolchain:pre-curl}" \
     sh -euc '
+        case ${HORIZON_SWITCH_VERSION:-}:$HX_DEKO3D_DIAGNOSTICS in
+            *M:1) export BEVY_HORIZON_DEKO3D_DEBUG=1 ;;
+            *M:*) unset BEVY_HORIZON_DEKO3D_DEBUG ;;
+        esac
         cfg="--config /src/bevy-horizon/.cargo/config.toml --config /src/patches/horizon-patches.toml"
         std_lib="$(rustc --print sysroot)/lib/rustlib/src/rust/library"
         cargo update $cfg -p libc --manifest-path "$std_lib/Cargo.toml"

@@ -59,7 +59,7 @@ impl OwningLoad {
 
 /// Capture load inputs at the resource-generation boundary, before workers share them.
 pub(in super::super) fn load_item_data(
-    root: &Path,
+    resources: &horizon_assets::resource_source::ResourceRoot,
     role: ExecutionRole,
     owning_load: OwningLoad,
 ) -> horizon_client::Result<ItemData> {
@@ -69,8 +69,9 @@ pub(in super::super) fn load_item_data(
         mod_api::__private::ModPhase::World
     });
     let _reload = phase.reloading()?;
+    let root = resources.prepared();
     let inputs = LoadInputs::new(builtin_registry_names(root)?, Game::mod_data_root());
-    let inventory = horizon_mod_package::enabled::EnabledMods::read(root)?;
+    let inventory = horizon_client::mod_content::enabled_inventory_at(root, resources.data())?;
     let ids: Vec<_> = if role.is_logical_server() {
         inventory.server_ids().collect()
     } else {

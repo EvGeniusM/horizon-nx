@@ -207,8 +207,9 @@ pub(super) fn load_core(
         Err(e) => return Ok(Err(e.to_string())),
     };
     progress.set(1);
-    let item_data =
-        Arc::new(mods::load_item_data(root, role, load_role.owning).map_err(|e| e.to_string())?);
+    let item_data = Arc::new(
+        mods::load_item_data(resources, role, load_role.owning).map_err(|e| e.to_string())?,
+    );
     let registry = assets.registry;
     let entity_models_for_render = entity_models.clone();
     let (render, gameplay, visibility, biomes, environment, collision) = std::thread::scope(
@@ -272,7 +273,7 @@ pub(super) fn load_core(
                             Biomes::load(resources)
                         }
                     })
-                        .map_err(|e| e.to_string())?,
+                    .map_err(|e| e.to_string())?,
                 );
                 // A launch that names a world: its data preload needs only the
                 // block registry and the biomes, so it starts here rather than
@@ -924,7 +925,10 @@ pub(super) fn write_prepared_files(root: PathBuf) {
             horizon_threads::idle_current();
             if prepared_files::open(&root).is_some() {
                 #[cfg(target_os = "horizon")]
-                log::info!("Horizon: using indexed prepared resources in {}", root.display());
+                log::info!(
+                    "Horizon: using indexed prepared resources in {}",
+                    root.display()
+                );
                 return;
             }
             if !root.join("horizon-resources.json").is_file() {

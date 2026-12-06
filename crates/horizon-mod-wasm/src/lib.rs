@@ -3,24 +3,34 @@
 //! versions, one library copy shared by its dependents). Every refusal names its reason for the
 //! Mods page.
 mod calls;
+#[cfg(not(target_os = "horizon"))]
 pub mod compile_budget;
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, not(target_os = "horizon")))]
 mod compile_budget_tests;
+#[cfg(not(target_os = "horizon"))]
 mod compile_child;
 #[cfg(feature = "test-copy-probe")]
 pub mod copy_probe;
-#[cfg(feature = "runtime-fixture")]
+#[cfg(all(feature = "runtime-fixture", not(target_os = "horizon")))]
 pub mod fixture;
 pub mod link;
 mod load_times;
+#[cfg(not(target_os = "horizon"))]
 mod module_cache;
+#[cfg(not(target_os = "horizon"))]
 pub use compile_child::compile_child;
+#[cfg(target_os = "horizon")]
+use wasmi as vm;
+#[cfg(not(target_os = "horizon"))]
+use wasmtime as vm;
 #[cfg(test)]
 #[path = "../tests/support/no_hooks.rs"]
 mod no_hooks;
 mod prepared;
 mod registration_capabilities;
 mod runtime;
+#[cfg(any(test, target_os = "horizon"))]
+mod switch_install;
 // Why this thread's last guest call answered nothing, for the generated proxies' errors.
 use runtime::take_refusal as wasm_call_refusal;
 #[allow(
@@ -72,6 +82,7 @@ pub(crate) fn native_only_hook(name: &str) -> Option<&'static str> {
 use horizon_mod_package::dependencies;
 use horizon_mod_package::manifest::Manifest;
 use std::collections::BTreeMap;
+#[cfg(not(target_os = "horizon"))]
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -101,13 +112,16 @@ pub enum Refusal {
     /// The group could not instantiate, initialize or run.
     Runtime(String),
     /// The configured compilation setting or its file could not be applied.
+    #[cfg(not(target_os = "horizon"))]
     CompileSetting(compile_budget::SettingError),
     /// A module exceeded the compilation budget, without poisoning its cache.
+    #[cfg(not(target_os = "horizon"))]
     CompileTimeout {
         member: String,
         budget: compile_budget::CompileBudget,
     },
     /// Compilation could not run with its required deadline.
+    #[cfg(not(target_os = "horizon"))]
     CompileUnavailable {
         member: String,
         budget: compile_budget::CompileBudget,
@@ -158,10 +172,13 @@ impl std::fmt::Display for Refusal {
             Self::Internals => write!(f, "internals access is native-only"),
             Self::Package(why) => write!(f, "{why}"),
             Self::Runtime(why) => write!(f, "{why}"),
+            #[cfg(not(target_os = "horizon"))]
             Self::CompileSetting(why) => write!(f, "{why}"),
+            #[cfg(not(target_os = "horizon"))]
             Self::CompileTimeout { member, budget } => {
                 write!(f, "{member}: compilation time limit exceeded: {budget}")
             }
+            #[cfg(not(target_os = "horizon"))]
             Self::CompileUnavailable {
                 member,
                 budget,
@@ -209,6 +226,7 @@ impl std::fmt::Display for Refusal {
 
 impl Refusal {
     pub(crate) fn from_link(error: link::LinkError) -> Self {
+        #[cfg(not(target_os = "horizon"))]
         let module_file = |member: String| {
             member
                 .strip_prefix("lib")
@@ -220,10 +238,12 @@ impl Refusal {
                 )
         };
         match error {
+            #[cfg(not(target_os = "horizon"))]
             link::LinkError::CompileTimeout { member, budget } => Self::CompileTimeout {
                 member: module_file(member),
                 budget,
             },
+            #[cfg(not(target_os = "horizon"))]
             link::LinkError::CompileUnavailable {
                 member,
                 budget,
@@ -239,6 +259,19 @@ impl Refusal {
 }
 
 impl std::error::Error for Refusal {}
+
+fn dependency_owners(error: &dependencies::Error) -> Vec<&str> {
+    match error {
+        dependencies::Error::Cycle { mods } => mods.iter().map(String::as_str).collect(),
+        dependencies::Error::Duplicate(id) => vec![id],
+        dependencies::Error::Manifest { owner, .. }
+        | dependencies::Error::Missing { owner, .. }
+        | dependencies::Error::NoApi { owner, .. }
+        | dependencies::Error::CargoConflict { owner, .. }
+        | dependencies::Error::Version { owner, .. }
+        | dependencies::Error::Incompatible { owner, .. } => vec![owner],
+    }
+}
 
 /// Splits the packages into groups: each mod with everything it depends on, transitively;
 /// two mods sharing a dependency share its group, so a library has one copy. A mod whose
@@ -292,18 +325,7 @@ fn groups(
             }
             Err(error) => {
                 let reason = error.to_string();
-                let owners: Vec<&str> = match &error {
-                    dependencies::Error::Cycle { mods } => {
-                        mods.iter().map(String::as_str).collect()
-                    }
-                    dependencies::Error::Duplicate(id) => vec![id],
-                    dependencies::Error::Manifest { owner, .. }
-                    | dependencies::Error::Missing { owner, .. }
-                    | dependencies::Error::NoApi { owner, .. }
-                    | dependencies::Error::CargoConflict { owner, .. }
-                    | dependencies::Error::Version { owner, .. }
-                    | dependencies::Error::Incompatible { owner, .. } => vec![owner],
-                };
+                let owners = dependency_owners(&error);
                 for &i in &active {
                     if owners.contains(&packages[i].manifest.id.as_str()) {
                         let refusal = match &error {
@@ -480,6 +502,7 @@ pub fn refusal(id: &str) -> Option<Refusal> {
 /// `player_dir` is the client's already resolved options directory, not the shared game/cache
 /// directory. Dedicated startup reads properties in its game directory instead.
 /// Refusals are reported and published for the Mods page and content filtering.
+#[cfg(not(target_os = "horizon"))]
 pub fn load_installed(
     launch: &horizon_mod_package::selection::LaunchArguments,
     player_dir: &Path,
@@ -576,7 +599,7 @@ pub fn load_installed(
         })
         .collect();
     drop(packages_timer);
-    let mut loaded = match budget {
+    let loaded = match budget {
         Err(why) => Loaded {
             refused: packages
                 .into_iter()
@@ -597,6 +620,66 @@ pub fn load_installed(
             )
         }
     };
+    publish(loaded, refused)
+}
+
+/// Load enabled external code from the Switch game folder and report refused installs.
+#[cfg(target_os = "horizon")]
+pub fn load_installed(launch: &horizon_mod_package::selection::LaunchArguments) -> Loaded {
+    use horizon_mod_package::mod_list::DIR;
+    use mod_api::__private::game::Fields;
+
+    let game_dir = &launch.context.game_dir;
+    let settings = horizon_mod_package::mod_list::ModList::load(game_dir);
+    let side = launch.installation_side();
+    let mut installed =
+        switch_install::read_installed(game_dir, &settings.enabled, &launch.context.dev_mods);
+    let overrides = dependencies::Overrides::read(&game_dir.join(DIR)).ok();
+    if let Some(overrides) = &overrides {
+        switch_install::refuse_dependencies(
+            installed
+                .wasm
+                .iter()
+                .map(|package| &package.manifest)
+                .chain(&installed.content),
+            &mut installed.refused,
+            side,
+            overrides,
+        );
+    }
+    installed.wasm.retain(|package| {
+        !installed
+            .refused
+            .iter()
+            .any(|(id, _)| id == &package.manifest.id)
+    });
+    let mut loaded = if installed.wasm.is_empty() {
+        Loaded::default()
+    } else {
+        const SWITCH_MEMORY_CAP_MIB: u32 = 16;
+        let memory_cap = settings.wasm_memory_cap().min(SWITCH_MEMORY_CAP_MIB);
+        let std = std::fs::read(game_dir.join("horizon-wasm-std.wasm")).ok();
+        load_available_std(std.as_deref(), installed.wasm, memory_cap, side)
+    };
+    if !loaded.refused.is_empty() {
+        installed.refused.append(&mut loaded.refused);
+        if let Some(overrides) = &overrides {
+            switch_install::refuse_dependencies(
+                loaded.manifests.iter().chain(&installed.content),
+                &mut installed.refused,
+                side,
+                overrides,
+            );
+        }
+        let kept = |id: &str| !installed.refused.iter().any(|(owner, _)| owner == id);
+        loaded.mods.retain(|entry| kept(entry.fields().id));
+        loaded.modules.retain(|module| kept(module.mod_id()));
+        loaded.manifests.retain(|manifest| kept(&manifest.id));
+    }
+    publish(loaded, installed.refused)
+}
+
+fn publish(mut loaded: Loaded, mut refused: Vec<(String, Refusal)>) -> Loaded {
     refused.append(&mut loaded.refused);
     report_refusals(&refused, &mut std::io::stdout().lock());
     let _ = REFUSED.set(refused.clone());
@@ -689,12 +772,19 @@ fn initialize_modules(modules: &[WasmMod], inventory: &[mod_api::PackageInfo]) -
 fn load_available_std(
     std: Option<&[u8]>,
     packages: Vec<WasmPackage>,
-    cache: Option<&module_cache::ModuleCache>,
+    #[cfg(not(target_os = "horizon"))] cache: Option<&module_cache::ModuleCache>,
     memory_cap_mib: u32,
     side: horizon_mod_package::manifest::Side,
 ) -> Loaded {
     match std {
-        Some(std) => load_with_cache(std, packages, cache, memory_cap_mib, side),
+        Some(std) => load_with_cache(
+            std,
+            packages,
+            #[cfg(not(target_os = "horizon"))]
+            cache,
+            memory_cap_mib,
+            side,
+        ),
         None => Loaded {
             refused: packages
                 .into_iter()
@@ -710,6 +800,7 @@ pub fn load(std_member: &[u8], packages: Vec<WasmPackage>) -> Loaded {
     load_with_cache(
         std_member,
         packages,
+        #[cfg(not(target_os = "horizon"))]
         None,
         horizon_mod_package::manifest::MAX_WASM_MEMORY_MIB,
         horizon_mod_package::manifest::Side::Both,
@@ -741,7 +832,7 @@ fn group_memory(manifests: &[(&str, &Manifest)], cap_mib: u32) -> Result<u32, Re
 fn load_with_cache(
     std_member: &[u8],
     packages: Vec<WasmPackage>,
-    cache: Option<&module_cache::ModuleCache>,
+    #[cfg(not(target_os = "horizon"))] cache: Option<&module_cache::ModuleCache>,
     memory_cap_mib: u32,
     side: horizon_mod_package::manifest::Side,
 ) -> Loaded {
@@ -780,7 +871,15 @@ fn load_with_cache(
             .map(|(&i, name)| (name.as_str(), &packages[i].manifest))
             .collect();
         let result = group_memory(&manifests, memory_cap_mib)
-            .and_then(|memory_mib| WasmMod::instantiate(&engine, memory_mib, &members, cache))
+            .and_then(|memory_mib| {
+                WasmMod::instantiate(
+                    &engine,
+                    memory_mib,
+                    &members,
+                    #[cfg(not(target_os = "horizon"))]
+                    cache,
+                )
+            })
             .and_then(|mods| {
                 if mods.len() != indices.len() {
                     return Err(Refusal::Runtime("missing mod boundary exports".into()));

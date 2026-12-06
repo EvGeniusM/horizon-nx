@@ -9,7 +9,30 @@ if [ "$#" -ne 2 ]; then
 fi
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/version.sh"
+version=${HORIZON_SWITCH_VERSION:-}
+if [ -n "$version" ]; then
+    if [ "$version" != "${HX_NACP_VERSION:-$version}" ] || ! valid_switch_version "$version"; then
+        printf 'error: invalid or mismatched Switch release version\n' >&2
+        exit 2
+    fi
+    revision=${HORIZON_GAME_BUILD_ID:-}
+    if [ "${#revision}" -ne 40 ] || ! printf '%s\n' "$revision" | LC_ALL=C grep -Eq '^[0-9a-f]{40}$'; then
+        printf 'error: versioned NROs require HORIZON_GAME_BUILD_ID with the source commit\n' >&2
+        exit 2
+    fi
+    case "$version" in
+        *M) repository=EvGeniusM/horizon-nx ;;
+        *) repository=JohnUzoka/horizon-nx ;;
+    esac
+fi
 nacp=$(mktemp)
 trap 'rm -f "$nacp"' EXIT
-nacptool --create Horizon horizon-rust "${HX_NACP_VERSION:-dev}" "$nacp"
+nacptool --create Horizon horizon-rust "${version:-${HX_NACP_VERSION:-dev}}" "$nacp"
 elf2nro "$1" "$2" --nacp="$nacp" --icon="${HX_NRO_ICON:-$here/icon.jpg}"
+if [ -n "$version" ]; then
+    printf '{"schema":2,"target":"switch","repository":"%s","version":"%s","tag":"v%s","revision":"%s"}\n' \
+        "$repository" "$version" "$version" "$revision" > "$2.release.json"
+else
+    rm -f -- "$2.release.json"
+fi

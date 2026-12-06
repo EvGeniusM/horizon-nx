@@ -33,7 +33,7 @@ pub mod dns;
 
 #[cfg(target_os = "horizon")]
 mod memory;
-#[cfg(all(target_os = "horizon", feature = "top_down_alloc"))]
+#[cfg(all(target_os = "horizon", feature = "allocator_cache"))]
 mod allocator;
 #[cfg(all(target_os = "horizon", feature = "vulkan"))]
 pub mod nvk_tune;
@@ -140,7 +140,7 @@ pub fn init() {
         // Only with HORIZON_CPU_PROFILE set (profiler.rs).
         profiler::start_from_env();
         // BH_ALLOC_CACHE=0 turns the allocator's small-block cache off.
-        #[cfg(feature = "top_down_alloc")]
+        #[cfg(feature = "allocator_cache")]
         allocator::configure_from_env();
         // ZCULL direction for reversed depth, unless BEVY_HORIZON_ZCULL_DIR=less (nvk_tune.rs).
         #[cfg(feature = "vulkan")]

@@ -10,6 +10,40 @@ mod block_entity_tests;
 mod farmland_tests;
 #[path = "mod_content_jar_tests.rs"]
 mod jar_tests;
+
+#[test]
+fn shared_prepared_tables_keep_each_client_inventory() {
+    use horizon_mod_package::{
+        enabled::{EnabledMods, MARKER},
+        manifest::Side,
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let base = scratch.path();
+    let wanted = EnabledMods::new([("coords_hud".to_owned(), Side::Client)]);
+    let root = resolved_resources_with_inventory(
+        base,
+        base.to_owned(),
+        base,
+        &[],
+        base.to_owned(),
+        Some(&wanted),
+    )
+    .unwrap();
+    let vanilla = resolved_resources(base, base.to_owned(), base, &[], base.to_owned()).unwrap();
+
+    assert_eq!(root.prepared(), vanilla.prepared());
+    assert!(!base.join(MARKER).exists());
+    assert_eq!(
+        enabled_inventory_at(root.prepared(), root.data()).unwrap(),
+        wanted
+    );
+    assert!(
+        enabled_inventory_at(vanilla.prepared(), vanilla.data())
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// A Java jar's assets are a pack layer under the mod's own files, in mod
 /// order under the later mods. Passive assets stay in the jar, and the files
 /// every pack stacks (atlases here) merge across vanilla, the jars and the

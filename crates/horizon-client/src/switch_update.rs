@@ -1,5 +1,5 @@
 //! The Switch build's updates (docs/switch-updates.md). Once a launch the NRO asks GitHub for
-//! [`REPO`]'s releases; a newer Switch release turns the title screen's Realms button into an
+//! the running build's release channel; a newer Switch release turns the title screen's Realms button into an
 //! update button. Pressing it asks first, then downloads the release's `horizon.nro` beside the
 //! running one, checks it against the release's SHA-256 and GitHub's own digest of the file, keeps
 //! the running NRO as `<name>.nro.old` and puts the new one in its place; quitting then starts it
@@ -7,13 +7,13 @@
 //! says it was updated (a `.updated` marker beside the NRO).
 //!
 //! Skate 3's release updater protocol, for one file and with versions where it has build numbers
-//! (`release.json` schema 2): releases come only from [`REPO`]'s API, over HTTPS (redirects too),
+//! (`release.json` schema 2): releases come only from the channel's repository API, over HTTPS (redirects too),
 //! downloads only from its release downloads and within size limits, each release names its
 //! repository, target, tag and version in a `release.json`, and no token is ever sent. Off the
 //! Switch nothing here starts: the desktop game has the launcher.
 use std::{
     collections::VecDeque,
-    io::{Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -22,8 +22,30 @@ use std::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// The only repository updates come from.
-pub const REPO: &str = "JohnUzoka/horizon-nx";
+const STANDARD_REPO: &str = "JohnUzoka/horizon-nx";
+const MODDED_REPO: &str = "EvGeniusM/horizon-nx";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Channel {
+    Standard,
+    Modded,
+}
+
+impl Channel {
+    fn repo(self) -> &'static str {
+        match self {
+            Self::Standard => STANDARD_REPO,
+            Self::Modded => MODDED_REPO,
+        }
+    }
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Standard => "",
+            Self::Modded => "M",
+        }
+    }
+}
 /// What a Switch release is tagged: `v<version>`, as `v0.1.0`.
 const TAG_PREFIX: &str = "v";
 /// `release.json`'s target.
@@ -37,40 +59,63 @@ const MAX_PACKAGE: u64 = 256 << 20;
 /// Release lists are read 100 releases a page, up to this many pages.
 const MAX_PAGES: u32 = 10;
 
-/// A release's version, `major.minor.patch`, compared part by part (0.10.0 is above 0.9.0).
+/// The numeric release version and its independent update channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Version(pub u32, pub u32, pub u32);
+pub struct Version {
+    numeric: (u32, u32, u32),
+    channel: Channel,
+}
 
 impl Version {
-    /// A development build's, below every release.
-    pub const DEVELOPMENT: Version = Version(0, 0, 0);
+    pub const DEVELOPMENT: Self = Self::new(0, 0, 0, Channel::Standard);
 
-    /// `major.minor.patch`: three numbers without leading zeros, and nothing after them.
+    const fn new(major: u32, minor: u32, patch: u32, channel: Channel) -> Self {
+        Self {
+            numeric: (major, minor, patch),
+            channel,
+        }
+    }
+
+    pub fn is_development(self) -> bool {
+        self.numeric == (0, 0, 0)
+    }
+
+    /// The three numeric components, followed by uppercase M for a modded release.
     pub fn parse(text: &str) -> Option<Version> {
-        let mut parts = text.split('.').map(|part| {
+        let (base, channel) = text
+            .strip_suffix('M')
+            .map_or((text, Channel::Standard), |base| (base, Channel::Modded));
+        let mut parts = base.split('.').map(|part| {
             (!part.is_empty()
                 && part.bytes().all(|b| b.is_ascii_digit())
                 && (part == "0" || !part.starts_with('0')))
             .then(|| part.parse().ok())
             .flatten()
         });
-        let version = Version(parts.next()??, parts.next()??, parts.next()??);
+        let version = Version::new(parts.next()??, parts.next()??, parts.next()??, channel);
         parts.next().is_none().then_some(version)
     }
 }
 
 impl std::fmt::Display for Version {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+        let (major, minor, patch) = self.numeric;
+        write!(f, "{major}.{minor}.{patch}{}", self.channel.suffix())
     }
 }
 
 /// This NRO's version: `HORIZON_SWITCH_VERSION` when it was built (`scripts/hx-release.sh` in the
 /// port's workshop); a development build has none, and any release updates it.
 pub fn current_version() -> Version {
+    let channel = if cfg!(all(target_os = "horizon", feature = "switch-mods")) {
+        Channel::Modded
+    } else {
+        Channel::Standard
+    };
     option_env!("HORIZON_SWITCH_VERSION")
         .and_then(Version::parse)
-        .unwrap_or(Version::DEVELOPMENT)
+        .filter(|version| version.channel == channel)
+        .unwrap_or(Version::new(0, 0, 0, channel))
 }
 
 /// Where the update stands, for the title's button.
@@ -212,6 +257,7 @@ fn take_update_marker(nro: &Path, current: Version) -> Option<Version> {
 /// launch after an update says so.
 fn check() {
     let current = current_version();
+    let repo = current.channel.repo();
     if let Some(nro) = nro_path() {
         // A download a quit cut short.
         let _ = std::fs::remove_file(sibling(&nro, "download"));
@@ -223,7 +269,7 @@ fn check() {
     match newest(&agent(), current) {
         Ok(Some(release)) => {
             log::info!(
-                "Horizon update: {REPO} has {} ({}), newer than this version {current}",
+                "Horizon update: {repo} has {} ({}), newer than this version {current}",
                 release.version,
                 release.tag
             );
@@ -233,7 +279,9 @@ fn check() {
             state.release = Some(release);
             state.events.push_back(Event::Available { version });
         }
-        Ok(None) => log::info!("Horizon update: {REPO} has no Switch release newer than this version {current}"),
+        Ok(None) => log::info!(
+            "Horizon update: {repo} has no Switch release newer than this version {current}"
+        ),
         Err(e) => log::warn!("Horizon update: the check failed: {e}"),
     }
 }
@@ -258,13 +306,14 @@ struct Release {
 
 /// `v<version>`, never the development build's 0.0.0.
 fn tag_version(tag: &str) -> Option<Version> {
-    Version::parse(tag.strip_prefix(TAG_PREFIX)?).filter(|&version| version > Version::DEVELOPMENT)
+    Version::parse(tag.strip_prefix(TAG_PREFIX)?).filter(|version| !version.is_development())
 }
 
 /// The Switch releases on one page of GitHub's release list with a version above `current`:
 /// published (not drafts, not pre-releases), tagged `v<version>`, with all three assets uploaded,
 /// each downloading from this repository's release downloads.
 fn candidates(page: &Value, current: Version) -> Vec<Release> {
+    let repo = current.channel.repo();
     let Some(releases) = page.as_array() else {
         return Vec::new();
     };
@@ -278,19 +327,19 @@ fn candidates(page: &Value, current: Version) -> Vec<Release> {
                 return None;
             }
             let tag = release["tag_name"].as_str()?;
-            let version = tag_version(tag).filter(|&version| version > current)?;
+            let version = tag_version(tag)
+                .filter(|&version| version.channel == current.channel && version > current)?;
             let assets = release["assets"].as_array()?;
             let asset = |name: &str| {
                 let asset = assets
                     .iter()
                     .find(|a| a["name"] == name && a["state"] == "uploaded")?;
                 let url = asset["browser_download_url"].as_str()?;
-                (url == format!("https://github.com/{REPO}/releases/download/{tag}/{name}")).then(|| {
-                    Asset {
-                        url: url.to_owned(),
-                        size: asset["size"].as_u64().unwrap_or(0),
-                        digest: asset["digest"].as_str().map(str::to_owned),
-                    }
+                let expected = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
+                (url == expected).then(|| Asset {
+                    url: url.to_owned(),
+                    size: asset["size"].as_u64().unwrap_or(0),
+                    digest: asset["digest"].as_str().map(str::to_owned),
                 })
             };
             Some(Release {
@@ -312,7 +361,7 @@ fn check_manifest(text: &[u8], release: &Release) -> Result<(), String> {
     let revision = manifest["revision"].as_str().unwrap_or_default();
     let matches = manifest["schema"] == 2
         && manifest["target"] == TARGET
-        && manifest["repository"] == REPO
+        && manifest["repository"] == release.version.channel.repo()
         && manifest["tag"] == release.tag.as_str()
         && manifest["version"] == release.version.to_string().as_str()
         && revision.len() == 40
@@ -394,9 +443,10 @@ fn fetch(agent: &ureq::Agent, url: &str, api: bool, limit: u64) -> Result<Vec<u8
 
 /// The newest Switch release above `current` whose `release.json` checks out.
 fn newest(agent: &ureq::Agent, current: Version) -> Result<Option<Release>, String> {
+    let repo = current.channel.repo();
     let mut found = Vec::new();
     for page in 1..=MAX_PAGES {
-        let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=100&page={page}");
+        let url = format!("https://api.github.com/repos/{repo}/releases?per_page=100&page={page}");
         let list: Value = serde_json::from_slice(&fetch(agent, &url, true, 8 << 20)?)
             .map_err(|e| format!("{url}: {e}"))?;
         found.extend(candidates(&list, current));
@@ -414,7 +464,7 @@ fn newest(agent: &ureq::Agent, current: Version) -> Result<Option<Release>, Stri
             return Ok(None);
         }
     }
-    Err(format!("{REPO} has more than {} releases", MAX_PAGES * 100))
+    Err(format!("{repo} has more than {} releases", MAX_PAGES * 100))
 }
 
 /// A failed install: a few words for the toast, the details for the log.
@@ -499,6 +549,12 @@ fn download_and_replace(release: &Release, nro: &Path, new: &Path) -> Result<(),
             detail: new.display().to_string(),
         });
     }
+    if release.version.channel == Channel::Modded {
+        std::fs::File::open(new)
+            .and_then(|file| check_nacp_version(file, release.version))
+            .map_err(|error| error.to_string())
+            .map_err(failure("horizon.update.invalid_nacp_version"))?;
+    }
     replace(nro, new).map_err(failure("the SD card can't be written"))
 }
 
@@ -553,6 +609,51 @@ fn is_nro(path: &Path) -> bool {
         .is_ok_and(|()| &head[0x10..] == b"NRO0")
 }
 
+/// Read the version from the downloaded NRO's embedded NACP. The ASET offsets
+/// are relative to the end of the executable image (libnx NroAssetHeader).
+fn check_nacp_version(mut file: impl Read + Seek, expected: Version) -> io::Result<()> {
+    const VERSION_OFFSET: u64 = 0x3060;
+    const VERSION_SIZE: usize = 0x10;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid NRO asset or NACP header");
+
+    let length = file.seek(SeekFrom::End(0))?;
+    let mut image_size = [0; 4];
+    file.seek(SeekFrom::Start(0x18))?;
+    file.read_exact(&mut image_size)?;
+    let assets = u64::from(u32::from_le_bytes(image_size));
+    if assets < 0x80 {
+        return Err(invalid());
+    }
+
+    let mut header = [0; 0x38];
+    file.seek(SeekFrom::Start(assets))?;
+    file.read_exact(&mut header)?;
+    if &header[..4] != b"ASET" || header[4..8] != [0; 4] {
+        return Err(invalid());
+    }
+    let offset = u64::from_le_bytes(header[0x18..0x20].try_into().unwrap());
+    let size = u64::from_le_bytes(header[0x20..0x28].try_into().unwrap());
+    if offset < header.len() as u64 || size < VERSION_OFFSET + VERSION_SIZE as u64 {
+        return Err(invalid());
+    }
+    let start = assets.checked_add(offset).ok_or_else(invalid)?;
+    if start.checked_add(size).is_none_or(|end| end > length) {
+        return Err(invalid());
+    }
+
+    let mut display = [0; VERSION_SIZE];
+    file.seek(SeekFrom::Start(start + VERSION_OFFSET))?;
+    file.read_exact(&mut display)?;
+    let version = display.split(|byte| *byte == 0).next().unwrap();
+    if version != expected.to_string().as_bytes() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("NACP version {:?} does not match {expected}", String::from_utf8_lossy(version)),
+        ));
+    }
+    Ok(())
+}
+
 /// Puts `new` in place of `nro`, keeping `nro` as `<nro>.old` (one step back, by renaming it
 /// back). If `new` can't take its place, `nro` goes back.
 fn replace(nro: &Path, new: &Path) -> Result<(), String> {
@@ -584,7 +685,7 @@ mod tests {
             "name": name,
             "state": "uploaded",
             "size": 10,
-            "browser_download_url": format!("https://github.com/{REPO}/releases/download/{tag}/{name}"),
+            "browser_download_url": format!("https://github.com/{STANDARD_REPO}/releases/download/{tag}/{name}"),
         })
     }
     fn release(tag: &str) -> Value {
@@ -597,7 +698,67 @@ mod tests {
         })
     }
     fn versions(page: Value, current: Version) -> Vec<String> {
-        candidates(&page, current).iter().map(|r| r.version.to_string()).collect()
+        candidates(&page, current)
+            .iter()
+            .map(|r| r.version.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn modded_download_requires_the_matching_nacp_version() {
+        let version = Version::parse("0.3.6M").unwrap();
+        let image_size = 0x100;
+        let nacp = image_size + 0x38;
+        let mut bytes = vec![0; nacp + 0x4000];
+        bytes[0x10..0x14].copy_from_slice(b"NRO0");
+        bytes[0x18..0x1c].copy_from_slice(&(image_size as u32).to_le_bytes());
+        bytes[image_size..image_size + 4].copy_from_slice(b"ASET");
+        bytes[image_size + 0x18..image_size + 0x20].copy_from_slice(&0x38u64.to_le_bytes());
+        bytes[image_size + 0x20..image_size + 0x28].copy_from_slice(&0x4000u64.to_le_bytes());
+        let display = nacp + 0x3060;
+        bytes[display..display + 5].copy_from_slice(b"0.3.6");
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        assert!(verify(&digest, &digest, None).is_ok());
+        assert!(check_nacp_version(std::io::Cursor::new(&bytes), version).is_err());
+        bytes[display + 5] = b'M';
+        assert!(check_nacp_version(std::io::Cursor::new(&bytes), version).is_ok());
+        assert!(check_nacp_version(std::io::Cursor::new(&bytes[..display + 3]), version).is_err());
+    }
+
+    #[test]
+    fn versioned_builds_never_cross_release_channels() {
+        let with_repo = |tag: &str, repo: &str| {
+            let mut item = release(tag);
+            for asset in item["assets"].as_array_mut().unwrap() {
+                let name = asset["name"].as_str().unwrap();
+                asset["browser_download_url"] = json!(format!(
+                    "https://github.com/{repo}/releases/download/{tag}/{name}"
+                ));
+            }
+            item
+        };
+        let standard = Version::parse("0.3.5").unwrap();
+        let modded = Version::parse("0.3.5M").unwrap();
+        let normal_next = with_repo("v0.3.6", "JohnUzoka/horizon-nx");
+        let equal_m = with_repo("v0.3.5M", "EvGeniusM/horizon-nx");
+        let foreign_m = with_repo("v0.9.9M", "JohnUzoka/horizon-nx");
+        let next_m = with_repo("v0.3.6M", "EvGeniusM/horizon-nx");
+        let wrong_suffix = with_repo("v0.9.9", "EvGeniusM/horizon-nx");
+        assert!(
+            candidates(
+                &json!([
+                    normal_next.clone(),
+                    equal_m.clone(),
+                    foreign_m.clone(),
+                    wrong_suffix.clone()
+                ]),
+                modded
+            )
+            .is_empty()
+        );
+        let release_list = json!([normal_next, equal_m, foreign_m, next_m, wrong_suffix]);
+        assert_eq!(versions(release_list.clone(), modded), ["0.3.6M"]);
+        assert_eq!(versions(release_list, standard), ["0.3.6"]);
     }
 
     #[test]
@@ -627,22 +788,40 @@ mod tests {
         let dev = Version::DEVELOPMENT;
         assert_eq!(versions(page.clone(), dev), ["0.2.0", "0.10.0", "0.1.0"]);
         // Part by part: 0.10.0 is above 0.9.0 and 0.2.0, which comparing text would get wrong.
-        assert_eq!(versions(page.clone(), Version(0, 9, 0)), ["0.10.0"]);
-        assert_eq!(versions(page.clone(), Version(0, 2, 0)), ["0.10.0"]);
-        assert_eq!(versions(page, Version(0, 10, 0)), Vec::<String>::new());
+        assert_eq!(
+            versions(page.clone(), Version::new(0, 9, 0, Channel::Standard)),
+            ["0.10.0"]
+        );
+        assert_eq!(
+            versions(page.clone(), Version::new(0, 2, 0, Channel::Standard)),
+            ["0.10.0"]
+        );
+        assert_eq!(
+            versions(page, Version::new(0, 10, 0, Channel::Standard)),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
     fn a_version_is_three_plain_numbers() {
-        assert_eq!(Version::parse("0.1.0"), Some(Version(0, 1, 0)));
-        assert_eq!(Version::parse("12.0.3"), Some(Version(12, 0, 3)));
+        assert_eq!(
+            Version::parse("0.1.0"),
+            Some(Version::new(0, 1, 0, Channel::Standard))
+        );
+        assert_eq!(
+            Version::parse("12.0.3"),
+            Some(Version::new(12, 0, 3, Channel::Standard))
+        );
         for bad in [
             "", "0.1", "0.1.0.0", "0.01.0", "0.1.0-rc1", "0.1.+0", "0..1", "v0.1.0",
             "4294967296.0.0",
         ] {
             assert_eq!(Version::parse(bad), None, "{bad}");
         }
-        assert_eq!(Version(0, 1, 0).to_string(), "0.1.0");
+        assert_eq!(
+            Version::new(0, 1, 0, Channel::Standard).to_string(),
+            "0.1.0"
+        );
     }
 
     #[test]
@@ -656,7 +835,7 @@ mod tests {
             json!("https://example.com/JohnUzoka/horizon-nx/releases/download/v0.5.0/horizon.nro");
         let mut other_tag = release("v0.6.0");
         other_tag["assets"][2]["browser_download_url"] = json!(format!(
-            "https://github.com/{REPO}/releases/download/v0.1.0/{MANIFEST}"
+            "https://github.com/{STANDARD_REPO}/releases/download/v0.1.0/{MANIFEST}"
         ));
         let page = json!([missing, uploading, elsewhere, other_tag, release("v0.2.0")]);
         assert_eq!(versions(page, Version::DEVELOPMENT), ["0.2.0"]);
@@ -666,7 +845,7 @@ mod tests {
     fn the_manifest_must_name_its_own_release() {
         let release = candidates(&json!([release("v0.4.0")]), Version::DEVELOPMENT).remove(0);
         let good = json!({
-            "schema": 2, "target": "switch", "repository": REPO,
+            "schema": 2, "target": "switch", "repository": STANDARD_REPO,
             "version": "0.4.0", "tag": "v0.4.0",
             "revision": "0123456789abcdef0123456789abcdef01234567",
         });
@@ -753,12 +932,21 @@ mod tests {
         let nro = dir.join("horizon.nro");
         let marker = sibling(&nro, "updated");
         std::fs::write(&marker, "0.3.0").unwrap();
-        assert_eq!(take_update_marker(&nro, Version(0, 3, 0)), Some(Version(0, 3, 0)));
+        assert_eq!(
+            take_update_marker(&nro, Version::new(0, 3, 0, Channel::Standard)),
+            Some(Version::new(0, 3, 0, Channel::Standard))
+        );
         assert!(!marker.exists());
-        assert_eq!(take_update_marker(&nro, Version(0, 3, 0)), None);
+        assert_eq!(
+            take_update_marker(&nro, Version::new(0, 3, 0, Channel::Standard)),
+            None
+        );
         // The old NRO, started again after an update, doesn't claim it.
         std::fs::write(&marker, "0.3.0").unwrap();
-        assert_eq!(take_update_marker(&nro, Version(0, 2, 0)), None);
+        assert_eq!(
+            take_update_marker(&nro, Version::new(0, 2, 0, Channel::Standard)),
+            None
+        );
         assert!(!marker.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }

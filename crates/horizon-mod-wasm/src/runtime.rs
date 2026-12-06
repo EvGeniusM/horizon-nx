@@ -12,6 +12,9 @@ mod runtime_tests;
 #[cfg(test)]
 #[path = "threads_tests.rs"]
 mod threads_tests;
+use crate::vm::{
+    self, AsContextMut, Caller, Engine, Extern, Func, Memory, Store, StoreContextMut, TypedFunc,
+};
 use crate::{
     Refusal,
     boundary::{Cx, Frame, serve},
@@ -29,9 +32,15 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use wasmtime::{
-    AsContextMut, Caller, Engine, Extern, Func, Memory, Store, StoreContextMut, TypedFunc,
-};
+
+type WasmResult<T> = Result<T, vm::Error>;
+
+fn guest_error(message: impl std::fmt::Display) -> vm::Error {
+    #[cfg(not(target_os = "horizon"))]
+    return wasmtime::Error::msg(message.to_string());
+    #[cfg(target_os = "horizon")]
+    wasmi::Error::new(message.to_string())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallClass {
@@ -71,16 +80,11 @@ impl Limits {
         }
     }
 }
-impl wasmtime::ResourceLimiter for Limits {
-    fn memory_growing(
-        &mut self,
-        _current: usize,
-        desired: usize,
-        maximum: Option<usize>,
-    ) -> wasmtime::Result<bool> {
+impl Limits {
+    fn allow_memory_growth(&mut self, desired: usize, maximum: Option<usize>) -> bool {
         if desired <= self.memory && maximum.is_none_or(|maximum| desired <= maximum) {
             self.allowed_growth = desired;
-            return Ok(true);
+            return true;
         }
         self.refused_growth = Some((desired, false));
         if !std::mem::replace(&mut self.warned, true) {
@@ -91,24 +95,85 @@ impl wasmtime::ResourceLimiter for Limits {
                 self.memory >> 20
             );
         }
-        Ok(false)
+        false
     }
-    fn memory_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+
+    fn record_memory_failure(&mut self, error: impl std::fmt::Display) {
         self.refused_growth = Some((self.allowed_growth, true));
         log::warn!(
             "wasm group {}: the system refused memory.grow below the group's limit of {} MiB: {error:#}",
             self.group,
             self.memory >> 20
         );
-        Ok(())
     }
-    fn table_growing(
+
+    fn allow_table_growth(desired: usize, maximum: Option<usize>) -> bool {
+        desired <= TABLE_ELEMENTS && maximum.is_none_or(|maximum| desired <= maximum)
+    }
+}
+
+#[cfg(not(target_os = "horizon"))]
+impl wasmtime::ResourceLimiter for Limits {
+    fn memory_growing(
         &mut self,
-        _current: usize,
+        _: usize,
         desired: usize,
         maximum: Option<usize>,
-    ) -> wasmtime::Result<bool> {
-        Ok(desired <= TABLE_ELEMENTS && maximum.is_none_or(|maximum| desired <= maximum))
+    ) -> WasmResult<bool> {
+        Ok(self.allow_memory_growth(desired, maximum))
+    }
+
+    fn memory_grow_failed(&mut self, error: wasmtime::Error) -> WasmResult<()> {
+        self.record_memory_failure(error);
+        Ok(())
+    }
+
+    fn table_growing(
+        &mut self,
+        _: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> WasmResult<bool> {
+        Ok(Self::allow_table_growth(desired, maximum))
+    }
+}
+
+#[cfg(target_os = "horizon")]
+impl wasmi::ResourceLimiter for Limits {
+    fn instances(&self) -> usize {
+        32
+    }
+    fn tables(&self) -> usize {
+        1
+    }
+    fn memories(&self) -> usize {
+        1
+    }
+
+    fn memory_growing(
+        &mut self,
+        _: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> Result<bool, wasmi::errors::LimiterError> {
+        Ok(self.allow_memory_growth(desired, maximum))
+    }
+
+    fn memory_grow_failed(
+        &mut self,
+        error: &wasmi::errors::MemoryError,
+    ) -> Result<(), wasmi::errors::LimiterError> {
+        self.record_memory_failure(error);
+        Ok(())
+    }
+
+    fn table_growing(
+        &mut self,
+        _: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> Result<bool, wasmi::errors::LimiterError> {
+        Ok(Self::allow_table_growth(desired, maximum))
     }
 }
 
@@ -123,7 +188,7 @@ pub(crate) struct State {
     depth: usize,
     path: Vec<(Arc<str>, u32)>,
     refusals: std::collections::HashSet<String>,
-    epoch_budget: u64,
+    call_budget: u64,
     group: usize,
     lending: Arc<AtomicUsize>,
 }
@@ -145,7 +210,7 @@ impl State {
             depth: 0,
             path: Vec::with_capacity(64),
             refusals: Default::default(),
-            epoch_budget: 0,
+            call_budget: 0,
             group: 0,
             lending: Arc::default(),
         }
@@ -153,14 +218,17 @@ impl State {
 }
 
 /// Explicit engine settings; the remaining defaults are covered by Wasmtime compatibility.
+#[cfg(not(target_os = "horizon"))]
 pub(crate) const ENGINE_CONFIG: (&str, bool) = ("epoch_interruption", true);
 
 /// Wasm threads stay off: Wasmtime's `threads` feature is compiled in, which turns the proposal on
 /// by default, but no mod may define or import shared memory or run an atomic instruction. Pulley
 /// has no shared memory either way.
+#[cfg(not(target_os = "horizon"))]
 pub(crate) const THREADS: [(&str, bool); 2] = [("wasm_threads", false), ("shared_memory", false)];
 
 /// Every engine that compiles or runs mod code, tests included, takes [`THREADS`] from here.
+#[cfg(not(target_os = "horizon"))]
 pub(crate) fn without_threads(config: &mut wasmtime::Config) -> &mut wasmtime::Config {
     config
         .wasm_threads(THREADS[0].1)
@@ -169,11 +237,13 @@ pub(crate) fn without_threads(config: &mut wasmtime::Config) -> &mut wasmtime::C
 
 /// Wasmtime's other defaults with [`THREADS`]: for tests that need no epoch deadlines.
 #[cfg(test)]
+#[cfg(not(target_os = "horizon"))]
 pub(crate) fn test_engine() -> Engine {
     Engine::new(without_threads(&mut wasmtime::Config::new())).unwrap()
 }
 
 /// The settings of the engine mods run on, without its epoch ticker.
+#[cfg(not(target_os = "horizon"))]
 pub(crate) fn engine_config() -> wasmtime::Config {
     let mut config = wasmtime::Config::new();
     without_threads(&mut config);
@@ -187,6 +257,7 @@ pub(crate) fn engine_config() -> wasmtime::Config {
     config
 }
 
+#[cfg(not(target_os = "horizon"))]
 pub(crate) fn engine() -> wasmtime::Result<Engine> {
     let config = engine_config();
     let engine = Engine::new(&config)?;
@@ -202,6 +273,18 @@ pub(crate) fn engine() -> wasmtime::Result<Engine> {
         })?;
     Ok(engine)
 }
+
+#[cfg(target_os = "horizon")]
+pub(crate) fn engine() -> WasmResult<Engine> {
+    let mut config = wasmi::Config::default();
+    config.consume_fuel(true).allow_start_fn(false);
+    Ok(Engine::new(&config))
+}
+
+#[cfg(target_os = "horizon")]
+const LOAD_FUEL: u64 = 200_000_000;
+#[cfg(target_os = "horizon")]
+const CALLBACK_FUEL: u64 = 5_000_000;
 
 struct Releases<T> {
     pending: AtomicBool,
@@ -321,6 +404,7 @@ thread_local! {
 }
 /// A test's budget for non-load calls in this process, in epoch ticks (about 1 ms each); 0 keeps
 /// a hook's 100. Process-wide: the calls it covers run on the game's own threads.
+#[cfg(not(target_os = "horizon"))]
 pub(crate) static CALL_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn note(reason: String) {
     LAST_REFUSAL.with(|last| *last.borrow_mut() = Some(reason));
@@ -332,13 +416,20 @@ pub(crate) fn take_refusal() -> String {
         .with(|last| last.borrow_mut().take())
         .unwrap_or_else(|| "refused".into())
 }
-fn fault_reason(error: &wasmtime::Error, budget: u64, limits: &mut Limits) -> String {
+fn fault_reason(error: &vm::Error, budget: u64, limits: &mut Limits) -> String {
+    #[cfg(not(target_os = "horizon"))]
     let reason = match error.downcast_ref::<wasmtime::Trap>() {
         Some(wasmtime::Trap::Interrupt) => {
             format!(
                 "epoch deadline: the call ran past its budget of {budget} ticks (about {budget} ms)"
             )
         }
+        Some(trap) => format!("{trap}"),
+        None => format!("fault: {error:#}"),
+    };
+    #[cfg(target_os = "horizon")]
+    let reason = match error.as_trap_code() {
+        Some(wasmi::TrapCode::OutOfFuel) => format!("fuel exhausted (budget {budget})"),
         Some(trap) => format!("{trap}"),
         None => format!("fault: {error:#}"),
     };
@@ -360,11 +451,11 @@ fn fault_reason(error: &wasmtime::Error, budget: u64, limits: &mut Limits) -> St
 /// Only faults may leave guest state half-updated. Refusals returned normally.
 #[derive(Debug)]
 enum CallError {
-    Refused(wasmtime::Error),
-    Fault(wasmtime::Error),
+    Refused(vm::Error),
+    Fault(vm::Error),
 }
 impl CallError {
-    fn into_error(self) -> wasmtime::Error {
+    fn into_error(self) -> vm::Error {
         match self {
             Self::Refused(error) | Self::Fault(error) => error,
         }
@@ -379,7 +470,7 @@ impl std::fmt::Display for CallError {
 }
 impl From<WireError> for CallError {
     fn from(error: WireError) -> Self {
-        Self::Refused(error.into())
+        Self::Refused(guest_error(error))
     }
 }
 struct PoisonOnPanic<'a>(&'a AtomicBool);
@@ -731,9 +822,9 @@ fn control(
     len: u32,
     out: u32,
     cap: u32,
-) -> wasmtime::Result<u32> {
+) -> WasmResult<u32> {
     if id != mod_api::wire::HOST_RELEASE && id != mod_api::wire::HOST_LOG {
-        return Err(wasmtime::Error::msg(format!(
+        return Err(guest_error(format!(
             "horizon.host carries the reserved ids only, not {id}"
         )));
     }
@@ -746,21 +837,23 @@ fn calls_of(
     memory: Memory,
     input: &TypedFunc<u32, u32>,
     hook: &TypedFunc<u32, u64>,
-) -> wasmtime::Result<crate::calls::Table> {
+) -> WasmResult<crate::calls::Table> {
     input.call(&mut *store, 0)?;
     let answer = hook.call(&mut *store, mod_api::wire::CALLS)?;
     let ptr = (answer >> 32) as usize;
     let len = answer as u32;
     let data = memory.data(&*store);
     if len == mod_api::wire::REFUSED {
-        let reason: String = Reader::new(data.get(ptr..).unwrap_or_default()).take()?;
-        return Err(wasmtime::Error::msg(reason));
+        let reason: String = Reader::new(data.get(ptr..).unwrap_or_default())
+            .take()
+            .map_err(guest_error)?;
+        return Err(guest_error(reason));
     }
     let bytes = ptr
         .checked_add(len as usize)
         .and_then(|end| data.get(ptr..end))
-        .ok_or_else(|| wasmtime::Error::msg("reply outside memory"))?;
-    Ok(Reader::decode(bytes)?)
+        .ok_or_else(|| guest_error("reply outside memory"))?;
+    Reader::decode(bytes).map_err(guest_error)
 }
 
 fn host(
@@ -770,17 +863,17 @@ fn host(
     len: u32,
     out: u32,
     cap: u32,
-) -> wasmtime::Result<u32> {
+) -> WasmResult<u32> {
     let memory = caller
         .data()
         .memory
-        .ok_or_else(|| wasmtime::Error::msg("host import during instantiation"))?;
+        .ok_or_else(|| guest_error("host import during instantiation"))?;
     let end = (ptr as usize)
         .checked_add(len as usize)
-        .ok_or_else(|| wasmtime::Error::msg("input range overflow"))?;
+        .ok_or_else(|| guest_error("input range overflow"))?;
     let depth = caller.data().depth;
     if depth == 0 {
-        return Err(wasmtime::Error::msg("host import outside a call"));
+        return Err(guest_error("host import outside a call"));
     }
     let mut input = std::mem::take(&mut caller.data_mut().imports[depth]);
     input.clear();
@@ -788,7 +881,7 @@ fn host(
         memory
             .data(&caller)
             .get(ptr as usize..end)
-            .ok_or_else(|| wasmtime::Error::msg("input outside memory"))?,
+            .ok_or_else(|| guest_error("input outside memory"))?,
     );
     #[cfg(feature = "test-copy-probe")]
     crate::copy_probe::record(false, input.len());
@@ -810,40 +903,39 @@ fn host(
     LENT.set(&loan);
     let result = if id == mod_api::wire::HOST_RELEASE {
         let mut reader = Reader::new(&input);
-        let id = reader.take::<Id>()?;
+        let id = reader.take::<Id>().map_err(guest_error)?;
         if !reader.rest().is_empty() {
-            return Err(WireError::Trailing.into());
+            return Err(guest_error(WireError::Trailing));
         }
         unsafe { &mut *cx }
             .held
             .remove(id)
             .map(|_| ())
-            .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))
+            .map_err(|e| guest_error(format!("{e:?}")))
     } else if id == mod_api::wire::HOST_LOG {
         let mut reader = Reader::new(&input);
-        let message: String = reader.take()?;
+        let message: String = reader.take().map_err(guest_error)?;
         if !reader.rest().is_empty() {
-            return Err(WireError::Trailing.into());
+            return Err(guest_error(WireError::Trailing));
         }
         // Release the Cx borrow before entering a possibly reentrant logger.
         let module = unsafe { (&*cx).module.as_ref().map(|module| module.id.clone()) }
-            .ok_or_else(|| wasmtime::Error::msg("no calling module"))?;
+            .ok_or_else(|| guest_error("no calling module"))?;
         log::error!("wasm mod {module}: {message}");
         Ok(())
     } else {
         // SAFETY: Cx is boxed and stable; serve must release its frame borrows before
         // invoking native code that can synchronously reenter the guest.
-        unsafe { serve(id, cx, &input, &mut reply) }
-            .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))
+        unsafe { serve(id, cx, &input, &mut reply) }.map_err(|e| guest_error(format!("{e:?}")))
     };
     drop(loan);
     drop(resources);
     caller.data_mut().imports[depth] = input;
     result?;
     if let Some(error) = reply.error() {
-        return Err(error.into());
+        return Err(guest_error(error));
     }
-    let size = u32::try_from(reply.bytes().len())?;
+    let size = u32::try_from(reply.bytes().len()).map_err(guest_error)?;
     if size != 0 && size <= cap {
         memory.write(&mut caller, out as usize, reply.bytes())?;
         #[cfg(feature = "test-copy-probe")]
@@ -852,14 +944,12 @@ fn host(
     caller.data_mut().replies[depth] = reply;
     Ok(size)
 }
-fn host_reply(mut caller: Caller<'_, State>, ptr: u32) -> wasmtime::Result<()> {
+fn host_reply(mut caller: Caller<'_, State>, ptr: u32) -> WasmResult<()> {
     let state = caller.data();
-    let memory = state
-        .memory
-        .ok_or_else(|| wasmtime::Error::msg("no group memory"))?;
+    let memory = state.memory.ok_or_else(|| guest_error("no group memory"))?;
     let depth = state.depth;
     if depth == 0 {
-        return Err(wasmtime::Error::msg("host reply outside a call"));
+        return Err(guest_error("host reply outside a call"));
     }
     let reply = std::mem::take(&mut caller.data_mut().replies[depth]);
     let result = memory.write(&mut caller, ptr as usize, reply.bytes());
@@ -927,8 +1017,9 @@ impl WasmMod {
         engine: &Engine,
         memory_mib: u32,
         members: &[Member<'_>],
-        cache: Option<&crate::module_cache::ModuleCache>,
+        #[cfg(not(target_os = "horizon"))] cache: Option<&crate::module_cache::ModuleCache>,
     ) -> Result<Vec<Self>, Refusal> {
+        #[cfg(not(target_os = "horizon"))]
         horizon_guest_stack::check_current().map_err(|error| Refusal::Runtime(error.into()))?;
         std::sync::LazyLock::force(&EXPORT_NAMES);
         std::sync::LazyLock::force(&OUTSIDE_GUEST);
@@ -943,44 +1034,58 @@ impl WasmMod {
         let limits = Limits::new(group.join("+").into(), memory_mib);
         let mut store = Store::new(engine, State::new(limits));
         store.limiter(|state| &mut state.limits);
+        #[cfg(not(target_os = "horizon"))]
         store.set_epoch_deadline(horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS);
+        #[cfg(not(target_os = "horizon"))]
         let mut armed = false;
+        #[cfg(target_os = "horizon")]
+        store
+            .set_fuel(LOAD_FUEL)
+            .map_err(|error| Refusal::Runtime(error.to_string()))?;
         // Each API call is its own import, linked by name: what the group imports, and the
         // first import this game changed or doesn't have.
         let mut imported = std::collections::BTreeSet::new();
         let mut unlinked = None;
-        let mut group = Group::link_cached_with(store, members, cache, |store, module, name| {
-            // Compilation is not guest execution and must not consume its load deadline.
-            if !armed {
-                store.set_epoch_deadline(horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS);
-                armed = true;
-            }
-            if module != "horizon" {
-                return None;
-            }
-            match name {
-                "host" => Some(Extern::Func(Func::wrap(store, control))),
-                "host_reply" => Some(Extern::Func(Func::wrap(store, host_reply))),
-                name => match crate::boundary::import_by_name(name) {
-                    Ok(id) => {
-                        imported.insert(crate::calls::key(name).to_owned());
-                        Some(Extern::Func(Func::wrap(
-                            store,
-                            move |caller: Caller<'_, State>, ptr, len, out, cap| {
-                                host(caller, id, ptr, len, out, cap)
-                            },
-                        )))
-                    }
-                    Err(changed) => {
-                        unlinked.get_or_insert(Refusal::Call {
-                            call: crate::calls::key(name).to_owned(),
-                            changed,
-                        });
-                        None
-                    }
-                },
-            }
-        })
+        let mut group = Group::link_cached_with(
+            store,
+            members,
+            #[cfg(not(target_os = "horizon"))]
+            cache,
+            |store, module, name| {
+                // Compilation is not guest execution and must not consume its load deadline.
+                #[cfg(not(target_os = "horizon"))]
+                if !armed {
+                    #[cfg(not(target_os = "horizon"))]
+                    store.set_epoch_deadline(horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS);
+                    armed = true;
+                }
+                if module != "horizon" {
+                    return None;
+                }
+                match name {
+                    "host" => Some(Extern::Func(Func::wrap(store, control))),
+                    "host_reply" => Some(Extern::Func(Func::wrap(store, host_reply))),
+                    name => match crate::boundary::import_by_name(name) {
+                        Ok(id) => {
+                            imported.insert(crate::calls::key(name).to_owned());
+                            Some(Extern::Func(Func::wrap(
+                                store,
+                                move |caller: Caller<'_, State>, ptr, len, out, cap| {
+                                    host(caller, id, ptr, len, out, cap)
+                                },
+                            )))
+                        }
+                        Err(changed) => {
+                            unlinked.get_or_insert(Refusal::Call {
+                                call: crate::calls::key(name).to_owned(),
+                                changed,
+                            });
+                            None
+                        }
+                    },
+                }
+            },
+        )
         .map_err(|error| unlinked.take().unwrap_or_else(|| Refusal::from_link(error)))?;
         group.store.data_mut().memory = Some(group.memory);
         let mut exports = Vec::new();
@@ -994,7 +1099,7 @@ impl WasmMod {
             {
                 continue;
             }
-            let load = |e: wasmtime::Error| Refusal::Runtime(format!("{e:#}"));
+            let load = |e: vm::Error| Refusal::Runtime(format!("{e:#}"));
             let layout = instance
                 .get_typed_func::<(), u64>(&mut group.store, "horizon_layout")
                 .map_err(load)?
@@ -1103,6 +1208,7 @@ impl WasmMod {
             note("called while the thread unwinds".into());
             return Ok(None);
         }
+        #[cfg(not(target_os = "horizon"))]
         if let Err(error) = horizon_guest_stack::check_current() {
             log::error!("wasm mod {}: {error}", self.mod_id());
             note(error.into());
@@ -1187,6 +1293,7 @@ impl WasmMod {
             Some(resumed) => resumed.context(),
             None => {
                 let store = &mut locked.as_mut().expect("group locked without a loan").store;
+                #[cfg(not(target_os = "horizon"))]
                 let budget = if class == CallClass::Load {
                     horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS
                 } else {
@@ -1195,8 +1302,17 @@ impl WasmMod {
                         budget => budget,
                     }
                 };
+                #[cfg(not(target_os = "horizon"))]
                 store.set_epoch_deadline(budget);
-                store.data_mut().epoch_budget = budget;
+                #[cfg(target_os = "horizon")]
+                let budget = if class == CallClass::Load {
+                    LOAD_FUEL
+                } else {
+                    CALLBACK_FUEL
+                };
+                #[cfg(target_os = "horizon")]
+                store.set_fuel(budget).expect("fuel enabled");
+                store.data_mut().call_budget = budget;
                 store.as_context_mut()
             }
         };
@@ -1207,7 +1323,7 @@ impl WasmMod {
             note("its group has stopped after an earlier fault".into());
             return Ok(None);
         }
-        let budget = store.data().epoch_budget;
+        let budget = store.data().call_budget;
         let depth = store.data().depth + 1;
         if depth > 64 {
             let path = format!("{:?} -> ({}, {id}), limit 64", store.data().path, self.id);
@@ -1254,15 +1370,16 @@ impl WasmMod {
                     w.put(&generation);
                     self.invoke(&mut store, crate::prepared::RELEASE, &w, &mut output)
                         .map_err(|error| {
-                            CallError::Fault(
-                                error.into_error().context("deferred prepared release"),
-                            )
+                            CallError::Fault(guest_error(format!(
+                                "deferred prepared release: {}",
+                                error.into_error()
+                            )))
                         })?;
                     if !output.is_empty() {
-                        return Err(CallError::Fault(
-                            wasmtime::Error::from(WireError::Trailing)
-                                .context("deferred prepared release"),
-                        ));
+                        return Err(CallError::Fault(guest_error(format!(
+                            "deferred prepared release: {}",
+                            WireError::Trailing
+                        ))));
                     }
                     self.finish_prepared_release(slot);
                 }
@@ -1347,7 +1464,7 @@ impl WasmMod {
                 let reason = fault.unwrap_or_default();
                 if first_failure {
                     log::error!(
-                        "wasm mod {} stopped its group: {class:?}, depth {depth}, active epoch budget {budget}: {reason}: {e:#}",
+                        "wasm mod {} stopped its group: {class:?}, depth {depth}, active execution budget {budget}: {reason}: {e:#}",
                         self.id
                     );
                 }
@@ -1373,7 +1490,8 @@ impl WasmMod {
         if let Some(error) = input.error() {
             return Err(error.into());
         }
-        let len = u32::try_from(input.bytes().len()).map_err(|e| CallError::Refused(e.into()))?;
+        let len =
+            u32::try_from(input.bytes().len()).map_err(|e| CallError::Refused(guest_error(e)))?;
         let ptr = self
             .input
             .call(&mut *store, len)
@@ -1381,7 +1499,7 @@ impl WasmMod {
         let memory = store
             .data()
             .memory
-            .ok_or_else(|| CallError::Fault(wasmtime::Error::msg("no memory")))?;
+            .ok_or_else(|| CallError::Fault(guest_error("no memory")))?;
         memory
             .write(&mut *store, ptr as usize, input.bytes())
             .map_err(|e| CallError::Fault(e.into()))?;
@@ -1395,21 +1513,22 @@ impl WasmMod {
         let ptr = (result >> 32) as usize;
         let len = result as u32;
         if len == mod_api::wire::REFUSED {
-            let bytes = memory.data(&*store).get(ptr..).ok_or_else(|| {
-                CallError::Refused(wasmtime::Error::msg("error reply outside memory"))
-            })?;
+            let bytes = memory
+                .data(&*store)
+                .get(ptr..)
+                .ok_or_else(|| CallError::Refused(guest_error("error reply outside memory")))?;
             let message: String = Reader::new(bytes).take()?;
-            return Err(CallError::Refused(wasmtime::Error::msg(message)));
+            return Err(CallError::Refused(guest_error(message)));
         }
         let end = ptr
             .checked_add(len as usize)
-            .ok_or_else(|| CallError::Refused(wasmtime::Error::msg("reply overflow")))?;
+            .ok_or_else(|| CallError::Refused(guest_error("reply overflow")))?;
         output.clear();
         output.extend_from_slice(
             memory
                 .data(&*store)
                 .get(ptr..end)
-                .ok_or_else(|| CallError::Refused(wasmtime::Error::msg("reply outside memory")))?,
+                .ok_or_else(|| CallError::Refused(guest_error("reply outside memory")))?,
         );
         #[cfg(feature = "test-copy-probe")]
         crate::copy_probe::record(false, output.len());

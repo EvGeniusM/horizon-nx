@@ -157,10 +157,11 @@ impl Title {
                 let version = format!("Horizon {} (Rust)", horizon_core::VANILLA_VERSION);
                 #[cfg(target_os = "horizon")]
                 let version = {
-                    use crate::switch_update::{Version, current_version};
-                    let release = match current_version() {
-                        Version::DEVELOPMENT => lang::get_or("horizon.update.dev_build", "Switch dev build"),
-                        release => translate("horizon.update.version", "Switch %s", &[&release]),
+                    let release = crate::switch_update::current_version();
+                    let release = if release.is_development() {
+                        lang::get_or("horizon.update.dev_build", "Switch dev build")
+                    } else {
+                        translate("horizon.update.version", "Switch %s", &[&release])
                     };
                     format!("Horizon {} (Rust), {release}", horizon_core::VANILLA_VERSION)
                 };
