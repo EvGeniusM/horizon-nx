@@ -1224,6 +1224,16 @@ impl Game<'_> {
             return;
         }
         let rects: Vec<Rect> = targets.iter().map(|t| t.rect).collect();
+        #[cfg(feature = "switch-mods")]
+        if self.screen == Screen::Options
+            && !self.prompt_open()
+            && button == Button::DPadRight
+            && let Some(to) = self.ui.options.mods_panel_focus(focus.rect)
+            && let Some(target) = targets.iter().find(|t| t.rect == to)
+        {
+            self.pad_focus_on(event_loop, *target);
+            return;
+        }
         let vertical = matches!(button, Button::DPadUp | Button::DPadDown);
         // A step the screen declared comes first (`widgets::focus_link`).
         let linked = vertical

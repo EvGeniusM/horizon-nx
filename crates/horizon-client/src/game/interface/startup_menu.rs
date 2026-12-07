@@ -744,6 +744,15 @@ impl Loading {
             return;
         }
         let rects: Vec<gamepad::Rect> = targets.iter().map(|t| t.rect).collect();
+        #[cfg(feature = "switch-mods")]
+        if self.menu.options_open
+            && button == Button::DPadRight
+            && let Some(to) = self.menu.options.mods_panel_focus(focus.rect)
+            && let Some(target) = targets.iter().find(|t| t.rect == to)
+        {
+            self.title_focus_on(event_loop, *target);
+            return;
+        }
         let vertical = matches!(button, Button::DPadUp | Button::DPadDown);
         let step = if vertical {
             gamepad::focus_step_strict(focus.rect, button, &rects)

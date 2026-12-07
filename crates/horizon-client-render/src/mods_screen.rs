@@ -1,7 +1,7 @@
 //! The Mods screen, based on NeoForge's `ModListScreen`: a searchable, sortable list of the
 //! mods on the left and, for the selected one, a scrollable panel with its name, id, version,
 //! license, authors, credits and description over Homepage, Issues and Config buttons. There is
-//! also a separate switch row for external Wasm mods in Switch M builds.
+//! a switch in the middle slot for external Wasm mods in Switch M builds.
 //! [`ModsScreen::draw`] gives the screen's GUI calls; the options screens host it as
 //! `Page::Mods`.
 use crate::{
@@ -190,10 +190,8 @@ struct Geo {
     list: [i32; 4],
     /// The scrolling part of the info panel.
     panel: [i32; 4],
-    /// Homepage, Issues and Config.
+    /// Homepage, Issues or Switch, and Config.
     buttons: [[i32; 4]; 3],
-    #[cfg(feature = "switch-mods")]
-    switch: Option<[i32; 4]>,
     /// Open Mods Folder and Back.
     footer: [[i32; 4]; 2],
 }
@@ -203,6 +201,23 @@ fn hit(r: [i32; 4], x: f64, y: f64) -> bool {
         && y >= f64::from(r[1])
         && x < f64::from(r[0] + r[2])
         && y < f64::from(r[1] + r[3])
+}
+
+#[cfg(feature = "switch-mods")]
+fn switch_label(m: &Measure, on: bool, width: i32) -> Text {
+    let text = tr(if on {
+        "horizon.mods.screen.switch.on"
+    } else {
+        "horizon.mods.screen.switch.off"
+    });
+    if m.width(&text) + 4 <= width {
+        return text;
+    }
+    tr(if on {
+        "horizon.mods.screen.switch.on.short"
+    } else {
+        "horizon.mods.screen.switch.off.short"
+    })
 }
 
 /// A piece of the panel that copies something when clicked.
@@ -402,17 +417,32 @@ impl ModsScreen {
         let search_w = (sidebar_w - sort_w - 4).max(0);
         let panel_x = left + sidebar_w + FRAME_PAD;
         let panel_w = (columns_w - sidebar_w - 2 * FRAME_PAD).max(0);
-        #[cfg(feature = "switch-mods")]
-        let switch_h = self
-            .current()
-            .and_then(|e| e.switch_on)
-            .map_or(0, |_| BUTTONS_H);
-        #[cfg(not(feature = "switch-mods"))]
-        let switch_h = 0;
-        let view = (content - BUTTONS_H - switch_h).max(0);
+        let view = (content - BUTTONS_H).max(0);
         let button_w = (panel_w / 3 - 1).max(0);
         let gap = (panel_w + 2 * FRAME_PAD - 3 * button_w) / 4;
         let button_y = HEADER_H + view + (BUTTONS_H - CONTROL_H);
+        let buttons = [0, 1, 2].map(|i| {
+            [
+                panel_x - FRAME_PAD + gap + i * (button_w + gap),
+                button_y,
+                button_w,
+                CONTROL_H,
+            ]
+        });
+        #[cfg(feature = "switch-mods")]
+        let buttons = if self.current().and_then(|e| e.switch_on).is_some() {
+            let middle = (panel_w / 2).max(button_w).min(88).min(3 * button_w);
+            let left = (3 * button_w - middle) / 2;
+            let right = 3 * button_w - middle - left;
+            let x = buttons[0][0];
+            [
+                [x, button_y, left, CONTROL_H],
+                [x + left + gap, button_y, middle, CONTROL_H],
+                [x + left + middle + 2 * gap, button_y, right, CONTROL_H],
+            ]
+        } else {
+            buttons
+        };
         let footer_w = ((self.width - 4) / 2).clamp(1, 150);
         let footer_x = (self.width - (2 * footer_w + 4)) / 2;
         let footer_y = self.height - FOOTER_H + 6 + 5;
@@ -426,18 +456,18 @@ impl ModsScreen {
                 (content - CONTROL_H - 5).max(0),
             ],
             panel: [panel_x, HEADER_H, panel_w, view],
-            buttons: [0, 1, 2].map(|i| {
-                [
-                    panel_x - FRAME_PAD + gap + i * (button_w + gap),
-                    button_y,
-                    button_w,
-                    CONTROL_H,
-                ]
-            }),
-            #[cfg(feature = "switch-mods")]
-            switch: (switch_h > 0).then_some([panel_x, button_y + switch_h, panel_w, CONTROL_H]),
+            buttons,
             footer: [0, 1].map(|i| [footer_x + i * (footer_w + 4), footer_y, footer_w, 20]),
         }
+    }
+
+    #[cfg(feature = "switch-mods")]
+    pub fn panel_focus(&self, from: [f32; 4]) -> Option<[f32; 4]> {
+        self.current()?.switch_on?;
+        let [x, y, w, h] = from;
+        let g = self.geo();
+        hit(g.list, f64::from(x + w / 2.0), f64::from(y + h / 2.0))
+            .then(|| g.buttons[1].map(|v| v as f32))
     }
 
     #[cfg(feature = "switch-mods")]
@@ -787,13 +817,6 @@ impl ModsScreen {
         let Some(e) = self.current() else {
             return (Action::None, false);
         };
-        #[cfg(feature = "switch-mods")]
-        if let Some(bounds) = g.switch
-            && hit(bounds, x, y)
-            && let Some(index) = e.index
-        {
-            return (Action::Switch(index), true);
-        }
         for (i, r) in g.buttons.into_iter().enumerate() {
             if !hit(r, x, y) {
                 continue;
@@ -801,6 +824,8 @@ impl ModsScreen {
             let link = |url: &Option<String>| url.clone().map_or(Action::None, Action::Link);
             let action = match i {
                 0 => link(&e.homepage),
+                #[cfg(feature = "switch-mods")]
+                1 if e.switch_on.is_some() => e.index.map_or(Action::None, Action::Switch),
                 1 => link(&e.issues),
                 _ => match (e.config_available(), e.index) {
                     (true, Some(index)) => Action::Config(index),
@@ -990,6 +1015,24 @@ impl ModsScreen {
                     body = true;
                 }
                 let y = py + placed.y - if body { scroll } else { 0 };
+                #[cfg(feature = "switch-mods")]
+                let focus_detail = |x: i32, w: i32| {
+                    let left = x.max(px);
+                    let right = (x + w).min(px + panel_w);
+                    let (lo, hi) = if body {
+                        (py + pinned, py + view)
+                    } else {
+                        (py, py + pinned.min(view))
+                    };
+                    let top = y.max(lo);
+                    let bottom = (y + 9).min(hi);
+                    crate::widgets::target([
+                        left as f32,
+                        top as f32,
+                        (right - left) as f32,
+                        (bottom - top) as f32,
+                    ]);
+                };
                 match &placed.kind {
                     Kind::Image { texture, size } => {
                         let x = px + (panel_w - size) / 2;
@@ -1026,6 +1069,8 @@ impl ModsScreen {
                         for piece in pieces {
                             let x = px + piece.x;
                             d::text(&mut out, piece.text.clone(), x, y, d::WHITE, true);
+                            #[cfg(feature = "switch-mods")]
+                            focus_detail(x, piece.w);
                             if d::inside(mouse, x, y, piece.w, 9)
                                 && hit(g.panel, mouse.0.into(), mouse.1.into())
                             {
@@ -1033,8 +1078,14 @@ impl ModsScreen {
                             }
                         }
                     }
-                    Kind::License { text, .. } => {
+                    Kind::License { text, width, link } => {
                         d::text(&mut out, text.clone(), px, y, d::WHITE, true);
+                        #[cfg(feature = "switch-mods")]
+                        if link.is_some() {
+                            focus_detail(px, *width);
+                        }
+                        #[cfg(not(feature = "switch-mods"))]
+                        let _ = (width, link);
                     }
                     Kind::Rule => {
                         d::fill(
@@ -1072,17 +1123,23 @@ impl ModsScreen {
             e.is_some_and(|e| e.config_available() && e.index.is_some()),
         ];
         let labels = ["homepage", "issues", "config"];
-        let buttons = g.buttons.into_iter().zip(enabled).zip(labels);
-        #[cfg(feature = "switch-mods")]
-        let buttons = buttons.chain(
-            g.switch
-                .zip(e.and_then(|e| e.switch_on))
-                .map(|(r, on)| ((r, true), if on { "switch.on" } else { "switch.off" })),
-        );
-        for ((r, active), label) in buttons {
+        for (i, ((r, active), label)) in g.buttons.into_iter().zip(enabled).zip(labels).enumerate()
+        {
             let hover = d::inside(mouse, r[0], r[1], r[2], r[3]);
-            crate::widgets::widget_cursor(hover, active);
             let text = tr(&format!("horizon.mods.screen.{label}"));
+            #[cfg(feature = "switch-mods")]
+            let (active, text) = match e.and_then(|e| e.switch_on).filter(|_| i == 1) {
+                Some(on) => {
+                    if hover && let Some(status) = e.and_then(|e| e.status.as_ref()) {
+                        tooltip = Some(status.clone());
+                    }
+                    (true, switch_label(m, on, r[2]))
+                }
+                None => (active, text),
+            };
+            #[cfg(not(feature = "switch-mods"))]
+            let _ = i;
+            crate::widgets::widget_cursor(hover, active);
             crate::widgets::record(
                 &text.plain(),
                 [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32],
@@ -1101,14 +1158,6 @@ impl ModsScreen {
                 now_ms,
             );
         }
-        #[cfg(feature = "switch-mods")]
-        if g.switch
-            .is_some_and(|[x, y, w, h]| d::inside(mouse, x, y, w, h))
-            && let Some(status) = e.and_then(|e| e.status.as_ref())
-        {
-            tooltip = Some(status.clone());
-        }
-
         // The footer.
         let labels = [tr("horizon.mods.open_folder"), tr("gui.back")];
         for (i, (r, label)) in g.footer.into_iter().zip(&labels).enumerate() {
@@ -1517,10 +1566,11 @@ mod tests {
 
     #[cfg(feature = "switch-mods")]
     #[test]
-    fn switch_fits_on_its_own_row_and_can_be_reached_at_switch_gui_sizes() {
+    fn switch_replaces_issues_and_is_reachable_from_the_mod_list() {
         let atlas = atlas();
         let m = Measure(&atlas.font);
         let (installed, mut info) = installed("zoom", "Zoom", None);
+        info.issues = Some("https://example.org/issues".into());
         info.switch_wasm_loaded = Some(false);
         let list = mods(&[(installed, info)]);
         for (frame, (width, height)) in [(160, 120), (320, 180), (427, 240)].into_iter().enumerate()
@@ -1536,11 +1586,11 @@ mod tests {
             let row_y = y + 2 + zoom as i32 * ROW_H - screen.list.amount as i32;
             screen.click(&m, f64::from(x + w / 2), f64::from(row_y + ROW_H / 2));
             let g = screen.geo();
-            let [sx, sy, sw, sh] = g.switch.expect("selected Wasm mod has a switch");
-            assert!(sx >= 0 && sx + sw <= width && sy > g.buttons[0][1]);
-            assert!(sw >= g.buttons[0][2] * 2 && sy + sh <= g.footer[0][1]);
-            for label in ["Enabled", "Disabled", "Включено", "Выключено"] {
-                assert!(m.width_str(label) + 8 <= sw, "{label} at {width}x{height}");
+            let [sx, sy, sw, sh] = g.buttons[1];
+            assert!(sx >= 0 && sx + sw <= width && sy == g.buttons[0][1]);
+            assert!(sx >= g.buttons[0][0] + g.buttons[0][2] && sx + sw <= g.buttons[2][0]);
+            for label in ["On", "Off", "Вкл.", "Выкл."] {
+                assert!(m.width_str(label) + 4 <= sw, "{label} at {width}x{height}");
             }
             screen.draw(&m, (0, 0), 0, 0);
             crate::widgets::end_frame((frame + 1) as u64);
@@ -1550,10 +1600,14 @@ mod tests {
                     |widget| widget.enabled && [widget.x, widget.y, widget.w, widget.h] == rect
                 )
             );
-            assert!(crate::widgets::last_targets().iter().any(|target| {
-                let [_, ty, _, th] = target.rect;
-                ty >= y as f32 && ty < (row_y + ROW_H) as f32 && ty + th > row_y as f32
-            }));
+            let row = crate::widgets::last_targets()
+                .into_iter()
+                .find(|target| {
+                    let [_, ty, _, th] = target.rect;
+                    ty >= y as f32 && ty < (row_y + ROW_H) as f32 && ty + th > row_y as f32
+                })
+                .unwrap();
+            assert_eq!(screen.panel_focus(row.rect), Some(rect));
             assert_eq!(
                 screen.click(&m, f64::from(sx + sw / 2), f64::from(sy + sh / 2)),
                 (Action::Switch(0), true)

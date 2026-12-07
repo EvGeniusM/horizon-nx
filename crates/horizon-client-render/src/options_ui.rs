@@ -3877,6 +3877,14 @@ impl OptionsUi {
     }
     /// The Mods screen at this GUI size, made on first use from the installed mods.
     #[cfg(feature = "switch-mods")]
+    pub fn mods_panel_focus(&self, from: [f32; 4]) -> Option<[f32; 4]> {
+        if self.page() != Page::Mods {
+            return None;
+        }
+        self.mods_screen.as_ref()?.panel_focus(from)
+    }
+
+    #[cfg(feature = "switch-mods")]
     pub fn switch_mod_saved(
         &mut self,
         mods: &mut crate::mod_list::ModList,

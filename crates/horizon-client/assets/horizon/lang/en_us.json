@@ -1357,6 +1357,8 @@
   "horizon.mods.screen.off": "Not loaded: turn it on in the launcher.",
   "horizon.mods.screen.switch.on": "Enabled",
   "horizon.mods.screen.switch.off": "Disabled",
+  "horizon.mods.screen.switch.on.short": "On",
+  "horizon.mods.screen.switch.off.short": "Off",
   "horizon.mods.screen.switch.restart": "Restart the game to load this mod.",
   "horizon.mods.screen.switch.save_failed": "Could not save the mod setting.",
   "horizon.mods.screen.search": "Search",

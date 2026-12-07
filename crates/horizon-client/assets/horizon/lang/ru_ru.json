@@ -210,6 +210,8 @@
   "horizon.mods.switch.restart": "Перезапустите игру, чтобы применить %s: они добавляют блоки, предметы или генерацию мира.",
   "horizon.mods.screen.switch.on": "Включено",
   "horizon.mods.screen.switch.off": "Выключено",
+  "horizon.mods.screen.switch.on.short": "Вкл.",
+  "horizon.mods.screen.switch.off.short": "Выкл.",
   "horizon.mods.screen.switch.restart": "Перезапустите игру, чтобы загрузить мод.",
   "horizon.mods.screen.switch.save_failed": "Не удалось сохранить состояние мода.",
   "horizon.agent.copy_details": "Скопировать данные подключения",
