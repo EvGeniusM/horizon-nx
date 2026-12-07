@@ -4172,8 +4172,22 @@ impl OptionsUi {
         }
         Vec::new()
     }
-    /// Keys while the options are open. Returns events; `handled` false lets
-    /// Escape fall through.
+    /// Consumes a press when a controller binding is waiting. The result says whether to save.
+    pub fn capture_pad_binding(
+        &mut self,
+        settings: &mut Settings,
+        button: gamepad::Button,
+    ) -> Option<bool> {
+        let action = self.selected_pad_action.take()?;
+        let accepted =
+            button != gamepad::Button::Start && settings.controller.can_bind(action, button);
+        if accepted {
+            settings.controller.bind(action, Some(button));
+        }
+        Some(accepted)
+    }
+
+    /// Keys while the options are open.
     pub fn key(
         &mut self,
         s: &mut Settings,
@@ -4663,6 +4677,34 @@ mod tests {
     use super::*;
     use crate::extras_ui::ExtraRow;
     use crate::gfx::EffectiveOutput;
+
+    #[test]
+    fn capturing_a_controller_button_keeps_the_binding_in_the_saved_layout() {
+        let mut settings = Settings::default();
+        let mut ui = OptionsUi {
+            selected_pad_action: Some("key.jump"),
+            ..OptionsUi::default()
+        };
+        assert_eq!(
+            ui.capture_pad_binding(&mut settings, gamepad::Button::East),
+            Some(true)
+        );
+        let saved = gamepad::PadSettings::parse(&settings.controller.serialize());
+        assert_eq!(saved.binding("key.jump"), Some(gamepad::Button::East));
+        assert_eq!(
+            ui.capture_pad_binding(&mut settings, gamepad::Button::South),
+            None
+        );
+        ui.selected_pad_action = Some("key.jump");
+        assert_eq!(
+            ui.capture_pad_binding(&mut settings, gamepad::Button::Start),
+            Some(false)
+        );
+        assert_eq!(
+            settings.controller.binding("key.jump"),
+            Some(gamepad::Button::East)
+        );
+    }
 
     #[test]
     fn mod_browser_keeps_the_refusal_visible_after_a_project_is_hidden() {

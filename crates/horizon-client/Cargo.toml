@@ -140,7 +140,7 @@ winit = { version = "0.30.13", features = ["android-native-activity"] }
 wgpu = { version = "30.0.1", default-features = false, features = ["gles"] }
 
 [features]
-switch-mods = ["horizon-client-lib/switch-mods", "horizon-client-input/switch-mods"]
+switch-mods = ["horizon-client-lib/switch-mods", "horizon-client-input/switch-mods", "horizon-client-render/switch-mods"]
 # Source retention only: not compiled/tested on the fork; incompatible with typed residency.
 # Do not enable (including via --all-features); integration is tracked in arismoko/horizon#3491.
 upstream-parallel-mobs = ["horizon-gameplay/upstream-parallel-mobs"]

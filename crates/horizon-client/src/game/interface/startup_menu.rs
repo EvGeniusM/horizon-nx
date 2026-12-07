@@ -588,6 +588,17 @@ impl Loading {
             }
             return;
         }
+        if self.menu.options_open
+            && let Some(changed) = self
+                .menu
+                .options
+                .capture_pad_binding(&mut self.settings, button)
+        {
+            if changed {
+                self.menu_option_events(vec![Event::Changed]);
+            }
+            return;
+        }
         match button {
             Button::East | Button::Start => self.title_back(),
             Button::South => match self.menu.nav.focus {

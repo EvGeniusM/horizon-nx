@@ -762,6 +762,13 @@ impl Game<'_> {
             return Ok(());
         };
         match route {
+            #[cfg(feature = "switch-mods")]
+            Route::CoordsCommand(command) => {
+                if down && self.pad_coords_enabled() {
+                    self.client_mod_command(command);
+                }
+                Ok(())
+            }
             Route::Radial => {
                 if down {
                     self.pad_radial_open();

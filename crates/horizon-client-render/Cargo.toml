@@ -84,6 +84,7 @@ wgpu = { version = "30.0.1", default-features = false, features = ["gles"] }
 wgpu_deko3d = { path = "../../third_party/wgpu_deko3d", optional = true }
 
 [features]
+switch-mods = ["horizon-client-input/switch-mods"]
 # Sound output: horizon-client's `audio` feature.
 audio = ["dep:cpal"]
 # Helpers horizon-client's tests build their fixtures with.

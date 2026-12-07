@@ -155,11 +155,22 @@ impl Game<'_> {
     /// when it runs.
     fn pad_radial_why(&self, action: RadialAction) -> Option<&'static str> {
         match action {
+            #[cfg(feature = "switch-mods")]
+            RadialAction::CoordsToggle | RadialAction::CoordsWhere
+                if !self.pad_coords_enabled() =>
+            {
+                Some("horizon.radial.why.mod_disabled")
+            }
             RadialAction::Emote if !super::super::cosmetics::enabled() => Some(WHY_COSMETICS),
             RadialAction::QuickActions if !self.has_quick_actions() => Some(WHY_QUICK_ACTIONS),
             RadialAction::SocialInteractions if !self.is_multiplayer_server() => Some(WHY_SOCIAL),
             _ => None,
         }
+    }
+
+    #[cfg(feature = "switch-mods")]
+    pub(super) fn pad_coords_enabled(&self) -> bool {
+        self.mods.code_owner_enabled("coords_hud")
     }
 
     /// Which of the page's slots would run now: the overlay dims the others. A missing action

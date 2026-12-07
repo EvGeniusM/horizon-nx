@@ -101,6 +101,10 @@ actions! {
     Radial, "pad.radial", None;
     #[cfg(feature = "switch-mods")]
     Zoom, "pad.zoom", None;
+    #[cfg(feature = "switch-mods")]
+    CoordsToggle, "coords_hud.toggle", None;
+    #[cfg(feature = "switch-mods")]
+    CoordsWhere, "coords_hud.where", None;
 }
 
 impl Action {
@@ -123,6 +127,10 @@ mod tests {
         let end = mappings.len() + horizon.len();
         assert_eq!(names[mappings.len()..end], horizon[..]);
         for action in &names[end..] {
+            #[cfg(feature = "switch-mods")]
+            if matches!(*action, crate::gamepad::COORDS_TOGGLE | crate::gamepad::COORDS_WHERE) {
+                continue;
+            }
             assert!(action.starts_with("pad."), "{action}");
         }
     }

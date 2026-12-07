@@ -128,6 +128,10 @@ pub enum RadialAction {
     QuickActions,
     /// F3's debug screen.
     DebugOverlay,
+    #[cfg(feature = "switch-mods")]
+    CoordsToggle,
+    #[cfg(feature = "switch-mods")]
+    CoordsWhere,
 }
 /// Horizon's own actions are named in its namespace; vanilla's by their key mapping.
 #[cfg(test)]
@@ -143,7 +147,7 @@ const ALIASES: [(&str, RadialAction); 3] = [
 ];
 impl RadialAction {
     /// Every action a slot can hold.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 18 + 2 * cfg!(feature = "switch-mods") as usize] = [
         Self::Inventory,
         Self::Chat,
         Self::Command,
@@ -162,6 +166,10 @@ impl RadialAction {
         Self::Fullscreen,
         Self::QuickActions,
         Self::DebugOverlay,
+        #[cfg(feature = "switch-mods")]
+        Self::CoordsToggle,
+        #[cfg(feature = "switch-mods")]
+        Self::CoordsWhere,
     ];
     /// Its id in the settings file: a vanilla key mapping's name (`key.chat`), or one of
     /// Horizon's own in its namespace (`horizon:emote`).
@@ -194,6 +202,10 @@ impl RadialAction {
             Self::Fullscreen => "key.fullscreen",
             Self::QuickActions => "key.quickActions",
             Self::DebugOverlay => "key.debug.overlay",
+            #[cfg(feature = "switch-mods")]
+            Self::CoordsToggle => crate::gamepad::COORDS_TOGGLE,
+            #[cfg(feature = "switch-mods")]
+            Self::CoordsWhere => crate::gamepad::COORDS_WHERE,
         }
     }
     /// The action saved under `id`, its own or one it had before (`ALIASES`).
@@ -234,6 +246,10 @@ impl RadialAction {
             Self::Fullscreen => "horizon.radial.action.key_fullscreen",
             Self::QuickActions => "horizon.radial.action.key_quickActions",
             Self::DebugOverlay => "horizon.radial.action.key_debug_overlay",
+            #[cfg(feature = "switch-mods")]
+            Self::CoordsToggle => "coords_hud.radial.toggle",
+            #[cfg(feature = "switch-mods")]
+            Self::CoordsWhere => "coords_hud.radial.where",
         }
     }
 }
@@ -1728,6 +1744,10 @@ mod tests {
             // Vanilla's by their key mapping, Horizon's own in its namespace.
             if !action.is_horizons() {
                 assert_eq!(action.id(), action.action(), "{action:?}");
+                #[cfg(feature = "switch-mods")]
+                if let A::CoordsToggle | A::CoordsWhere = action {
+                    continue;
+                }
                 assert!(action.id().starts_with("key."), "{action:?}");
             }
         }
@@ -1775,6 +1795,24 @@ mod tests {
 
     fn lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
         text.lines().filter_map(|l| l.split_once(':'))
+    }
+
+    #[cfg(feature = "switch-mods")]
+    #[test]
+    fn the_saved_coordinates_slots_still_run_their_original_commands() {
+        use crate::gamepad::{self, Route};
+        for (id, command) in [
+            ("coords_hud.toggle", "coords"),
+            ("coords_hud.where", "where"),
+        ] {
+            let slot = Slot::read(id);
+            assert_eq!(slot.id(), id);
+            assert_eq!(
+                slot.action()
+                    .and_then(|action| gamepad::route(action.action())),
+                Some(Route::CoordsCommand(command))
+            );
+        }
     }
 
     #[test]

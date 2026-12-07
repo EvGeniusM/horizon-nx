@@ -257,6 +257,10 @@ pub const HOTBAR_NEXT: &str = "pad.hotbarNext";
 pub const RADIAL: &str = "pad.radial";
 #[cfg(feature = "switch-mods")]
 pub const ZOOM: &str = "pad.zoom";
+#[cfg(feature = "switch-mods")]
+pub const COORDS_TOGGLE: &str = "coords_hud.toggle";
+#[cfg(feature = "switch-mods")]
+pub const COORDS_WHERE: &str = "coords_hud.where";
 
 mod radial_file;
 pub mod store;
@@ -288,6 +292,10 @@ pub const ACTIONS: &[(&str, Option<Button>)] = &[
     (RADIAL, Some(Button::DPadRight)),
     #[cfg(feature = "switch-mods")]
     (ZOOM, None),
+    #[cfg(feature = "switch-mods")]
+    (COORDS_TOGGLE, None),
+    #[cfg(feature = "switch-mods")]
+    (COORDS_WHERE, None),
     ("key.advancements", None),
     ("key.playerlist", None),
     ("key.command", None),
@@ -328,6 +336,8 @@ pub enum Route {
     Fullscreen,
     /// F3's debug screen, shown or hidden as F3 alone does.
     DebugOverlay,
+    #[cfg(feature = "switch-mods")]
+    CoordsCommand(&'static str),
     /// Does nothing by itself: what reads it asks whether the button is held
     /// (`Minecraft.handleKeybinds`' toolbar keys, held with a hotbar key).
     Held,
@@ -343,6 +353,10 @@ pub fn route(action: &str) -> Option<Route> {
         RADIAL => Some(Route::Radial),
         #[cfg(feature = "switch-mods")]
         ZOOM => Some(Route::Held),
+        #[cfg(feature = "switch-mods")]
+        COORDS_TOGGLE => Some(Route::CoordsCommand("coords")),
+        #[cfg(feature = "switch-mods")]
+        COORDS_WHERE => Some(Route::CoordsCommand("where")),
         "key.sneak" => Some(Route::Sneak),
         "key.screenshot" => Some(Route::Screenshot),
         "key.smoothCamera" => Some(Route::SmoothCamera),
@@ -2193,6 +2207,10 @@ bind_key.hotbar.2:north
         assert!(s.actions_of(Button::Start).is_empty());
         // Every default action names a key mapping or a pad action.
         for (action, _) in ACTIONS {
+            #[cfg(feature = "switch-mods")]
+            if matches!(*action, COORDS_TOGGLE | COORDS_WHERE) {
+                continue;
+            }
             assert!(
                 action.starts_with("pad.")
                     || crate::keybinds::all_mappings().any(|m| m.0 == *action),

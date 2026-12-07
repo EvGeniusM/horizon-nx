@@ -813,15 +813,16 @@ impl Game<'_> {
         // cancels).
         if !prompt
             && self.screen == Screen::Options
-            && let Some(action) = self.ui.options.selected_pad_action.take()
+            && let Some(changed) = self
+                .ui
+                .options
+                .capture_pad_binding(&mut self.settings, button)
         {
-            // Start cancels, and so does a button the action can't take (the radial menu's
-            // opener under the selecting thumb or on B, `gamepad::opener_refused`): the binding
-            // stays.
-            if button != Button::Start && self.settings.controller.can_bind(action, button) {
-                self.settings.controller.bind(action, Some(button));
-            }
-            return self.handle_option_events(vec![Event::Changed]);
+            return if changed {
+                self.handle_option_events(vec![Event::Changed])
+            } else {
+                Ok(())
+            };
         }
         // A key row waiting for its key takes a mouse button: anything that clicks would bind it.
         // B or Start is Escape, which unbinds (`pad_back`).
