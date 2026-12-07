@@ -1,7 +1,7 @@
 //! The Mods screen, based on NeoForge's `ModListScreen`: a searchable, sortable list of the
 //! mods on the left and, for the selected one, a scrollable panel with its name, id, version,
 //! license, authors, credits and description over Homepage, Issues and Config buttons. There is
-//! no switch on it: which mods run is the launcher's choice, as the loader's is in NeoForge.
+//! also a separate switch row for external Wasm mods in Switch M builds.
 //! [`ModsScreen::draw`] gives the screen's GUI calls; the options screens host it as
 //! `Page::Mods`.
 use crate::{
@@ -53,6 +53,8 @@ pub enum Action {
     Back,
     /// Config: the settings page of the native mod at this index of `ModList::installed`.
     Config(usize),
+    #[cfg(feature = "switch-mods")]
+    Switch(usize),
     /// Homepage, Issues or the license: this link, through a confirmation.
     Link(String),
     /// A click to copy the mod id or version.
@@ -78,12 +80,24 @@ struct Entry {
     index: Option<usize>,
     /// It has a settings page for Config to open.
     config: bool,
+    #[cfg(feature = "switch-mods")]
+    switch_on: Option<bool>,
+    #[cfg(feature = "switch-mods")]
+    switch_loaded: bool,
     /// Why it is not running, or that it is not on; stays above the scroller.
     status: Option<Text>,
     /// Dependency-policy notices, independently scrollable below the status.
     note: Option<Text>,
 }
 impl Entry {
+    fn config_available(&self) -> bool {
+        #[cfg(feature = "switch-mods")]
+        if self.switch_on == Some(false) {
+            return false;
+        }
+        self.config
+    }
+
     fn minecraft() -> Self {
         Self {
             id: "minecraft".into(),
@@ -105,6 +119,17 @@ impl Entry {
             description: crate::lang::get("horizon.mods.screen.horizon.description"),
             ..Self::default()
         }
+    }
+}
+
+#[cfg(feature = "switch-mods")]
+fn switch_status(on: Option<bool>, loaded: bool, failed: bool) -> Option<Text> {
+    if failed {
+        Some(tr("horizon.mods.screen.switch.save_failed").with_color(RED))
+    } else if on == Some(true) && !loaded {
+        Some(tr("horizon.mods.screen.switch.restart").with_color(d::GRAY))
+    } else {
+        None
     }
 }
 
@@ -167,6 +192,8 @@ struct Geo {
     panel: [i32; 4],
     /// Homepage, Issues and Config.
     buttons: [[i32; 4]; 3],
+    #[cfg(feature = "switch-mods")]
+    switch: Option<[i32; 4]>,
     /// Open Mods Folder and Back.
     footer: [[i32; 4]; 2],
 }
@@ -289,6 +316,8 @@ impl ModsScreen {
             if let Some(png) = png {
                 icons.insert(key.clone(), png);
             }
+            #[cfg(feature = "switch-mods")]
+            let switch = mods.switch_wasm_loaded(index);
             let status = if let Some(problem) = &installed.problem {
                 Some(Text::literal(problem.clone()).with_color(RED))
             } else if !mods.is_on(index) {
@@ -308,6 +337,11 @@ impl ModsScreen {
             let note = notes
                 .into_iter()
                 .reduce(|left, right| left.append(Text::literal("\n\n")).append(right));
+            #[cfg(feature = "switch-mods")]
+            let status = match switch {
+                Some(loaded) => switch_status(Some(mods.is_on(index)), loaded, false),
+                None => status,
+            };
             entries.push(Entry {
                 id: installed.id.clone(),
                 name: info.map_or_else(|| installed.title.clone(), |i| i.name.clone()),
@@ -325,6 +359,10 @@ impl ModsScreen {
                     .native
                     .as_ref()
                     .is_some_and(|page| !page.settings.is_empty()),
+                #[cfg(feature = "switch-mods")]
+                switch_on: switch.map(|_| mods.is_on(index)),
+                #[cfg(feature = "switch-mods")]
+                switch_loaded: switch.unwrap_or(false),
                 status,
                 note,
             });
@@ -364,7 +402,14 @@ impl ModsScreen {
         let search_w = (sidebar_w - sort_w - 4).max(0);
         let panel_x = left + sidebar_w + FRAME_PAD;
         let panel_w = (columns_w - sidebar_w - 2 * FRAME_PAD).max(0);
-        let view = (content - BUTTONS_H).max(0);
+        #[cfg(feature = "switch-mods")]
+        let switch_h = self
+            .current()
+            .and_then(|e| e.switch_on)
+            .map_or(0, |_| BUTTONS_H);
+        #[cfg(not(feature = "switch-mods"))]
+        let switch_h = 0;
+        let view = (content - BUTTONS_H - switch_h).max(0);
         let button_w = (panel_w / 3 - 1).max(0);
         let gap = (panel_w + 2 * FRAME_PAD - 3 * button_w) / 4;
         let button_y = HEADER_H + view + (BUTTONS_H - CONTROL_H);
@@ -389,7 +434,17 @@ impl ModsScreen {
                     CONTROL_H,
                 ]
             }),
+            #[cfg(feature = "switch-mods")]
+            switch: (switch_h > 0).then_some([panel_x, button_y + switch_h, panel_w, CONTROL_H]),
             footer: [0, 1].map(|i| [footer_x + i * (footer_w + 4), footer_y, footer_w, 20]),
+        }
+    }
+
+    #[cfg(feature = "switch-mods")]
+    pub fn switch_result(&mut self, index: usize, on: Option<bool>, failed: bool) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.index == Some(index)) {
+            entry.switch_on = on.or(entry.switch_on);
+            entry.status = switch_status(entry.switch_on, entry.switch_loaded, failed);
         }
     }
     /// Puts the search box where the layout has it.
@@ -732,6 +787,13 @@ impl ModsScreen {
         let Some(e) = self.current() else {
             return (Action::None, false);
         };
+        #[cfg(feature = "switch-mods")]
+        if let Some(bounds) = g.switch
+            && hit(bounds, x, y)
+            && let Some(index) = e.index
+        {
+            return (Action::Switch(index), true);
+        }
         for (i, r) in g.buttons.into_iter().enumerate() {
             if !hit(r, x, y) {
                 continue;
@@ -740,7 +802,7 @@ impl ModsScreen {
             let action = match i {
                 0 => link(&e.homepage),
                 1 => link(&e.issues),
-                _ => match (e.config, e.index) {
+                _ => match (e.config_available(), e.index) {
                     (true, Some(index)) => Action::Config(index),
                     _ => Action::None,
                 },
@@ -1007,10 +1069,17 @@ impl ModsScreen {
         let enabled = [
             e.is_some_and(|e| e.homepage.is_some()),
             e.is_some_and(|e| e.issues.is_some()),
-            e.is_some_and(|e| e.config && e.index.is_some()),
+            e.is_some_and(|e| e.config_available() && e.index.is_some()),
         ];
         let labels = ["homepage", "issues", "config"];
-        for ((r, active), label) in g.buttons.into_iter().zip(enabled).zip(labels) {
+        let buttons = g.buttons.into_iter().zip(enabled).zip(labels);
+        #[cfg(feature = "switch-mods")]
+        let buttons = buttons.chain(
+            g.switch
+                .zip(e.and_then(|e| e.switch_on))
+                .map(|(r, on)| ((r, true), if on { "switch.on" } else { "switch.off" })),
+        );
+        for ((r, active), label) in buttons {
             let hover = d::inside(mouse, r[0], r[1], r[2], r[3]);
             crate::widgets::widget_cursor(hover, active);
             let text = tr(&format!("horizon.mods.screen.{label}"));
@@ -1031,6 +1100,13 @@ impl ModsScreen {
                 hover && active,
                 now_ms,
             );
+        }
+        #[cfg(feature = "switch-mods")]
+        if g.switch
+            .is_some_and(|[x, y, w, h]| d::inside(mouse, x, y, w, h))
+            && let Some(status) = e.and_then(|e| e.status.as_ref())
+        {
+            tooltip = Some(status.clone());
         }
 
         // The footer.
@@ -1083,12 +1159,31 @@ impl ModsScreen {
         });
         let content = self.list_content();
         let scrollable = Scroll::max(content, h) > 0;
+        #[cfg(feature = "switch-mods")]
+        if scrollable {
+            crate::widgets::scroll_area(
+                [x as f32, y as f32, w as f32, h as f32],
+                self.list.amount as f32,
+                Scroll::max(content, h) as f32,
+            );
+        }
         let row_w = w - 6 - if scrollable { SCROLLBAR_W } else { 0 };
         let left = x + 3;
         for (position, &i) in self.shown.iter().enumerate() {
             let top = y + 2 - amount + position as i32 * ROW_H;
             if top + ROW_H < y || top > y + h {
                 continue;
+            }
+            #[cfg(feature = "switch-mods")]
+            {
+                let visible_top = top.max(y);
+                let visible_bottom = (top + ROW_H).min(y + h);
+                crate::widgets::target([
+                    left as f32,
+                    visible_top as f32,
+                    row_w as f32,
+                    (visible_bottom - visible_top) as f32,
+                ]);
             }
             let e = &self.entries[i];
             if self.selected == Some(i) {
@@ -1417,6 +1512,69 @@ mod tests {
                     "{width}x{height}: action should work just inside the left edge",
                 );
             }
+        }
+    }
+
+    #[cfg(feature = "switch-mods")]
+    #[test]
+    fn switch_fits_on_its_own_row_and_can_be_reached_at_switch_gui_sizes() {
+        let atlas = atlas();
+        let m = Measure(&atlas.font);
+        let (installed, mut info) = installed("zoom", "Zoom", None);
+        info.switch_wasm_loaded = Some(false);
+        let list = mods(&[(installed, info)]);
+        for (frame, (width, height)) in [(160, 120), (320, 180), (427, 240)].into_iter().enumerate()
+        {
+            let mut screen = ModsScreen::new(width, height, false, &list);
+            let [x, y, w, _] = screen.geo().list;
+            screen.scroll(f64::from(x + w / 2), f64::from(y + 1), -10.0);
+            let zoom = screen
+                .shown
+                .iter()
+                .position(|&i| screen.entries[i].id == "zoom")
+                .unwrap();
+            let row_y = y + 2 + zoom as i32 * ROW_H - screen.list.amount as i32;
+            screen.click(&m, f64::from(x + w / 2), f64::from(row_y + ROW_H / 2));
+            let g = screen.geo();
+            let [sx, sy, sw, sh] = g.switch.expect("selected Wasm mod has a switch");
+            assert!(sx >= 0 && sx + sw <= width && sy > g.buttons[0][1]);
+            assert!(sw >= g.buttons[0][2] * 2 && sy + sh <= g.footer[0][1]);
+            for label in ["Enabled", "Disabled", "Включено", "Выключено"] {
+                assert!(m.width_str(label) + 8 <= sw, "{label} at {width}x{height}");
+            }
+            screen.draw(&m, (0, 0), 0, 0);
+            crate::widgets::end_frame((frame + 1) as u64);
+            let rect = [sx, sy, sw, sh].map(|v| v as f32);
+            assert!(
+                crate::widgets::last().iter().any(
+                    |widget| widget.enabled && [widget.x, widget.y, widget.w, widget.h] == rect
+                )
+            );
+            assert!(crate::widgets::last_targets().iter().any(|target| {
+                let [_, ty, _, th] = target.rect;
+                ty >= y as f32 && ty < (row_y + ROW_H) as f32 && ty + th > row_y as f32
+            }));
+            assert_eq!(
+                screen.click(&m, f64::from(sx + sw / 2), f64::from(sy + sh / 2)),
+                (Action::Switch(0), true)
+            );
+            screen.switch_result(0, Some(true), false);
+            assert!(
+                screen
+                    .draw(&m, (sx + sw / 2, sy + sh / 2), 0, 0)
+                    .iter()
+                    .any(|draw| matches!(draw, Draw::Tooltip { .. }))
+            );
+            assert!(
+                screen
+                    .current()
+                    .unwrap()
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| {
+                        *status == tr("horizon.mods.screen.switch.restart").with_color(d::GRAY)
+                    })
+            );
         }
     }
 

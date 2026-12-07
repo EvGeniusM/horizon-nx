@@ -1280,6 +1280,19 @@ impl Loading {
                 Event::AccessibilityHelp => {
                     super::packs::open_uri(super::options::ACCESSIBILITY_HELP_LINK)
                 }
+                #[cfg(feature = "switch-mods")]
+                Event::SwitchMod(index) => {
+                    if let Some(dir) = Game::options_path().parent()
+                        && let Some(on) = self.menu.options.switch_mod_saved(
+                            &mut self.settings.mods,
+                            index,
+                            &horizon_client::logging::shared_dir(dir),
+                        )
+                    {
+                        let id = &self.settings.mods.installed[index].id;
+                        mod_api::__private::set_mod_enabled(id, on);
+                    }
+                }
                 // Mods' settings pages open only in a running game.
                 // The HUD editor needs a world: its button is inactive here.
                 Event::NativeSettings(_) | Event::NativeSetting(..) | Event::HudEditor => {}
@@ -2095,13 +2108,25 @@ fn list_menu_mods(
             &from_disk
         };
         let m = &package.manifest;
-        mods.info
-            .insert(m.id.clone(), ModInfo::of(m, package.icon.as_ref()));
+        let info = ModInfo::of(m, package.icon.as_ref());
+        let problem = None;
+        #[cfg(feature = "switch-mods")]
+        let (info, problem) = if m.wasm.is_some() {
+            let mut info = info;
+            info.switch_wasm_loaded = Some(mod_api::__private::mod_index(&m.id).is_some());
+            (
+                info,
+                crate::entry::code_refusal(&m.id).map(|why| format!("Not loaded: {why}")),
+            )
+        } else {
+            (info, problem)
+        };
+        mods.info.insert(m.id.clone(), info);
         mods.installed.push(Installed {
             id: m.id.clone(),
             title: format!("{} {}", m.name, m.version),
             description: m.description.clone(),
-            problem: None,
+            problem,
             dev: false,
             native: None,
         });

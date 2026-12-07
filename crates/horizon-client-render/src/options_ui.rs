@@ -1744,6 +1744,8 @@ pub enum Event {
     /// Data Packs' Open Pack Folder: create the folder if needed and open it.
     OpenDataPackFolder(std::path::PathBuf),
     OpenModFolder,
+    #[cfg(feature = "switch-mods")]
+    SwitchMod(usize),
     /// A link on the Mods screen (Homepage, Issues, a license): confirm and open it.
     OpenLink(String),
     /// A click on the Mods screen's mod id or version: copy it.
@@ -3335,6 +3337,8 @@ impl OptionsUi {
             match action {
                 Do::None => {}
                 Do::OpenFolder => events.push(Event::OpenModFolder),
+                #[cfg(feature = "switch-mods")]
+                Do::Switch(i) => events.push(Event::SwitchMod(i)),
                 Do::Back => events.extend(self.back(s)),
                 Do::Config(i) => {
                     self.push(Page::NativeMod(i));
@@ -3872,6 +3876,24 @@ impl OptionsUi {
         vec![Event::Changed]
     }
     /// The Mods screen at this GUI size, made on first use from the installed mods.
+    #[cfg(feature = "switch-mods")]
+    pub fn switch_mod_saved(
+        &mut self,
+        mods: &mut crate::mod_list::ModList,
+        index: usize,
+        dir: &std::path::Path,
+    ) -> Option<bool> {
+        let result = mods.switch_wasm_saved(index, dir);
+        let on = result.as_ref().ok().copied().flatten();
+        if let Some(screen) = &mut self.mods_screen {
+            screen.switch_result(index, on, result.is_err());
+        }
+        if let Err(error) = result {
+            log::warn!("Horizon: could not save mod switch: {error}");
+        }
+        on
+    }
+
     fn mods_page(&mut self, s: &Settings, size: (f32, f32)) -> &mut crate::mods_screen::ModsScreen {
         let (w, h) = (size.0 as i32, size.1 as i32);
         let in_world = self.in_world;

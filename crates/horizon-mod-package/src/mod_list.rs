@@ -56,6 +56,8 @@ pub struct ModInfo {
     pub icon: Option<std::sync::Arc<[u8]>>,
     /// Registration and dependency-policy warnings: translation key and literal arguments.
     pub warnings: Vec<(String, Vec<String>)>,
+    /// A Switch Wasm package, with whether its code was registered at launch.
+    pub switch_wasm_loaded: Option<bool>,
 }
 impl ModInfo {
     pub fn of(manifest: &crate::Manifest, icon: Option<&crate::icon::Icon>) -> Self {
@@ -70,6 +72,7 @@ impl ModInfo {
             issues: manifest.issues.clone(),
             icon: icon.map(|icon| icon.bytes().into()),
             warnings: Vec::new(),
+            switch_wasm_loaded: None,
         }
     }
 }
@@ -337,9 +340,17 @@ impl ModList {
     }
 
     pub fn load(dir: &Path) -> Self {
-        fs::read_to_string(dir.join(FILE))
-            .map(|t| Self::parse(&t))
-            .unwrap_or_default()
+        let text = fs::read_to_string(dir.join(FILE));
+        // The Switch rename shim may have moved the previous settings aside
+        // when power was lost just before the new file took its place.
+        #[cfg(target_os = "horizon")]
+        let text = match text {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::read_to_string(dir.join("horizon-mods.txt.bh-replaced"))
+            }
+            text => text,
+        };
+        text.map(|t| Self::parse(&t)).unwrap_or_default()
     }
     pub fn parse(text: &str) -> Self {
         let ids = |value: &str| -> BTreeSet<String> {
@@ -432,12 +443,88 @@ impl ModList {
         {
             return;
         }
+        #[cfg(target_os = "horizon")]
+        let _ = self.write_switch_settings(&path);
+        #[cfg(not(target_os = "horizon"))]
         let _ = fs::write(path, self.serialize());
     }
+
+    fn write_switch_settings(&self, path: &Path) -> std::io::Result<()> {
+        use std::{
+            io::Write,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let (temporary, mut file) = loop {
+            let count = NEXT.fetch_add(1, Ordering::Relaxed);
+            let temporary = path.with_extension(format!("tmp-{}-{count}", std::process::id()));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+            {
+                Ok(file) => break (temporary, file),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        let written = file
+            .write_all(self.serialize().as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        let result = written.and_then(|()| fs::rename(&temporary, path));
+        if result.is_err() {
+            let _ = fs::remove_file(temporary);
+        }
+        result
+    }
+
+    /// Whether this row can be switched, and whether it can run in this process.
+    pub fn switch_wasm_loaded(&self, index: usize) -> Option<bool> {
+        let row = self.installed.get(index)?;
+        if row.dev || row.problem.is_some() {
+            return None;
+        }
+        self.info.get(&row.id)?.switch_wasm_loaded
+    }
+
+    /// Persist the requested state before changing the live selection.
+    pub fn switch_wasm_saved(&mut self, index: usize, dir: &Path) -> std::io::Result<Option<bool>> {
+        if self.switch_wasm_loaded(index).is_none() {
+            return Ok(None);
+        }
+        let id = self.installed[index].id.clone();
+        let on = !self.is_on(index);
+        let mut next = Self {
+            enabled: self.enabled.clone(),
+            disabled: self.disabled.clone(),
+            keys: self.keys.clone(),
+            wasm_memory_cap_mib: self.wasm_memory_cap_mib,
+            ..Self::default()
+        };
+        if on {
+            next.disabled.remove(&id);
+            next.enabled.insert(id);
+        } else {
+            next.enabled.remove(&id);
+            next.disabled.insert(id);
+        }
+        next.write_switch_settings(&dir.join(FILE))?;
+        self.enabled = next.enabled;
+        self.disabled = next.disabled;
+        Ok(Some(on))
+    }
+
     pub fn is_on(&self, i: usize) -> bool {
         self.installed.get(i).is_some_and(|m| {
             m.dev
-                || if m.native.is_some() {
+                || if self
+                    .info
+                    .get(&m.id)
+                    .is_some_and(|info| info.switch_wasm_loaded.is_some())
+                {
+                    self.enabled.contains(&m.id) && !self.disabled.contains(&m.id)
+                } else if m.native.is_some() {
                     !self.disabled.contains(&m.id)
                 } else {
                     self.enabled.contains(&m.id)
@@ -478,6 +565,43 @@ impl ModList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wasm_switch_persists_without_a_config_page_and_rolls_back_on_error() {
+        let home = tempfile::tempdir().unwrap();
+        let mut mods =
+            ModList::parse("mod.zoom:true\nmod.coords_hud:true\nkey.zoom.zoom:key.keyboard.c\n");
+        mods.installed.push(Installed {
+            id: "zoom".into(),
+            title: "Zoom".into(),
+            description: String::new(),
+            problem: None,
+            dev: false,
+            native: None,
+        });
+        mods.info.insert(
+            "zoom".into(),
+            ModInfo {
+                switch_wasm_loaded: Some(false),
+                ..ModInfo::default()
+            },
+        );
+        fs::create_dir(home.path().join(FILE)).unwrap();
+        assert!(mods.switch_wasm_saved(0, home.path()).is_err());
+        assert!(mods.is_on(0));
+        fs::remove_dir(home.path().join(FILE)).unwrap();
+        assert_eq!(mods.switch_wasm_saved(0, home.path()).unwrap(), Some(false));
+        assert!(!mods.is_on(0));
+        let saved = ModList::load(home.path());
+        assert!(saved.disabled.contains("zoom"));
+        assert!(!saved.enabled.contains("zoom"));
+        assert!(saved.enabled.contains("coords_hud"));
+        assert_eq!(saved.keys_of("zoom"), [("zoom", "key.keyboard.c")]);
+        assert_eq!(mods.switch_wasm_saved(0, home.path()).unwrap(), Some(true));
+        let saved = ModList::load(home.path());
+        assert!(saved.enabled.contains("zoom"));
+        assert!(!saved.disabled.contains("zoom"));
+    }
 
     #[test]
     fn round_trips_and_ignores_the_rest() {

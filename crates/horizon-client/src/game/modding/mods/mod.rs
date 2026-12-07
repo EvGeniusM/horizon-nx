@@ -1605,10 +1605,17 @@ impl Game<'_> {
                     &mut content_ids,
                     &mut live_ids,
                 );
-                info.insert(
-                    m.id.clone(),
-                    mod_list::ModInfo::of(m, package.icon.as_ref()),
-                );
+                let metadata = mod_list::ModInfo::of(m, package.icon.as_ref());
+                #[cfg(feature = "switch-mods")]
+                let metadata = if m.wasm.is_some() {
+                    let mut metadata = metadata;
+                    metadata.switch_wasm_loaded =
+                        Some(mod_api::__private::mod_index(&m.id).is_some());
+                    metadata
+                } else {
+                    metadata
+                };
+                info.insert(m.id.clone(), metadata);
                 Installed {
                     id: m.id.clone(),
                     title: format!("{} {}", m.name, m.version),
