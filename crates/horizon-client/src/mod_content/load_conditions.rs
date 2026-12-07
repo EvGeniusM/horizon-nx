@@ -537,6 +537,31 @@ pub fn build_with_conditions(
     Ok(warnings)
 }
 
+#[cfg(any(test, all(target_os = "horizon", feature = "switch-mods")))]
+pub(super) fn can_share_switch_tables(
+    mods: &[ContentMod],
+    inventory: &horizon_mod_package::enabled::EnabledMods,
+    conditions: &horizon_world::conditions::LoadConditions,
+) -> bool {
+    inventory.server_ids().next().is_none()
+        && !conditions.has_registered()
+        && inventory
+            .client_ids()
+            .all(|id| mods.iter().any(|package| package.id == id))
+        && mods.iter().all(|package| {
+            let assets = format!("assets/{}/", package.id);
+            package.jars.is_empty()
+                && package.content.blocks.is_empty()
+                && package.content.items.is_empty()
+                && package.content.block_entity_types.is_empty()
+                && package.content.files.iter().all(|file| {
+                    file.strip_prefix(&assets).is_some_and(|path| {
+                        path.starts_with("lang/") || path.starts_with("atlases/")
+                    })
+                })
+        })
+}
+
 /// Builds a root using the owning load's condition registrations.
 pub fn resource_root_with_conditions(
     base: &Path,
@@ -546,28 +571,11 @@ pub fn resource_root_with_conditions(
     inventory: &horizon_mod_package::enabled::EnabledMods,
     conditions: &horizon_world::conditions::LoadConditions,
 ) -> Result<PathBuf> {
-    // Client-only translations do not change prepared tables or the server
-    // inventory. Keep the tables in place on Switch, where an overlay copies
-    // them. resolved_resources opens the translation layers from the archives.
+    // Translations and atlases in a client mod's own namespace are loaded from
+    // its archive. Keep the prepared tables in place on Switch, where building
+    // an overlay would copy them.
     #[cfg(all(target_os = "horizon", feature = "switch-mods"))]
-    if inventory.server_ids().next().is_none()
-        && !conditions.has_registered()
-        && inventory
-            .client_ids()
-            .all(|id| mods.iter().any(|package| package.id == id))
-        && mods.iter().all(|package| {
-            let translations = format!("assets/{}/lang/", package.id);
-            package.jars.is_empty()
-                && package.content.blocks.is_empty()
-                && package.content.items.is_empty()
-                && package.content.block_entity_types.is_empty()
-                && package
-                    .content
-                    .files
-                    .iter()
-                    .all(|file| file.starts_with(&translations))
-        })
-    {
+    if can_share_switch_tables(mods, inventory, conditions) {
         return Ok(base.to_owned());
     }
     let has_content = mods.iter().any(|m| {

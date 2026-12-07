@@ -44,6 +44,51 @@ fn shared_prepared_tables_keep_each_client_inventory() {
     );
 }
 
+#[test]
+fn a_client_atlas_reuses_switch_tables_and_stays_in_the_resolved_assets() {
+    use horizon_mod_package::{enabled::EnabledMods, manifest::Side};
+    let scratch = tempfile::tempdir().unwrap();
+    let base = scratch.path().join("prepared");
+    fs::create_dir(&base).unwrap();
+    let atlas = "assets/world_atlas/atlases/radar.json";
+    let definition =
+        r#"{"sources":[{"type":"minecraft:single","resource":"minecraft:entity/example"}]}"#;
+    let manifest = format!("{}side = \"client\"\n", manifest("world_atlas", ""));
+    let package = folder_mod(
+        &scratch.path().join("world_atlas"),
+        &[("horizon-mod.toml", &manifest), (atlas, definition)],
+    );
+    let packages = &[package];
+    let inventory = EnabledMods::new([("world_atlas".to_owned(), Side::Client)]);
+    let conditions = horizon_world::conditions::LoadConditions::new(inventory.server_ids());
+
+    assert!(load_conditions::can_share_switch_tables(
+        packages,
+        &inventory,
+        &conditions
+    ));
+    let root = resolved_resources_with_inventory(
+        &base,
+        base.clone(),
+        scratch.path(),
+        packages,
+        scratch.path().join("cache"),
+        Some(&inventory),
+    )
+    .unwrap();
+    assert_eq!(root.prepared(), base);
+    let document: serde_json::Value =
+        serde_json::from_slice(&root.source().read(atlas).unwrap()).unwrap();
+    assert_eq!(
+        document["sources"][0]["resource"],
+        "minecraft:entity/example"
+    );
+    assert_eq!(
+        enabled_inventory_at(root.prepared(), root.data()).unwrap(),
+        inventory
+    );
+}
+
 /// A Java jar's assets are a pack layer under the mod's own files, in mod
 /// order under the later mods. Passive assets stay in the jar, and the files
 /// every pack stacks (atlases here) merge across vanilla, the jars and the
