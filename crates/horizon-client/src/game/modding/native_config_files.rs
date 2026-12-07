@@ -1,6 +1,11 @@
 //! One checked implementation for config, game bulk data and world bulk data.
 use super::Game;
-// The Switch has no cap-std (its rustix lacks the descriptor-relative calls): mods get no files there.
+// The Switch has no cap-std (its rustix lacks the descriptor-relative calls).
+#[cfg(any(test, all(target_os = "horizon", feature = "switch-mods")))]
+#[path = "native_config_files/switch_bulk.rs"]
+mod switch_bulk;
+#[cfg(all(target_os = "horizon", feature = "switch-mods"))]
+use switch_bulk::{list, read, stat, write};
 #[cfg(not(target_os = "horizon"))]
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 #[cfg(not(target_os = "horizon"))]
@@ -285,19 +290,19 @@ fn stat(root: &FileRoot, path: &ConfigPath) -> Result<Option<ConfigStat>, Config
     }
 }
 
-#[cfg(target_os = "horizon")]
+#[cfg(all(target_os = "horizon", not(feature = "switch-mods")))]
 fn unsupported() -> ConfigFileError {
     ConfigFileError::Io("mods keep no files on the Switch".into())
 }
-#[cfg(target_os = "horizon")]
+#[cfg(all(target_os = "horizon", not(feature = "switch-mods")))]
 fn read(_: &FileRoot, _: &ConfigPath) -> Result<Vec<u8>, ConfigFileError> {
     Err(unsupported())
 }
-#[cfg(target_os = "horizon")]
+#[cfg(all(target_os = "horizon", not(feature = "switch-mods")))]
 fn write(_: &FileRoot, _: &ConfigPath, _: &[u8]) -> Result<(), ConfigFileError> {
     Err(unsupported())
 }
-#[cfg(target_os = "horizon")]
+#[cfg(all(target_os = "horizon", not(feature = "switch-mods")))]
 fn list(
     _: &FileRoot,
     _: &ConfigPath,
@@ -306,7 +311,7 @@ fn list(
 ) -> Result<Vec<ConfigEntry>, ConfigFileError> {
     Err(unsupported())
 }
-#[cfg(target_os = "horizon")]
+#[cfg(all(target_os = "horizon", not(feature = "switch-mods")))]
 fn stat(_: &FileRoot, _: &ConfigPath) -> Result<Option<ConfigStat>, ConfigFileError> {
     Err(unsupported())
 }
