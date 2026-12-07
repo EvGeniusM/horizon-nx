@@ -3263,7 +3263,7 @@ impl Game<'_> {
             .installed
             .retain(|row| !rows.iter().any(|code| code.id == row.id));
         for mut row in rows {
-            let settings = self.native_page_settings(&row.id);
+            let settings = Self::native_page_settings(&row.id);
             let mappings: Vec<KeyMapping> = registered
                 .iter()
                 .filter(|(owner, _)| *owner == row.id)
@@ -3285,12 +3285,13 @@ impl Game<'_> {
         }
     }
     /// The settings mod `mod_id` registered, with their kept values, as its page shows them.
-    fn native_page_settings(&self, mod_id: &str) -> Vec<NativeSetting> {
+    pub(super) fn native_page_settings(mod_id: &str) -> Vec<NativeSetting> {
+        let directory = Self::mod_data_root().join(mod_id);
         mod_api::__private::settings()
             .iter()
             .filter(|(owner, _)| *owner == mod_id)
             .map(|(_, spec)| {
-                let kept = self.stored_setting(mod_id, &spec.key);
+                let kept = mod_settings::read_raw(&directory, mod_id, &spec.key);
                 let value = match (&spec.kind, spec.read(kept.as_deref())) {
                     (_, mod_api::SettingValue::Toggle(on)) => NativeSettingValue::Toggle(on),
                     (
@@ -3321,27 +3322,29 @@ impl Game<'_> {
             })
             .collect()
     }
-    /// Setting `j` of native mod `i`'s page (its index in Options > Mods) changed on the page:
-    /// kept as the mod registered it, then the mod is told (`setting_changed`).
-    pub(super) fn native_setting_event(&mut self, i: usize, j: usize) {
-        let Some(row) = self.settings.mods.installed.get(i) else {
-            return;
-        };
-        let Some(setting) = row.native.as_ref().and_then(|page| page.settings.get(j)) else {
-            return;
-        };
-        let (id, key) = (row.id.clone(), setting.key.clone());
+    /// Persists an edited row through the setting's registered type and owner.
+    pub(super) fn persist_native_setting(row: &Installed, j: usize) -> Option<&str> {
+        let setting = row.native.as_ref()?.settings.get(j)?;
+        let id = &row.id;
+        let key = &setting.key;
         let value = match &setting.value {
             NativeSettingValue::Toggle(on) => mod_api::SettingValue::Toggle(*on),
             NativeSettingValue::Choice { index, .. } => mod_api::SettingValue::Choice(*index),
             NativeSettingValue::Range { value, .. } => mod_api::SettingValue::Range(*value),
             NativeSettingValue::Color(rgb) => mod_api::SettingValue::Color(*rgb),
         };
-        let kept = mod_api::__private::setting(&id, &key).and_then(|spec| spec.store(value));
-        let Some(kept) = kept else {
+        let kept = mod_api::__private::setting(id, key)?.store(value)?;
+        let directory = Self::mod_data_root().join(id);
+        mod_settings::store(&directory, id, key, &kept).then_some(key)
+    }
+
+    /// Setting `j` of native mod `i`'s page changed. Notify the mod after it is kept.
+    pub(super) fn native_setting_event(&mut self, i: usize, j: usize) {
+        let Some(row) = self.settings.mods.installed.get(i) else {
             return;
         };
-        if self.store_setting(&id, &key, &kept) {
+        if let Some(key) = Self::persist_native_setting(row, j) {
+            let (id, key) = (row.id.clone(), key.to_owned());
             self.native_setting_changed(&id, &key);
         }
     }
@@ -3350,7 +3353,7 @@ impl Game<'_> {
         let Some(id) = self.settings.mods.installed.get(i).map(|m| m.id.clone()) else {
             return;
         };
-        let settings = self.native_page_settings(&id);
+        let settings = Self::native_page_settings(&id);
         let row = self.settings.mods.installed.get_mut(i);
         if let Some(page) = row.and_then(|m| m.native.as_mut()) {
             page.settings = settings;

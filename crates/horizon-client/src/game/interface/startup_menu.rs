@@ -1302,9 +1302,27 @@ impl Loading {
                         mod_api::__private::set_mod_enabled(id, on);
                     }
                 }
-                // Mods' settings pages open only in a running game.
+                #[cfg(feature = "switch-mods")]
+                Event::NativeSettings(i) => {
+                    if let Some(row) = self.settings.mods.installed.get_mut(i)
+                        && let Some(page) = &mut row.native
+                    {
+                        page.settings = Game::native_page_settings(&row.id);
+                    }
+                }
+                #[cfg(feature = "switch-mods")]
+                Event::NativeSetting(i, j) => {
+                    if let Some(row) = self.settings.mods.installed.get_mut(i)
+                        && Game::persist_native_setting(row, j).is_none()
+                        && let Some(page) = &mut row.native
+                    {
+                        page.settings = Game::native_page_settings(&row.id);
+                    }
+                }
+                #[cfg(not(feature = "switch-mods"))]
+                Event::NativeSettings(_) | Event::NativeSetting(..) => {}
                 // The HUD editor needs a world: its button is inactive here.
-                Event::NativeSettings(_) | Event::NativeSetting(..) | Event::HudEditor => {}
+                Event::HudEditor => {}
                 // The startup menu runs before the game opens a control socket,
                 // and before its sound engine (no clicks, no volume previews,
                 // and no music tracks to list or play).
@@ -2130,6 +2148,18 @@ fn list_menu_mods(
         } else {
             (info, problem)
         };
+        #[cfg(feature = "switch-mods")]
+        let native = if info.switch_wasm_loaded == Some(true) {
+            let settings = Game::native_page_settings(&m.id);
+            (!settings.is_empty()).then_some(horizon_client::mod_list::NativePage {
+                settings,
+                ..Default::default()
+            })
+        } else {
+            None
+        };
+        #[cfg(not(feature = "switch-mods"))]
+        let native = None;
         mods.info.insert(m.id.clone(), info);
         mods.installed.push(Installed {
             id: m.id.clone(),
@@ -2137,7 +2167,7 @@ fn list_menu_mods(
             description: m.description.clone(),
             problem,
             dev: false,
-            native: None,
+            native,
         });
     }
 }
@@ -2145,6 +2175,60 @@ fn list_menu_mods(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "switch-mods")]
+    #[test]
+    fn opening_mod_config_on_the_title_refreshes_registered_settings() {
+        use horizon_client::mod_list::{Installed, NativePage, NativeSetting, NativeSettingValue};
+        use mod_api::{Hooks, Registrar, RegistrationContext, SettingSpec};
+
+        struct TestMod;
+        #[mod_api::__subscriptions]
+        impl Hooks for TestMod {
+            fn register(&self, registrar: &mut dyn Registrar, _: &RegistrationContext) {
+                registrar
+                    .register_setting(SettingSpec::range(
+                        "size", "test.size", 48.0, 200.0, 8.0, 48.0,
+                    ))
+                    .unwrap();
+            }
+        }
+
+        let id = "test_title_mod_config";
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(id, Box::new(TestMod))].into();
+        mod_platform::testing::with_mods(mods.clone(), || {
+            mod_platform::__private::part_tests::install_parts_fixture(&mods).unwrap();
+            let (_sender, receiver) = std::sync::mpsc::channel();
+            let mut loading = loading(receiver);
+            loading.settings.mods.installed.push(Installed {
+                id: id.into(),
+                title: id.into(),
+                description: String::new(),
+                problem: None,
+                dev: false,
+                native: Some(NativePage {
+                    mappings: Vec::new(),
+                    settings: vec![NativeSetting {
+                        key: "size".into(),
+                        label: "test.size".into(),
+                        tooltip: None,
+                        value: NativeSettingValue::Range {
+                            min: 48.0,
+                            max: 200.0,
+                            step: 8.0,
+                            value: 96.0,
+                        },
+                    }],
+                }),
+            });
+            loading.menu_option_events(vec![Event::NativeSettings(0)]);
+            let page = loading.settings.mods.installed[0].native.as_ref().unwrap();
+            assert!(matches!(
+                page.settings[0].value,
+                NativeSettingValue::Range { value: 48.0, .. }
+            ));
+        });
+    }
 
     #[test]
     fn the_title_catalog_is_available_when_mods_opens_from_settings() {
