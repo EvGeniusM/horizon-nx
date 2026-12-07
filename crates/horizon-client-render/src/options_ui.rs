@@ -3961,7 +3961,7 @@ impl OptionsUi {
     }
     pub fn back(&mut self, s: &mut Settings) -> Vec<Event> {
         self.relayout();
-        let mut events = Vec::new();
+        let mut events = self.release();
         // A pack's screen goes back to the one that opened it.
         if self.page() == Page::ShaderOptions
             && let Some(options) = &mut s.shader_options
@@ -4027,7 +4027,10 @@ impl OptionsUi {
             }
             _ => {}
         }
-        events.push(Event::Changed);
+        // A running game's renderer applies deferred video settings after leaving its page.
+        if self.in_world && !events.contains(&Event::Changed) {
+            events.push(Event::Changed);
+        }
         if self.stack.is_empty() {
             events.push(Event::Close);
         }
@@ -6795,7 +6798,7 @@ mod tests {
         );
         assert_eq!(
             ui.key(&mut s, &atlas, winit::keyboard::KeyCode::Escape, None),
-            vec![Event::Changed]
+            Vec::new()
         );
         assert_eq!(ui.page(), Page::Horizon);
     }
@@ -7763,7 +7766,7 @@ mod tests {
             assert_eq!(s.language, "en_us");
             ui.open(false);
             ui.show(page);
-            assert!(!ui.back(&mut s).contains(&Event::Close));
+            assert!(ui.back(&mut s).is_empty());
             assert_eq!(ui.page(), Page::Main);
         }
         ui.open_at(false, Page::Language);
@@ -8127,7 +8130,7 @@ mod tests {
         ui.settings_search.focused = true;
 
         let events = ui.key(&mut s, &atlas, KeyCode::Escape, None);
-        assert!(events.contains(&Event::Changed));
+        assert!(events.is_empty());
         assert_eq!(ui.page(), Page::Main);
         assert_eq!(ui.focus, None);
         assert!(!ui.settings_search.focused);

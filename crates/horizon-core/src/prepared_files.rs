@@ -167,8 +167,9 @@ impl PreparedFiles {
         let (written_root, rest) = index.split_at(pad(root_len) as usize);
         let (source, rest) = rest.split_at(pad(source_len) as usize);
         let (raw_entries, pool) = rest.split_at(index_len as usize);
-        if written_root[..root_len as usize]
-            != *fs::canonicalize(root)?.as_os_str().as_encoded_bytes()
+        let canonical = fs::canonicalize(root)?;
+        if prepared_root_name(&written_root[..root_len as usize])
+            != prepared_root_name(canonical.as_os_str().as_encoded_bytes())
             || source[..source_len as usize] != *fs::read(root.join(SOURCE))?
         {
             return Ok(None);
@@ -227,6 +228,28 @@ impl PreparedFiles {
             last = name;
         }
         Ok(Some(files))
+    }
+}
+
+/// libnx routes either spelling to the same SD directory. Prepared files can be
+/// written through the NRO's mount-qualified path or through an absolute launch argument.
+#[cfg(any(test, target_os = "horizon"))]
+fn switch_sd_root_name(name: &[u8]) -> &[u8] {
+    if name.starts_with(b"sdmc:/") {
+        &name[b"sdmc:".len()..]
+    } else {
+        name
+    }
+}
+
+fn prepared_root_name(name: &[u8]) -> &[u8] {
+    #[cfg(target_os = "horizon")]
+    {
+        switch_sd_root_name(name)
+    }
+    #[cfg(not(target_os = "horizon"))]
+    {
+        name
     }
 }
 
@@ -365,7 +388,7 @@ fn write_bundle(root: &Path, readers: usize, budget: impl FnOnce() -> u64) -> io
     let stamp = generation_stamp(root)?;
     let source = fs::read(root.join(SOURCE))?;
     let canonical = fs::canonicalize(root)?;
-    let root_bytes = canonical.as_os_str().as_encoded_bytes();
+    let root_bytes = prepared_root_name(canonical.as_os_str().as_encoded_bytes());
     let mut files = Vec::new();
     for folder in FOLDERS {
         walk(&root.join(folder), folder, &mut files)?;
@@ -597,6 +620,15 @@ fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switch_prepared_root_keeps_the_same_identity_through_both_sd_paths() {
+        let local = b"/switch/Horizon/resources";
+        assert_eq!(switch_sd_root_name(b"sdmc:/switch/Horizon/resources"), local);
+        assert_eq!(switch_sd_root_name(local), local);
+        assert_ne!(switch_sd_root_name(b"romfs:/switch/Horizon/resources"), local);
+        assert_ne!(switch_sd_root_name(b"sdmc:relative"), b"relative");
+    }
 
     /// A prepared root with a few files, as `horizon-prepare` leaves it.
     fn root(tag: &str) -> PathBuf {

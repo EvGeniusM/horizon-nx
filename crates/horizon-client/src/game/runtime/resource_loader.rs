@@ -188,6 +188,10 @@ pub(super) struct Loaded {
 /// What the background loader publishes: the menu bundle as soon as it is
 /// ready, then the core bundle with a handle to the rest worker.
 pub(super) enum LoaderMsg {
+    ModCatalog(
+        Vec<horizon_client::mod_list::Installed>,
+        std::collections::BTreeMap<String, horizon_client::mod_list::ModInfo>,
+    ),
     Ui(UiResources, PathBuf),
     Done(std::result::Result<Loaded, String>),
 }

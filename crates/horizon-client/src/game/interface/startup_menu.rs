@@ -912,6 +912,12 @@ pub(super) fn spawn_loader(
     let handle = horizon_guest_stack::builder()
         .name("resource-loader".into())
         .spawn(move || {
+            {
+                let _step = horizon_client::spans::startup::step("title.mod_catalog");
+                let mut mods = horizon_client::mod_list::ModList::default();
+                list_menu_mods(&mut mods, &mod_sources.selected);
+                let _ = sender.send(LoaderMsg::ModCatalog(mods.installed, mods.info));
+            }
             let mut pack_error = None;
             let root =
                 packs::startup_root(&vanilla_root, &settings.resource_packs, &[], &mod_sources)
@@ -953,6 +959,10 @@ impl Loading {
         if self.loaded.is_none() && !self.delivered {
             loop {
                 match self.receiver.try_recv() {
+                    Ok(LoaderMsg::ModCatalog(installed, info)) => {
+                        self.settings.mods.installed = installed;
+                        self.settings.mods.info = info;
+                    }
                     Ok(LoaderMsg::Ui(gui, root)) => self.set_ui(gui, root),
                     Ok(LoaderMsg::Done(result)) => {
                         self.loaded = Some(result);
@@ -1059,6 +1069,7 @@ impl Loading {
     }
 
     fn save_menu_settings(&mut self) {
+        let _step = horizon_client::spans::startup::step("title.options.save");
         if let Some(title) = &self.menu.title {
             self.settings.file.set(
                 "lastServer",
@@ -1073,17 +1084,33 @@ impl Loading {
     }
 
     fn open_menu_options(&mut self, page: Page) {
+        let _step = horizon_client::spans::startup::step("title.options.open");
         self.menu.options.open_at(false, page);
-        self.menu.options.languages = horizon_client::lang::available(&[
-            &horizon_assets::resource_source::ResourceSource::directory(self.menu.root.clone()),
-        ]);
-        self.refresh_menu_pack_infos();
+        self.menu.options.languages.clear();
+        self.menu.options.pack_infos.clear();
         self.menu.options.pack_selection = self.settings.resource_packs.clone();
         self.menu.options.pack_screen = None;
         self.menu.options_open = true;
+        self.prepare_menu_option_page();
+    }
+
+    fn prepare_menu_option_page(&mut self) {
+        match self.menu.options.page() {
+            Page::Language if self.menu.options.languages.is_empty() => {
+                let _step = horizon_client::spans::startup::step("title.options.languages");
+                self.menu.options.languages = horizon_client::lang::available(&[
+                    &horizon_assets::resource_source::ResourceSource::directory(
+                        self.menu.root.clone(),
+                    ),
+                ]);
+            }
+            Page::Packs if self.menu.options.pack_infos.is_empty() => self.refresh_menu_pack_infos(),
+            _ => {}
+        }
     }
 
     fn refresh_menu_pack_infos(&mut self) {
+        let _step = horizon_client::spans::startup::step("title.options.packs");
         let additional = self.options.as_ref().map_or_else(Vec::new, |options| {
             super::pack_finders::discover(mod_api::PackType::ClientResources, &options.mods)
         });
@@ -1092,6 +1119,9 @@ impl Loading {
     }
 
     fn menu_option_events(&mut self, events: Vec<Event>) {
+        if self.menu.options_open {
+            self.prepare_menu_option_page();
+        }
         for event in events {
             match event {
                 // No world debug list exists before Game construction.
@@ -1110,7 +1140,6 @@ impl Loading {
                 Event::Close => {
                     self.menu.options_open = false;
                     self.menu.dragging = false;
-                    self.save_menu_settings();
                 }
                 Event::Language(code) => {
                     horizon_client::lang::set(horizon_client::lang::Language::load(
@@ -1361,10 +1390,7 @@ impl Loading {
             Action::Language => self.open_menu_options(Page::Language),
             Action::Sounds => self.open_menu_options(Page::Sound),
             Action::Credits => self.open_menu_options(Page::Credits),
-            Action::Mods => {
-                list_menu_mods(&mut self.settings.mods);
-                self.open_menu_options(Page::Mods);
-            }
+            Action::Mods => self.open_menu_options(Page::Mods),
             Action::OpenUri(uri) => super::packs::open_uri(&uri),
             Action::CopyText(text) => {
                 use horizon_client::clipboard::Clipboard;
@@ -2047,13 +2073,26 @@ impl Loading {
 
 /// The Mods screen before a game exists lists the installed packages as `Game::start_mods`
 /// does, without what loading finds out (refusals, the native mods built in).
-fn list_menu_mods(mods: &mut horizon_client::mod_list::ModList) {
+fn list_menu_mods(
+    mods: &mut horizon_client::mod_list::ModList,
+    selected: &[horizon_mod_package::selection::SelectedPackage],
+) {
     use horizon_client::mod_list::{DIR, Installed, ModInfo};
     mods.installed.clear();
     mods.info.clear();
     for path in horizon_mod_package::find(&Game::game_dir().join(DIR)) {
-        let Ok(package) = horizon_mod_package::Package::read(&path) else {
-            continue;
+        let from_disk;
+        let package = if let Some(found) = selected.iter().find(|found| found.path == path) {
+            &found.package
+        } else {
+            from_disk = match horizon_mod_package::Package::read(&path) {
+                Ok(package) => package,
+                Err(error) => {
+                    log::warn!("Horizon: cannot list mod {}: {error}", path.display());
+                    continue;
+                }
+            };
+            &from_disk
         };
         let m = &package.manifest;
         mods.info
@@ -2072,6 +2111,29 @@ fn list_menu_mods(mods: &mut horizon_client::mod_list::ModList) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_title_catalog_is_available_when_mods_opens_from_settings() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut loading = loading(receiver);
+        sender
+            .send(LoaderMsg::ModCatalog(
+                vec![horizon_client::mod_list::Installed {
+                    id: "coords_hud".into(),
+                    title: "Coordinates HUD".into(),
+                    description: String::new(),
+                    problem: None,
+                    dev: false,
+                    native: None,
+                }],
+                Default::default(),
+            ))
+            .unwrap();
+        loading.poll_menu_resources().unwrap();
+        loading.menu.options.open_at(false, Page::Main);
+        loading.menu.options.show(Page::Mods);
+        assert_eq!(loading.settings.mods.installed[0].id, "coords_hud");
+    }
 
     #[test]
     fn a_server_joined_at_start_is_kept_in_the_server_list() {
