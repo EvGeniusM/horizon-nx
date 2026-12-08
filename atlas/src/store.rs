@@ -933,14 +933,44 @@ impl Store {
             return true;
         }
         let Some(path) = self.path(key) else { return false };
-        crate::TIMING_COUNT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if files.0.write(&path, &encoder.bytes).is_err() {
-            self.retry_write_at = now + 2000;
+        if !self.write_region(files, &path, key, encoder.version(), &encoder.bytes, now) {
             self.encoding = Some((key, encoder));
-            return true;
+        }
+        true
+    }
+
+    /// Attempts one write of the latest region without finishing its compressed snapshot.
+    /// A rejected write still consumes this hook's attempt.
+    pub(crate) fn write_on_shutdown(&mut self, now: u64) -> bool {
+        if now < self.retry_write_at { return false; }
+        let Some(files) = self.files else { return false };
+        let Some((&key, region)) = self.regions.iter()
+            .filter(|(key, region)| region.dirty && !self.broken.contains(key))
+            .min_by_key(|(_, region)| region.used) else { return false };
+        let Some(path) = self.path(key) else { return false };
+        let version = region.change;
+        if let Some((_, encoder)) = self.encoding.take_if(|(active, _)| *active == key)
+            && encoder.ready() && encoder.version() == version
+        {
+            self.write_region(files, &path, key, version, &encoder.bytes, now);
+        } else {
+            let mut buffer = Vec::new();
+            codec::encode_for_shutdown(region, &mut buffer);
+            self.write_region(files, &path, key, version, &buffer, now);
+        }
+        true
+    }
+
+    fn write_region(
+        &mut self, files: Files, path: &ConfigPath, key: RegionKey, version: u64, bytes: &[u8], now: u64,
+    ) -> bool {
+        crate::TIMING_COUNT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if files.0.write(path, bytes).is_err() {
+            self.retry_write_at = now + 2000;
+            return false;
         }
         self.absent.retain(|&missing| missing != key);
-        if let Some(region) = self.regions.get_mut(&key) && region.change == encoder.version() {
+        if let Some(region) = self.regions.get_mut(&key) && region.change == version {
             region.dirty = false;
         }
         self.retry_write_at = 0;
@@ -1138,6 +1168,28 @@ mod tests {
         store.drop_oldest_clean();
         assert_eq!(store.column(1, 1), None);
         assert_eq!(reload().column(1, 1), Some((9, 34, 0)));
+    }
+
+    #[cfg(feature = "switch-minimap")]
+    #[test]
+    fn shutdown_snapshot_is_readable_as_mmr2() {
+        let mut region = Region::empty();
+        region.tint = Some(vec![5; CELLS]);
+        region.biome[7] = 9;
+        for (index, height) in [(0, -63), (15, 319), (16, -33), (127, 254), (128, 257), (CELLS - 1, 295)] {
+            region.height[index] = height;
+            region.color[index] = 7;
+            region.depth[index] = 3;
+        }
+        let mut bytes = vec![255; FILE_MAX];
+        codec::encode_for_shutdown(&region, &mut bytes);
+        assert!(bytes.starts_with(b"MMR2"));
+        let restored = Region::decode(&bytes).unwrap();
+        assert_eq!(restored.color, region.color);
+        assert_eq!(restored.depth, region.depth);
+        assert_eq!(restored.height, region.height);
+        assert_eq!(restored.tint, region.tint);
+        assert_eq!(restored.biome, region.biome);
     }
 
     #[test]

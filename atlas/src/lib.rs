@@ -823,19 +823,16 @@ impl State {
     }
 
     #[cfg(feature = "switch-minimap")]
-    fn save_terrain_step(&mut self, host: &dyn ClientHost, urgent: bool) {
-        let now = host.millis();
-        if urgent { self.terrain_saving = true; }
-        if now >= self.until { return; }
-        if !self.terrain_saving && now < self.next_terrain_save && !self.storage_warning() && self.retired.is_empty() {
-            return;
+    fn save_terrain_legend(&mut self, host: &dyn ClientHost, now: u64) -> bool {
+        if !self.legend.dirty && self.retired_legends.is_empty() {
+            self.legend_retry_at = 0;
+            return true;
         }
-        if now < self.legend_retry_at { return; }
+        if now < self.legend_retry_at { return false; }
         self.save_legend(host);
         if self.legend.dirty {
             self.legend_retry_at = now + 2000;
-            self.terrain_saving = true;
-            return;
+            return false;
         }
         if let Some((world, legend)) = self.retired_legends.first() {
             let saved = ConfigPath::new(&format!("{world}/legend.txt")).ok().is_some_and(|path| {
@@ -847,10 +844,24 @@ impl State {
             } else {
                 self.legend_retry_at = now + 2000;
             }
+            return false;
+        }
+        self.legend_retry_at = 0;
+        true
+    }
+
+    #[cfg(feature = "switch-minimap")]
+    fn save_terrain_step(&mut self, host: &dyn ClientHost, urgent: bool) {
+        let now = host.millis();
+        if urgent { self.terrain_saving = true; }
+        if now >= self.until { return; }
+        if !self.terrain_saving && now < self.next_terrain_save && !self.storage_warning() && self.retired.is_empty() {
+            return;
+        }
+        if !self.save_terrain_legend(host, now) {
             self.terrain_saving = true;
             return;
         }
-        self.legend_retry_at = 0;
         self.retired.retain(Store::dirty);
         // A single encoder owns a frozen region across calls, even if it is moved to retired.
         let mut stores: Vec<_> = self.retired.iter_mut().chain([&mut self.surface, &mut self.cave])
@@ -858,13 +869,24 @@ impl State {
         let selected = stores.iter().position(|store| store.encoding())
             .or_else(|| stores.iter().position(|store| store.dirty()));
         self.terrain_saving = selected.is_some_and(|i| stores[i].write_step(now));
-        if !self.terrain_saving { self.next_terrain_save = now + 20_000; }
+        if !self.terrain_saving { self.next_terrain_save = now + 3_000; }
         if TEST {
             let stores_bytes = stores.iter().map(|store| store.bytes_in_memory()).sum::<usize>();
             let images = self.pixels.capacity() + self.soft.bytes_in_memory()
                 + self.map_job.as_ref().map_or(0, MapJob::bytes_in_memory);
             eprintln!("Atlas terrain buffers: stores={stores_bytes} images={images}");
         }
+    }
+
+    #[cfg(feature = "switch-minimap")]
+    fn save_terrain_on_close(&mut self, host: &dyn ClientHost) {
+        let now = host.millis();
+        if now < self.until && self.save_terrain_legend(host, now) {
+            // A full MMR2 snapshot can use most of a Wasmi hook's fuel. Give logout
+            // and stopping one write each. The menu continues background compression.
+            self.retired.iter_mut().any(|store| store.write_on_shutdown(now));
+        }
+        self.retired.retain(Store::dirty);
     }
 
     /// Writes everything and forgets the world.
@@ -877,7 +899,7 @@ impl State {
         if self.legend.dirty && let Some(world) = &self.world {
             self.retired_legends.push((world.clone(), std::mem::take(&mut self.legend)));
         }
-        // What changed is written by this and the following hook calls, never all at once.
+        // Keep changed regions for the closing hooks and the menu.
         let surface = self.surface.take();
         self.retire(surface);
         let cave = self.cave.take();
@@ -887,8 +909,6 @@ impl State {
         }
         #[cfg(not(feature = "switch-minimap"))]
         self.flush_retired(host);
-        #[cfg(feature = "switch-minimap")]
-        self.save_terrain_step(host, true);
         self.scan_surface.clear();
         self.scan_cave.clear();
         self.legend = Legend::default();
@@ -1472,7 +1492,9 @@ impl Hooks for Atlas {
             return;
         }
         let Some(local) = host.local_player() else {
-            st.leave(host);
+            if cfg!(not(feature = "switch-minimap")) || st.world.is_some() {
+                st.leave(host);
+            }
             return;
         };
         let entity = local.entity();
@@ -1535,6 +1557,10 @@ impl Hooks for Atlas {
             return;
         }
 
+        // Reserve storage time before scanning can spend the entire tick budget.
+        #[cfg(feature = "switch-minimap")]
+        st.save_terrain_step(host, false);
+
         // The terrain around the player, and the files.
         if let Some(level) = host.level(&st.dim) {
             mk.mark(host, "keys");
@@ -1588,7 +1614,6 @@ impl Hooks for Atlas {
         st.flush_retired(host);
         #[cfg(feature = "switch-minimap")]
         {
-            st.save_terrain_step(host, false);
             let warning = st.storage_warning();
             if warning && !st.storage_warned && let Some(text) = host.translate("world_atlas.storage.paused") {
                 let _ = host.chat_line(Text::literal(text));
@@ -1780,6 +1805,12 @@ impl Hooks for Atlas {
     fn render_frame_pre(&self, host: &mut dyn ClientHost, event: &mut RenderFramePreEvent) {
         let Ok(mut guard) = self.state.try_lock() else { return };
         let st = &mut *guard;
+        #[cfg(feature = "switch-minimap")]
+        if st.world.is_none() && (!st.retired.is_empty() || !st.retired_legends.is_empty()) && host.on(ID) {
+            st.until = host.millis() + FRAME_WORK_MS;
+            st.save_terrain_step(host, true);
+            return;
+        }
         if !st.follows_current_world(host) {
             return;
         }
@@ -2126,6 +2157,8 @@ impl Hooks for Atlas {
         if let Ok(mut st) = self.state.try_lock() {
             st.until = host.millis() + CLOSE_WORK_MS;
             st.leave(host);
+            #[cfg(feature = "switch-minimap")]
+            st.save_terrain_on_close(host);
         }
     }
 
@@ -2133,6 +2166,8 @@ impl Hooks for Atlas {
         if let Ok(mut st) = self.state.try_lock() {
             st.until = host.millis() + CLOSE_WORK_MS;
             st.leave(host);
+            #[cfg(feature = "switch-minimap")]
+            st.save_terrain_on_close(host);
         }
     }
 }

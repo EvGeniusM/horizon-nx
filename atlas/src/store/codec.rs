@@ -2,6 +2,96 @@ use super::{BIOME_CELLS, CELLS, FILE_MAX, MAGIC, MAGIC_V1, Region, pack_data};
 
 const CELLS_PER_STEP: usize = 8192;
 
+/// Emit valid MMR2 literals in fixed-size runs when no future hook can finish compression.
+/// The normal background encoder still writes compressed regions.
+#[cfg(feature = "switch-minimap")]
+pub(super) fn encode_for_shutdown(region: &Region, out: &mut Vec<u8>) {
+    out.clear();
+    let planes = 4 + usize::from(region.tint.is_some());
+    out.resize(5 + planes * (4 + CELLS / 128 * 129) + 4 + BIOME_CELLS / 128 * 129, 0);
+    out[..4].copy_from_slice(MAGIC);
+    let rest = literal_plane(&mut out[4..], &region.color);
+    let rest = literal_plane(rest, &region.depth);
+    let rest = literal_heights::<true>(rest, &region.height);
+    let rest = literal_heights::<false>(rest, &region.height);
+    let (tint_flag, mut rest) = rest.split_first_mut().unwrap();
+    *tint_flag = u8::from(region.tint.is_some());
+    if let Some(tint) = &region.tint {
+        rest = literal_plane(rest, tint);
+    }
+    assert!(literal_plane(rest, &region.biome).is_empty());
+}
+
+#[cfg(feature = "switch-minimap")]
+fn literal_heights<'a, const HIGH: bool>(out: &'a mut [u8], heights: &[i16]) -> &'a mut [u8] {
+    let (runs, rest) = literal_runs(out, heights.len());
+    let mut previous = 0;
+    for (run, heights) in runs.iter_mut().zip(heights.as_chunks::<128>().0) {
+        let (tag, plane) = run.split_first_mut().unwrap();
+        *tag = 127;
+        height_literals::<HIGH>(heights, previous, plane.try_into().unwrap());
+        previous = heights[127] as u8;
+    }
+    rest
+}
+
+#[cfg(feature = "switch-minimap")]
+fn literal_runs(out: &mut [u8], cells: usize) -> (&mut [[u8; 129]], &mut [u8]) {
+    let bytes = cells / 128 * 129;
+    let (prefix, out) = out.split_at_mut(4);
+    prefix.copy_from_slice(&(bytes as u32).to_le_bytes());
+    let (runs, rest) = out.split_at_mut(bytes);
+    (runs.as_chunks_mut::<129>().0, rest)
+}
+
+#[cfg(feature = "switch-minimap")]
+fn literal_plane<'a>(out: &'a mut [u8], cells: &[u8]) -> &'a mut [u8] {
+    let (runs, rest) = literal_runs(out, cells.len());
+    for (run, cells) in runs.iter_mut().zip(cells.as_chunks::<128>().0) {
+        let (tag, plane) = run.split_first_mut().unwrap();
+        *tag = 127;
+        plane.copy_from_slice(cells);
+    }
+    rest
+}
+
+#[cfg(all(feature = "switch-minimap", not(target_arch = "wasm32")))]
+fn height_literals<const HIGH: bool>(heights: &[i16; 128], mut previous: u8, out: &mut [u8; 128]) {
+    for (out, &height) in out.iter_mut().zip(heights) {
+        *out = if HIGH {
+            (height >> 8) as u8
+        } else {
+            let next = height as u8;
+            let delta = next.wrapping_sub(previous);
+            previous = next;
+            delta
+        };
+    }
+}
+
+#[cfg(all(feature = "switch-minimap", target_arch = "wasm32"))]
+fn height_literals<const HIGH: bool>(heights: &[i16; 128], previous: u8, out: &mut [u8; 128]) {
+    use core::arch::wasm32::*;
+    let mut previous = u8x16_splat(previous);
+    for (heights, out) in heights.as_chunks::<16>().0.iter().zip(out.as_chunks_mut::<16>().0) {
+        // Each iteration reads two 16-byte halves and writes a full 16-byte output run.
+        // The Atlas Wasmi runtime supports SIMD, and these intrinsics accept unaligned pointers.
+        unsafe {
+            let first = v128_load(heights.as_ptr().cast());
+            let second = v128_load(heights.as_ptr().add(8).cast());
+            let bytes = if HIGH {
+                u8x16_shuffle::<1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31>(first, second)
+            } else {
+                let low = u8x16_shuffle::<0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30>(first, second);
+                let before = u8x16_shuffle::<15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30>(previous, low);
+                previous = low;
+                u8x16_sub(low, before)
+            };
+            v128_store(out.as_mut_ptr().cast(), bytes);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Plane {
     Color,
