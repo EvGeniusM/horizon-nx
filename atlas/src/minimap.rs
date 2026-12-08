@@ -9,7 +9,7 @@
 use mod_api::{ClientHost, Corner, DrawContext, RenderGuiPostEvent};
 
 use crate::gfx::{self, argb, centered, marker};
-use crate::mapview::{Image, Look, MARGIN};
+use crate::mapview::{Image, Look, MARGIN, MINIMAP_TEXTURE_MAX};
 use crate::overlays::{OverlayMarker, OverlayQuery};
 use crate::render::{self, Frame};
 use crate::waypoints::distance_text;
@@ -75,6 +75,11 @@ pub struct Soft {
     /// What the slot shows: the player's place and turn, the picture's time, the side.
     shown: Option<(f64, f64, f32, u64, usize)>,
     pub uploads: u64,
+}
+
+#[cfg(feature = "switch-minimap")]
+impl Soft {
+    pub(crate) fn bytes_in_memory(&self) -> usize { self.src.capacity() + self.out.capacity() }
 }
 
 impl State {
@@ -258,7 +263,7 @@ impl State {
         let side = self.mini_side();
         // Three texels to two GUI pixels: an upload costs by the texel, and this one is made
         // every frame the view turns.
-        let n = ((side * 1.5) as usize).clamp(32, 384);
+        let n = ((side * 1.5) as usize).clamp(32, 384.min(MINIMAP_TEXTURE_MAX));
         let angle = self.turn(player);
         let key = (player.pos[0], player.pos[2], angle, painted_at, n);
         let in_slot = self.image.is_some_and(|i| i.soft && self.now.saturating_sub(i.at) < REPAINT);
@@ -531,6 +536,9 @@ impl State {
     /// The direction arrow: at the top of the screen, pointing to the tracked waypoint as the
     /// view is turned, with its name and distance.
     pub(crate) fn draw_direction(&self, draw: &mut dyn DrawContext) {
+        if !self.config.show_waypoints {
+            return;
+        }
         let Some(player) = self.player else { return };
         let Some(wp) = self.waypoints.iter().find(|w| w.tracked && w.dim == self.dim) else { return };
         let (dx, dz) = (f64::from(wp.pos[0]) + 0.5 - player.pos[0], f64::from(wp.pos[2]) + 0.5 - player.pos[2]);

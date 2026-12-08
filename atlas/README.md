@@ -300,6 +300,20 @@ cargo horizon-mod check target/horizon-mod/world_atlas.hmod
 cargo test     # 32 tests: formats, 0.2 files, drag, glide, slide, PNG, …
 ```
 
+### Switch M validation builds
+
+Build Atlas and its sibling `atlas-explore` from the same source revision. Place their workspace
+in the Horizon SDK checkout at `0a875da91dbb0fdcb7ba8c42c11341aa229af51a` with the bulk-byte
+wire patch from Horizon commit `e5cfbe0c62` applied. Run `cargo horizon-mod build --wasm` from
+`atlas/` with the SDK toolchain.
+
+The Switch build uses a 64-texel minimap and map preview. The default detail candidate is 96.
+Add `atlas-detail-128` to the `[features]` default list for the 128-texel candidate.
+Use the same NRO, world, settings and route when comparing them on Switch Lite.
+
+The mod advances its terrain save queue during play and gives it priority when the map closes
+or the game exits. A restart restores the last committed version of each region.
+
 `TEST` in `src/lib.rs` (off in the shipped build) turns on `src/probe.rs`: it writes `probe.log`
 (what the reads answer, upload and paint times, hook times, a drag followed frame by frame) and
 adds keys on the world map for what the test tool cannot reach (K: a drag made a cursor position

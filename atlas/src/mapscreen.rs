@@ -9,7 +9,7 @@ use crate::overlays::{OverlayMarker, OverlayQuery};
 use crate::store::UNSEEN;
 use crate::scrollbar;
 use crate::waypoints::{self, NETHER, OVERWORLD, Waypoint, distance_text};
-use crate::{ID, KEY_MAP, Mode, SPRITE, State, UNSEEN_COLOR, Ui};
+use crate::{ID, KEY_MAP, KEY_WAYPOINT_LIST, Mode, SPRITE, State, UNSEEN_COLOR, Ui};
 
 const PANEL_W: f32 = 140.0;
 const ROW_H: f32 = 12.0;
@@ -170,7 +170,8 @@ impl State {
         let rows = inbox.len() + list.len();
         let fit = (((self.gui[1] - 74.0) / ROW_H).floor().max(1.0)) as usize;
         let shown = rows.clamp(1, fit);
-        ([self.gui[0] - PANEL_W - 4.0, 4.0, PANEL_W, LIST_TOP + shown as f32 * ROW_H + 2.0], shown)
+        let x = if matches!(self.ui, Ui::Waypoints) { (self.gui[0] - PANEL_W) / 2.0 } else { self.gui[0] - PANEL_W - 4.0 };
+        ([x, 4.0, PANEL_W, LIST_TOP + shown as f32 * ROW_H + 2.0], shown)
     }
 
     /// The other dimension's name and the block there that `x`, `z` here leads to.
@@ -221,9 +222,12 @@ impl State {
         // The name of the radar icon or structure under the cursor, shown beside it.
         let mut label: Option<String> = None;
         draw.fill([0.0, 0.0, w, h], UNSEEN_COLOR);
-        self.draw_mosaic(draw, view);
-        // The image in the slot, even one of the layer just left: the new one replaces it whole.
-        if let Some(image) = self.image.filter(|i| i.full) {
+        if !cfg!(feature = "switch-minimap") {
+            self.draw_mosaic(draw, view);
+        }
+        if let Some(image) = self.image.filter(|i| {
+            i.full && (!cfg!(feature = "switch-minimap") || i.look == self.look())
+        }) {
             let f = image.frame;
             // The image as it lies under this frame's view, to a fraction of a pixel.
             let at = self.screen_at(view, f64::from(f.x0), f64::from(f.z0));
@@ -376,6 +380,10 @@ impl State {
         let mut said = self.notice.as_ref().filter(|n| n.1 > self.now).map(|n| n.0.clone());
         if let Some(progress) = self.export_progress() {
             said = Some(progress);
+        }
+        #[cfg(feature = "switch-minimap")]
+        if self.storage_warning() {
+            said = host.translate("world_atlas.storage.paused").or(said);
         }
         if let Some(text) = said {
             let text = fit(draw, &text, w - 40.0);
@@ -577,20 +585,37 @@ impl State {
         for (i, (label, on, words)) in self.explore_bar().into_iter().enumerate() {
             switch(label, Hit::Explore(i), on, words, &mut x, &mut y);
         }
-        x += 5.0;
-        switch(
-            "PNG",
-            Hit::Export,
-            self.export.is_some(),
-            "Save everything explored on this layer as a picture".into(),
-            &mut x,
-            &mut y,
-        );
+        // Export can exceed the Switch Wasm execution budget and stop Atlas for the session.
+        if !cfg!(feature = "switch-minimap") {
+            x += 5.0;
+            switch(
+                "PNG",
+                Hit::Export,
+                self.export.is_some(),
+                "Save everything explored on this layer as a picture".into(),
+                &mut x,
+                &mut y,
+            );
+        }
         y + 14.0
     }
 
     /// The list on the right: waypoints shared in chat, this dimension's waypoints nearest
     /// first, then the other dimensions', greyed.
+    pub(crate) fn draw_waypoint_screen(&mut self, draw: &mut dyn DrawContext, mouse: [f32; 2]) {
+        let [w, h] = self.gui;
+        draw.fill([0.0, 0.0, w, h], 0xC000_0000);
+        let mut hits = std::mem::take(&mut self.hits);
+        hits.clear();
+        let mut tip = None;
+        self.draw_list(draw, mouse, &mut hits, &mut tip);
+        self.hits = hits;
+        if let Some(tip) = tip {
+            let hint = fit(draw, &tip, w - 12.0);
+            draw.text(&hint, [6.0, h - 14.0], 0xFFFF_FFFF, false);
+        }
+    }
+
     fn draw_list(
         &mut self,
         draw: &mut dyn DrawContext,
@@ -861,7 +886,9 @@ impl State {
                 let Some(wp) = self.waypoints.iter().find(|w| w.id == id) else { return };
                 let row = matches!(self.hit(mouse), Some(Hit::Row(_)));
                 if row && button == 0 && wp.dim == self.dim {
-                    self.begin_slide_to(f64::from(wp.pos[0]) + 0.5, f64::from(wp.pos[2]) + 0.5);
+                    let (x, z) = (f64::from(wp.pos[0]) + 0.5, f64::from(wp.pos[2]) + 0.5);
+                    self.ui = Ui::Map;
+                    self.begin_slide_to(x, z);
                 } else {
                     // The bubble points at the waypoint: bring it on the screen first.
                     if wp.dim == self.dim {
@@ -884,6 +911,7 @@ impl State {
                 }
             }
             Some(Hit::Panel) => {}
+            None if matches!(self.ui, Ui::Waypoints) => {}
             None if button == 0 => {
                 self.zoom_anim = None;
                 self.begin_drag(mouse);
@@ -934,6 +962,9 @@ impl State {
             self.list_scroll = (self.list_scroll - steps.signum()).clamp(0.0, most);
             return;
         }
+        if matches!(self.ui, Ui::Waypoints) {
+            return;
+        }
         self.stop_motion();
         self.goto = None;
         // A notch is a small ratio, eased in over a few frames; notches in a row add up
@@ -976,7 +1007,7 @@ impl State {
             "escape" => return Flow::Continue,
             "space" => self.begin_slide(),
             _ if crate::TEST && self.probe_key(host, short) => {}
-            _ if bound(KEY_MAP) => self.close = true,
+            _ if bound(KEY_MAP) || bound(KEY_WAYPOINT_LIST) => self.close = true,
             _ => {
                 self.new_here(host, key);
             }
@@ -988,6 +1019,16 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_waypoint_screen_centers_the_list_without_moving_the_map_panel() {
+        let mut st = State { gui: [427.0, 240.0], ui: Ui::Map, ..State::default() };
+        let (map, _) = st.panel();
+        assert_eq!(map[0] + map[2], 423.0);
+        st.ui = Ui::Waypoints;
+        let (list, _) = st.panel();
+        assert_eq!(list[0] + list[2] / 2.0, 213.5);
+    }
 
     #[test]
     fn the_list_is_this_dimension_nearest_first_then_the_rest() {

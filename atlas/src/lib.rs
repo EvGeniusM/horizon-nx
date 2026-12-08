@@ -43,6 +43,8 @@ use mod_api::{
 
 use bubble::Edit;
 use mapview::{Drag, Glide, Image, Slide, Trail, View, ZoomAnim};
+#[cfg(feature = "switch-minimap")]
+use mapview::MapJob;
 use render::Palette;
 use scan::{Layer, Scanner};
 use store::{Legend, Store};
@@ -133,6 +135,8 @@ impl Marks {
 const KEY_MINIMAP: &str = "minimap";
 const KEY_MAP: &str = "map";
 const KEY_WAYPOINT: &str = "waypoint";
+const KEY_WAYPOINT_VISIBILITY: &str = "waypoint_visibility";
+const KEY_WAYPOINT_LIST: &str = "waypoint_list";
 const KEY_ZOOM_IN: &str = "zoom_in";
 const KEY_ZOOM_OUT: &str = "zoom_out";
 const KEY_ENLARGE: &str = "enlarge";
@@ -221,6 +225,7 @@ pub(crate) struct Config {
     icons: bool,
     /// The world map names the radar marker under the cursor.
     hover: bool,
+    show_waypoints: bool,
     beams: bool,
     /// No beam within this many blocks (0: none hidden), none past `beam_far`.
     beam_near: f64,
@@ -259,6 +264,7 @@ impl Default for Config {
             items: true,
             icons: true,
             hover: true,
+            show_waypoints: true,
             beams: true,
             beam_near: 16.0,
             beam_far: f64::INFINITY,
@@ -277,7 +283,7 @@ impl Default for Config {
 }
 
 /// The on/off settings: key and default.
-const TOGGLES: [(&str, bool); 21] = [
+const TOGGLES: [(&str, bool); 22] = [
     ("radar_hover", true),
     ("minimap", true),
     ("minimap_round", false),
@@ -289,6 +295,7 @@ const TOGGLES: [(&str, bool); 21] = [
     ("radar_passive", true),
     ("radar_players", true),
     ("radar_items", true),
+    ("show_waypoints", true),
     ("beams", true),
     ("labels", true),
     ("hover_names", false),
@@ -331,6 +338,7 @@ fn settings() -> Vec<SettingSpec> {
         toggle("radar_items"),
         choice("radar_style", &["icons", "dots"], 0),
         toggle("radar_hover"),
+        toggle("show_waypoints"),
         toggle("beams"),
         choice("beam_near", &["off", "8", "16", "32", "64"], 2),
         choice("beam_far", &["500", "1000", "2000", "5000", "10000", "unlimited"], 5),
@@ -371,7 +379,14 @@ pub(crate) enum Ui {
     #[default]
     Closed,
     Map,
+    Waypoints,
     Edit(Edit),
+}
+
+enum Opening {
+    Map,
+    Waypoints,
+    Edit { temporary: bool },
 }
 
 /// What the dimension the player is in is like.
@@ -405,6 +420,8 @@ pub(crate) struct Stats {
 pub(crate) struct State {
     /// `sp/<save folder>` or `mp/<address>`: the folder this world's files are in.
     world: Option<String>,
+    world_epoch: Option<mod_api::WorldEpoch>,
+    world_session: Option<(&'static str, String)>,
     dim: String,
     dim_info: DimInfo,
     /// The top of each column: in the Nether, the top of its roof.
@@ -446,6 +463,8 @@ pub(crate) struct State {
     config: Config,
     overlays: Vec<overlays::Slot>,
     image: Option<Image>,
+    #[cfg(feature = "switch-minimap")]
+    map_job: Option<MapJob>,
     pixels: Vec<u8>,
     /// When the view last moved by a drag, a glide or a slide, on the frame clock.
     panned: f64,
@@ -495,6 +514,16 @@ pub(crate) struct State {
     /// Layers left behind (another dimension, a dropped cave layer, the world left) whose
     /// changed regions the following hook calls write, a region at a time.
     retired: Vec<Store>,
+    #[cfg(feature = "switch-minimap")]
+    retired_legends: Vec<(String, Legend)>,
+    #[cfg(feature = "switch-minimap")]
+    next_terrain_save: u64,
+    #[cfg(feature = "switch-minimap")]
+    terrain_saving: bool,
+    #[cfg(feature = "switch-minimap")]
+    legend_retry_at: u64,
+    #[cfg(feature = "switch-minimap")]
+    storage_warned: bool,
     /// Seconds of frames drawn, for animations: finer than `now`.
     clock: f64,
     zoom_anim: Option<ZoomAnim>,
@@ -521,12 +550,18 @@ pub(crate) struct State {
 
 impl Default for State {
     fn default() -> Self {
+        #[cfg(not(feature = "switch-minimap"))]
+        let surface = Store::keeping(64);
+        #[cfg(feature = "switch-minimap")]
+        let surface = Store::tracked(64);
         Self {
             world: None,
+            world_epoch: None,
+            world_session: None,
             dim: String::new(),
             dim_info: DimInfo::default(),
-            surface: Store::keeping(64),
-            cave: Store::keeping(16),
+            cave: surface.empty_like(16),
+            surface,
             spare: Vec::new(),
             legend: Legend::default(),
             tints: Vec::new(),
@@ -548,6 +583,8 @@ impl Default for State {
             config: Config::default(),
             overlays: overlays::registered(),
             image: None,
+            #[cfg(feature = "switch-minimap")]
+            map_job: None,
             pixels: Vec::new(),
             panned: -1.0,
             gui: [0.0; 2],
@@ -576,6 +613,16 @@ impl Default for State {
             now: 0,
             until: 0,
             retired: Vec::new(),
+            #[cfg(feature = "switch-minimap")]
+            retired_legends: Vec::new(),
+            #[cfg(feature = "switch-minimap")]
+            next_terrain_save: 20_000,
+            #[cfg(feature = "switch-minimap")]
+            terrain_saving: false,
+            #[cfg(feature = "switch-minimap")]
+            legend_retry_at: 0,
+            #[cfg(feature = "switch-minimap")]
+            storage_warned: false,
             clock: 0.0,
             zoom_anim: None,
             partial: 0.0,
@@ -692,6 +739,7 @@ impl State {
     /// Writes up to `budget` changed regions of each layer; with no limit, as many as there is
     /// time for until `until`, the retired layers' too. A hook call that runs past 100 ms is
     /// cut off by the game and the mod stopped: the hooks that follow write what is left.
+    #[cfg(not(feature = "switch-minimap"))]
     fn save(&mut self, host: &dyn ClientHost, budget: usize) {
         self.save_legend(host);
         if self.legend.dirty {
@@ -715,12 +763,23 @@ impl State {
     /// the legend's numbers: only once the legend is written (else they are dropped, as a
     /// region is never written ahead of its legend).
     fn retire(&mut self, store: Store) {
-        if store.dirty() && !self.legend.dirty {
+        #[cfg(feature = "switch-minimap")]
+        let store = {
+            let mut store = store;
+            store.retire();
+            store
+        };
+        #[cfg(feature = "switch-minimap")]
+        let keep = store.dirty();
+        #[cfg(not(feature = "switch-minimap"))]
+        let keep = store.dirty() && !self.legend.dirty;
+        if keep {
             self.retired.push(store);
         }
     }
 
     /// Writes regions of the retired layers, one at a time, until `until`.
+    #[cfg(not(feature = "switch-minimap"))]
     fn flush_retired(&mut self, host: &dyn ClientHost) {
         while let Some(store) = self.retired.first_mut() {
             if host.millis() >= self.until {
@@ -732,11 +791,91 @@ impl State {
         }
     }
 
+    #[cfg(feature = "switch-minimap")]
+    fn storage_warning(&self) -> bool {
+        self.legend_retry_at != 0 || self.surface.pressure || self.cave.pressure
+            || self.surface.write_failed() || self.cave.write_failed()
+            || self.retired.iter().any(Store::write_failed)
+            || self.spare.iter().any(|(_, store)| store.write_failed())
+    }
+
+    #[cfg(feature = "switch-minimap")]
+    fn load_terrain_step(&mut self, now: u64) {
+        if self.surface.pressure || self.cave.pressure {
+            for (_, store) in &mut self.spare {
+                store.drop_oldest_clean();
+            }
+            if self.shown_cave() {
+                self.surface.drop_oldest_clean();
+            } else {
+                self.cave.drop_oldest_clean();
+            }
+        }
+        if self.surface.decoding() {
+            self.surface.read_step(now);
+        } else if self.cave.decoding() {
+            self.cave.read_step(now);
+        } else if self.shown_cave() {
+            if !self.cave.read_step(now) { self.surface.read_step(now); }
+        } else if !self.surface.read_step(now) {
+            self.cave.read_step(now);
+        }
+    }
+
+    #[cfg(feature = "switch-minimap")]
+    fn save_terrain_step(&mut self, host: &dyn ClientHost, urgent: bool) {
+        let now = host.millis();
+        if urgent { self.terrain_saving = true; }
+        if now >= self.until { return; }
+        if !self.terrain_saving && now < self.next_terrain_save && !self.storage_warning() && self.retired.is_empty() {
+            return;
+        }
+        if now < self.legend_retry_at { return; }
+        self.save_legend(host);
+        if self.legend.dirty {
+            self.legend_retry_at = now + 2000;
+            self.terrain_saving = true;
+            return;
+        }
+        if let Some((world, legend)) = self.retired_legends.first() {
+            let saved = ConfigPath::new(&format!("{world}/legend.txt")).ok().is_some_and(|path| {
+                host.data_files().write(&path, legend.encode().as_bytes()).is_ok()
+            });
+            if saved {
+                self.retired_legends.remove(0);
+                self.legend_retry_at = 0;
+            } else {
+                self.legend_retry_at = now + 2000;
+            }
+            self.terrain_saving = true;
+            return;
+        }
+        self.legend_retry_at = 0;
+        self.retired.retain(Store::dirty);
+        // A single encoder owns a frozen region across calls, even if it is moved to retired.
+        let mut stores: Vec<_> = self.retired.iter_mut().chain([&mut self.surface, &mut self.cave])
+            .chain(self.spare.iter_mut().map(|(_, store)| store)).collect();
+        let selected = stores.iter().position(|store| store.encoding())
+            .or_else(|| stores.iter().position(|store| store.dirty()));
+        self.terrain_saving = selected.is_some_and(|i| stores[i].write_step(now));
+        if !self.terrain_saving { self.next_terrain_save = now + 20_000; }
+        if TEST {
+            let stores_bytes = stores.iter().map(|store| store.bytes_in_memory()).sum::<usize>();
+            let images = self.pixels.capacity() + self.soft.bytes_in_memory()
+                + self.map_job.as_ref().map_or(0, MapJob::bytes_in_memory);
+            eprintln!("Atlas terrain buffers: stores={stores_bytes} images={images}");
+        }
+    }
+
     /// Writes everything and forgets the world.
     fn leave(&mut self, host: &dyn ClientHost) {
         if self.world.is_some() {
             self.save_legend(host);
             self.save_waypoints(host);
+        }
+        #[cfg(feature = "switch-minimap")]
+        if self.legend.dirty && let Some(world) = &self.world {
+            self.retired_legends.push((world.clone(), std::mem::take(&mut self.legend)));
         }
         // What changed is written by this and the following hook calls, never all at once.
         let surface = self.surface.take();
@@ -746,7 +885,10 @@ impl State {
         for (_, store) in std::mem::take(&mut self.spare) {
             self.retire(store);
         }
+        #[cfg(not(feature = "switch-minimap"))]
         self.flush_retired(host);
+        #[cfg(feature = "switch-minimap")]
+        self.save_terrain_step(host, true);
         self.scan_surface.clear();
         self.scan_cave.clear();
         self.legend = Legend::default();
@@ -754,6 +896,8 @@ impl State {
         self.band = None;
         self.underground = false;
         self.world = None;
+        self.world_epoch = None;
+        self.world_session = None;
         self.dim.clear();
         self.waypoints.clear();
         self.waypoints_kept.clear();
@@ -764,6 +908,7 @@ impl State {
         self.zoom_anim = None;
         self.drag = None;
         self.stop_motion();
+        self.cancel_map_job();
         self.image = None;
         self.view = None;
         self.ui = Ui::Closed;
@@ -782,14 +927,39 @@ impl State {
         }
     }
 
-    /// Follows the world and dimension the client is in: opens their files when they change.
-    fn follow_world(&mut self, host: &dyn ClientHost) {
+    fn follows_current_world(&self, host: &dyn ClientHost) -> bool {
+        self.world_epoch.is_some() && self.world_epoch == host.local_player().map(|p| p.entity().epoch())
+            && self.dim == host.dimension()
+            && host.client_session().client_server().is_some_and(|server| self.matches_session(&server))
+    }
+
+    fn session_key(server: &mod_api::ClientServer) -> (&'static str, &str) {
+        match (&server.save_folder, &server.address, &server.name) {
+            (Some(name), _, _) if server.integrated_local => ("sp", name),
+            (_, Some(address), _) => ("mp", address),
+            (_, _, Some(name)) => ("sp", name),
+            _ => ("mp", "unknown"),
+        }
+    }
+
+    fn matches_session(&self, server: &mod_api::ClientServer) -> bool {
+        self.world_session.as_ref().is_some_and(|(kind, name)| (*kind, name.as_str()) == Self::session_key(server))
+    }
+
+    /// Opens the active world's files, including when Atlas missed a logout while disabled.
+    fn follow_world(&mut self, host: &dyn ClientHost, epoch: mod_api::WorldEpoch) {
         let dim = host.dimension();
+        let Some(server) = host.client_session().client_server() else {
+            self.leave(host);
+            return;
+        };
+        if self.world.is_some() && (self.world_epoch != Some(epoch) || !self.matches_session(&server)) {
+            self.leave(host);
+        }
         if self.world.is_some() && dim == self.dim && self.surface.is_open() {
             return;
         }
         if self.world.is_none() {
-            let Some(server) = host.client_session().client_server() else { return };
             let folder = |kind: &str, name: &str| {
                 let exists = |old: &str| {
                     ConfigPath::new(&format!("{kind}/{old}"))
@@ -799,12 +969,8 @@ impl State {
                 };
                 format!("{kind}/{}", world_folder(name, exists))
             };
-            let world = match (&server.save_folder, &server.address, &server.name) {
-                (Some(name), _, _) if server.integrated_local => folder("sp", name),
-                (_, Some(address), _) => folder("mp", address),
-                (_, _, Some(name)) => folder("sp", name),
-                _ => "mp/w_unknown_".to_string(),
-            };
+            let (kind, name) = Self::session_key(&server);
+            let world = folder(kind, name);
             // Only a missing file is an empty one: a file that could not be read is left as it
             // is, never written over.
             let read = |name: &str| -> Result<Option<String>, String> {
@@ -836,8 +1002,15 @@ impl State {
                     (Legend::default(), true)
                 }
             };
+            #[cfg(feature = "switch-minimap")]
+            if let Some(at) = self.retired_legends.iter().position(|(id, _)| id == &world) {
+                self.legend = self.retired_legends.remove(at).1;
+                self.legend_locked = false;
+            }
             self.tints_revision = u64::MAX;
             self.world = Some(world);
+            self.world_epoch = Some(epoch);
+            self.world_session = Some((kind, name.to_owned()));
             self.explore.enter();
         } else {
             self.save_legend(host);
@@ -861,6 +1034,7 @@ impl State {
         self.band = None;
         self.underground = false;
         self.under_ticks = 0;
+        self.cancel_map_job();
         self.image = None;
         self.view = None;
         self.radar.clear();
@@ -878,7 +1052,7 @@ impl State {
             store.bump();
             return store;
         }
-        let mut store = Store::keeping(keep);
+        let mut store = self.surface.empty_like(keep);
         store.open(host.data_files(), dir);
         store
     }
@@ -908,6 +1082,7 @@ impl State {
             items: on("radar_items", d.items),
             icons: host.setting_choice("radar_style").unwrap_or(0) == 0,
             hover: on("radar_hover", d.hover),
+            show_waypoints: on("show_waypoints", d.show_waypoints),
             beams: on("beams", d.beams),
             beam_near: BEAM_NEAR.get(host.setting_choice("beam_near").unwrap_or(2) as usize).copied().unwrap_or(d.beam_near),
             beam_far: BEAM_FAR.get(host.setting_choice("beam_far").unwrap_or(5) as usize).copied().unwrap_or(d.beam_far),
@@ -966,7 +1141,7 @@ impl State {
 
     /// The waypoints of this dimension that are shown, with their index.
     fn here(&self) -> impl Iterator<Item = (usize, &Waypoint)> {
-        self.waypoints.iter().enumerate().filter(|(_, w)| w.dim == self.dim && !w.hidden)
+        self.waypoints.iter().enumerate().filter(|(_, w)| self.config.show_waypoints && w.dim == self.dim && !w.hidden)
     }
 
     /// [`here`](Self::here), the tracked one first, then nearest `from` (x, z) first: for views
@@ -1159,7 +1334,14 @@ impl State {
             if self.band != Some(band) || !self.cave.is_open() {
                 // The layer left stays in memory beside the one entered, so coming back to it
                 // shows it at once. The image in the slot stays too, until the new one is in.
-                let old = std::mem::replace(&mut self.cave, Store::keeping(16));
+                let fresh = self.surface.empty_like(16);
+                let old = std::mem::replace(&mut self.cave, fresh);
+                #[cfg(feature = "switch-minimap")]
+                let old = {
+                    let mut old = old;
+                    old.pause_reads();
+                    old
+                };
                 if let (Some(was), true) = (self.band, old.is_open()) {
                     self.spare.retain(|(b, _)| *b != was);
                     self.spare.push((was, old));
@@ -1204,26 +1386,22 @@ impl Atlas {
             return Flow::Continue;
         }
         match self.state.try_lock() {
-            Ok(mut state) if !matches!(state.ui, Ui::Closed) => f(&mut state),
+            Ok(mut state) if !matches!(state.ui, Ui::Closed) && state.follows_current_world(host) => f(&mut state),
             _ => Flow::Continue,
         }
     }
 
     /// Opens the mod's screen on the full map, or on the new-waypoint dialog at the player.
     /// True when it is open now.
-    fn open(&self, host: &mut dyn ClientHost, map: bool, temporary: bool) -> bool {
+    fn open(&self, host: &mut dyn ClientHost, opening: Opening) -> bool {
         // J in the world: the block the crosshair is on, as far as 256 blocks off.
-        let (aimed, seen) = if map { (None, String::new()) } else { aimed_block(host) };
+        let (aimed, seen) = if matches!(opening, Opening::Edit { .. }) { aimed_block(host) } else { (None, String::new()) };
         {
             let Ok(mut st) = self.state.try_lock() else { return false };
-            let (Ui::Closed, Some(player), true) = (&st.ui, st.player, st.world.is_some()) else { return false };
+            let (Ui::Closed, Some(player), true) = (&st.ui, st.player, st.follows_current_world(host)) else { return false };
             let pos = player.pos;
             // Set before the call: the screen's hooks may run inside it.
-            if map {
-                let zoom = st.view.map_or(1.0, |v| v.zoom);
-                st.view = Some(View { cx: pos[0], cz: pos[2], zoom });
-                st.ui = Ui::Map;
-            } else {
+            if let Opening::Edit { temporary } = opening {
                 if TEST {
                     st.probe_note(host, seen);
                 }
@@ -1235,7 +1413,12 @@ impl Atlas {
                 }
                 st.edit_spot = None;
                 st.ui = Ui::Edit(edit);
+            } else {
+                let zoom = st.view.map_or(1.0, |v| v.zoom);
+                st.view = Some(View { cx: pos[0], cz: pos[2], zoom });
+                st.ui = if matches!(opening, Opening::Waypoints) { Ui::Waypoints } else { Ui::Map };
             }
+            st.search.focus = false;
             st.list_scroll = 0.0;
             st.drag = None;
             st.zoom_anim = None;
@@ -1257,6 +1440,8 @@ impl Hooks for Atlas {
             (KEY_MINIMAP, "key.keyboard.n"),
             (KEY_MAP, "key.keyboard.m"),
             (KEY_WAYPOINT, "key.keyboard.j"),
+            (KEY_WAYPOINT_VISIBILITY, "key.keyboard.unknown"),
+            (KEY_WAYPOINT_LIST, "key.keyboard.unknown"),
             (KEY_ZOOM_IN, "key.keyboard.left.bracket"),
             (KEY_ZOOM_OUT, "key.keyboard.right.bracket"),
             (KEY_ENLARGE, "key.keyboard.z"),
@@ -1290,14 +1475,15 @@ impl Hooks for Atlas {
             st.leave(host);
             return;
         };
+        let entity = local.entity();
+        let (Some(pos), Some(rot)) = (entity.position(host), entity.rotation(host)) else { return };
+        mk.mark(host, "pre");
+        st.follow_world(host, entity.epoch());
+        if st.world.is_none() { return; }
         // The player this client is, for the server half's respawn reads (`player_tick_post`).
         if let Ok(mut server) = SERVER.try_lock() {
             server.local = Some(local.uuid());
         }
-        let entity = local.entity();
-        let (Some(pos), Some(rot)) = (entity.position(host), entity.rotation(host)) else { return };
-        mk.mark(host, "pre");
-        st.follow_world(host);
         mk.mark(host, "follow");
         st.read_config(host);
         mk.mark(host, "config");
@@ -1322,6 +1508,9 @@ impl Hooks for Atlas {
             st.flip(host, "minimap");
             st.image = None;
         }
+        if host.consume_click(ID, KEY_WAYPOINT_VISIBILITY) {
+            st.flip(host, "show_waypoints");
+        }
         while host.consume_click(ID, KEY_ZOOM_IN) {
             st.step_zoom(host, -1);
         }
@@ -1329,12 +1518,20 @@ impl Hooks for Atlas {
             st.step_zoom(host, 1);
         }
         let open_map = host.consume_click(ID, KEY_MAP);
+        let open_list = host.consume_click(ID, KEY_WAYPOINT_LIST);
         // Both mappings click on Shift+J: the temporary one wins.
         let open_temp = host.consume_click(ID, KEY_WAYPOINT_TEMP);
         let open_edit = host.consume_click(ID, KEY_WAYPOINT) || open_temp;
-        if open_map || open_edit {
+        let opening = if open_map {
+            Some(Opening::Map)
+        } else if open_list {
+            Some(Opening::Waypoints)
+        } else {
+            open_edit.then_some(Opening::Edit { temporary: open_temp })
+        };
+        if let Some(opening) = opening {
             drop(guard);
-            self.open(host, open_map, open_temp && !open_map);
+            self.open(host, opening);
             return;
         }
 
@@ -1368,6 +1565,7 @@ impl Hooks for Atlas {
         // A changed region is written every few seconds, one at a time (about 3 ms), the two
         // layers in turn.
         // Not when this tick has used its time: the next turn comes 50 ticks later.
+        #[cfg(not(feature = "switch-minimap"))]
         if st.scan_surface.tick.is_multiple_of(50) && host.millis() < st.until {
             let before = if TEST { host.millis() } else { 0 };
             st.save_legend(host);
@@ -1386,7 +1584,17 @@ impl Hooks for Atlas {
                 st.probe.save_ms = st.probe.save_ms.max(host.millis() - before);
             }
         }
+        #[cfg(not(feature = "switch-minimap"))]
         st.flush_retired(host);
+        #[cfg(feature = "switch-minimap")]
+        {
+            st.save_terrain_step(host, false);
+            let warning = st.storage_warning();
+            if warning && !st.storage_warned && let Some(text) = host.translate("world_atlas.storage.paused") {
+                let _ = host.chat_line(Text::literal(text));
+            }
+            st.storage_warned = warning;
+        }
         mk.mark(host, "save");
         st.sync_auto(host);
         mk.mark(host, "sync");
@@ -1526,7 +1734,7 @@ impl Hooks for Atlas {
         let line = event.command.trim_start_matches('/').trim();
         if let Some(args) = line.strip_prefix("atlas add").filter(|a| a.is_empty() || a.starts_with(' ')) {
             let Ok(mut st) = self.state.try_lock() else { return Flow::Cancel };
-            let (Some(player), true) = (st.player, st.world.is_some()) else { return Flow::Cancel };
+            let (Some(player), true) = (st.player, st.follows_current_world(host)) else { return Flow::Cancel };
             let text = match waypoints::parse_add(args, player.pos, &st.dim) {
                 Ok((name, pos, dim)) => {
                     let color = waypoints::COLORS[st.next_color % waypoints::COLORS.len()];
@@ -1550,6 +1758,7 @@ impl Hooks for Atlas {
             return Flow::Continue;
         };
         if let Ok(mut st) = self.state.try_lock() {
+            if !st.follows_current_world(host) { return Flow::Cancel; }
             let text = match args.trim() {
                 // Typed: all that wait.
                 "" => match st.import_all(host) {
@@ -1571,7 +1780,7 @@ impl Hooks for Atlas {
     fn render_frame_pre(&self, host: &mut dyn ClientHost, event: &mut RenderFramePreEvent) {
         let Ok(mut guard) = self.state.try_lock() else { return };
         let st = &mut *guard;
-        if st.world.is_none() {
+        if !st.follows_current_world(host) {
             return;
         }
         let mut mk = Marks::new(host);
@@ -1598,6 +1807,9 @@ impl Hooks for Atlas {
         if st.close && ours {
             st.close = false;
             st.ui = Ui::Closed;
+            st.cancel_map_job();
+            #[cfg(feature = "switch-minimap")]
+            st.save_terrain_step(host, true);
             drop(guard);
             host.mod_screen_close(ID);
             return;
@@ -1606,11 +1818,18 @@ impl Hooks for Atlas {
             // Escape, or another screen, closed it.
             st.ui = Ui::Closed;
             st.close = false;
+            #[cfg(feature = "switch-minimap")]
+            st.save_terrain_step(host, true);
         }
         mk.mark(host, "anim");
         if host.millis() < st.until {
+            #[cfg(not(feature = "switch-minimap"))]
+            {
             st.surface.pump(1);
             st.cave.pump(1);
+            }
+            #[cfg(feature = "switch-minimap")]
+            st.load_terrain_step(host.millis());
         }
         mk.mark(host, "pump");
         st.export_step(host);
@@ -1629,7 +1848,7 @@ impl Hooks for Atlas {
         let Ok(mut guard) = self.state.try_lock() else { return };
         let st = &mut *guard;
         st.gui = event.draw.size();
-        if st.world.is_none() || !host.on(ID) || matches!(st.ui, Ui::Map) {
+        if !st.follows_current_world(host) || !host.on(ID) || matches!(st.ui, Ui::Map | Ui::Waypoints) {
             return;
         }
         if TEST {
@@ -1694,7 +1913,7 @@ impl Hooks for Atlas {
         }
         let _t = hook_timer(host, "beams");
         let Ok(st) = self.state.try_lock() else { return };
-        if !st.config.beams || st.world.is_none() {
+        if !st.config.beams || !st.follows_current_world(host) {
             return;
         }
         let cam = event.view.camera;
@@ -1742,6 +1961,7 @@ impl Hooks for Atlas {
         }
         let Ok(mut guard) = self.state.try_lock() else { return };
         let st = &mut *guard;
+        if !st.follows_current_world(host) { return; }
         st.gui = event.draw.size();
         let mouse = event.screen.mouse;
         if TEST {
@@ -1752,6 +1972,10 @@ impl Hooks for Atlas {
             Ui::Map => {
                 st.ui = Ui::Map;
                 st.draw_map(host, event.draw, mouse, true);
+            }
+            Ui::Waypoints => {
+                st.ui = Ui::Waypoints;
+                st.draw_waypoint_screen(event.draw, mouse);
             }
             Ui::Edit(mut edit) => {
                 if edit.from_map {
@@ -1821,7 +2045,7 @@ impl Hooks for Atlas {
         let (mouse, steps) = (event.screen.mouse, event.scroll[1] as f32);
         self.on_screen(host, |st| {
             match &mut st.ui {
-                Ui::Map => st.map_scroll(mouse, steps),
+                Ui::Map | Ui::Waypoints => st.map_scroll(mouse, steps),
                 Ui::Edit(edit) => {
                     if let Some(picker) = edit.picker.as_mut() {
                         picker.scroll(steps);
@@ -1863,6 +2087,9 @@ impl Hooks for Atlas {
         }
         if let Ok(mut st) = self.state.try_lock() {
             st.ui = Ui::Closed;
+            st.cancel_map_job();
+            #[cfg(feature = "switch-minimap")]
+            { st.terrain_saving = true; }
             st.search.focus = false;
             st.drag = None;
             st.list_held = None;
@@ -1887,7 +2114,10 @@ impl Hooks for Atlas {
     fn client_level_unload(&self, host: &mut dyn ClientHost, _: &mut ClientLevelUnloadEvent<'_>) {
         if let Ok(mut st) = self.state.try_lock() {
             st.until = host.millis() + CLOSE_WORK_MS;
+            #[cfg(not(feature = "switch-minimap"))]
             st.save(host, usize::MAX);
+            #[cfg(feature = "switch-minimap")]
+            st.save_terrain_step(host, true);
             st.save_waypoints(host);
         }
     }
@@ -1912,6 +2142,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hiding_waypoints_keeps_them_in_the_list_and_preserves_individual_visibility() {
+        let mut st = State { dim: "minecraft:overworld".into(), ..State::default() };
+        let shown = Waypoint::new("shown", [1, 64, 0], 0xFF0000, st.dim.clone());
+        let mut hidden = Waypoint::new("hidden", [2, 64, 0], 0xFF0000, st.dim.clone());
+        hidden.hidden = true;
+        st.waypoints = vec![shown, hidden];
+
+        assert_eq!(st.here().count(), 1);
+        st.config.show_waypoints = false;
+        assert_eq!(st.here().count(), 0);
+        assert_eq!(st.listing().len(), 2);
+        st.config.show_waypoints = true;
+        assert_eq!(st.here().map(|(_, wp)| wp.name.as_str()).collect::<Vec<_>>(), ["shown"]);
+    }
+
+    #[test]
     fn every_setting_is_one_the_game_takes() {
         let list = settings();
         for setting in &list {
@@ -1928,7 +2174,7 @@ mod tests {
         for setting in settings() {
             assert!(lang.contains(&format!("\"world_atlas.setting.{}\"", setting.key)), "{}", setting.key);
         }
-        for key in [KEY_MINIMAP, KEY_MAP, KEY_WAYPOINT, KEY_WAYPOINT_TEMP, KEY_ZOOM_IN, KEY_ZOOM_OUT, KEY_ENLARGE] {
+        for key in [KEY_MINIMAP, KEY_MAP, KEY_WAYPOINT, KEY_WAYPOINT_VISIBILITY, KEY_WAYPOINT_LIST, KEY_WAYPOINT_TEMP, KEY_ZOOM_IN, KEY_ZOOM_OUT, KEY_ENLARGE] {
             assert!(lang.contains(&format!("\"key.world_atlas.{key}\"")));
         }
     }

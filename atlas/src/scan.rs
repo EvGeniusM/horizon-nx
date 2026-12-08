@@ -34,6 +34,8 @@ const LAVA: u8 = 4;
 /// (`Scanner::until`): a call costs about 3 microseconds in the game (5300 took 18 ms), more on
 /// a busy machine.
 const CALL_BUDGET: u32 = 3500;
+/// Bound the Wasm work even when host calls finish before the wall-clock deadline.
+const SWITCH_CALL_BUDGET: u32 = 224;
 
 /// How far past its `until` a run lets a chunk it started go on, in ms.
 const LATE_MS: u64 = 15;
@@ -44,7 +46,7 @@ enum Read {
     Done,
     /// The client doesn't hold it.
     Absent,
-    /// Out of time: nothing of it was stored.
+    /// This run stopped before storing the chunk.
     Late,
 }
 
@@ -72,6 +74,17 @@ struct Seen {
     full_at: u64,
 }
 
+struct ChunkRead {
+    key: (i32, i32),
+    light: bool,
+    next_column: usize,
+    surface: [i16; 256],
+    color: [u8; 256],
+    height: [i16; 256],
+    depth: [u8; 256],
+    tint: [u8; 256],
+}
+
 /// One column as it is stored.
 #[derive(Clone, Copy)]
 struct Column {
@@ -94,6 +107,7 @@ pub struct Scanner {
     /// blends a tint over the biomes around, which makes the read dear and its answer smooth,
     /// so one read stands for the cell.
     cell_tints: HashMap<(BlockState, u8), u8>,
+    pending: Option<ChunkRead>,
     cursor: usize,
     /// A `run` stops starting chunks once it made this many host calls.
     pub budget: u32,
@@ -118,6 +132,7 @@ impl Scanner {
             colors: HashMap::new(),
             untinted: HashMap::new(),
             cell_tints: HashMap::new(),
+            pending: None,
             cursor: 0,
             budget: CALL_BUDGET,
             until: u64::MAX,
@@ -132,6 +147,7 @@ impl Scanner {
     pub fn clear(&mut self) {
         self.seen.clear();
         self.absent.clear();
+        self.pending = None;
         self.cursor = 0;
     }
 
@@ -275,64 +291,94 @@ impl Scanner {
         light: bool,
     ) -> Read {
         let (bx, bz) = (chunk.0 * 16, chunk.1 * 16);
-        let columns: Vec<(i32, i32)> = (0..256).map(|i| (bx + i % 16, bz + i / 16)).collect();
-        self.calls += 1;
-        let Ok(heights) = host.client_surface_heights(&columns, Heightmap::WorldSurface) else { return Read::Absent };
-        if heights.len() < 256 {
-            return Read::Absent;
-        }
-        let mut surface = [0i16; 256];
-        for (s, h) in surface.iter_mut().zip(&heights) {
-            let Some(h) = *h else { return Read::Absent };
-            *s = h as i16;
-        }
-        let mut color = [0u8; 256];
-        let mut height = [0i16; 256];
-        let mut depth = [0u8; 256];
-        let mut tint = [0u8; 256];
         let old = if light { self.seen.get(&chunk).map(|s| s.surface) } else { None };
-        if old == Some(surface) {
-            return Read::Done;
-        }
-        self.cell_tints.clear();
+        let mut read = if let Some(pending) = self.pending.take() {
+            debug_assert_eq!((pending.key, pending.light), (chunk, light));
+            self.calls += 1;
+            if !host.client_surface_heights(&[(bx, bz)], Heightmap::WorldSurface)
+                .is_ok_and(|heights| heights.first().copied().flatten().is_some())
+            {
+                return Read::Absent;
+            }
+            pending
+        } else {
+            let columns: Vec<_> = (0..256).map(|i| (bx + i % 16, bz + i / 16)).collect();
+            self.calls += 1;
+            let Ok(heights) = host.client_surface_heights(&columns, Heightmap::WorldSurface) else { return Read::Absent };
+            if heights.len() < 256 {
+                return Read::Absent;
+            }
+            let mut surface = [0i16; 256];
+            for (s, h) in surface.iter_mut().zip(&heights) {
+                let Some(h) = *h else { return Read::Absent };
+                *s = h as i16;
+            }
+            if old == Some(surface) {
+                return Read::Done;
+            }
+            self.cell_tints.clear();
+            ChunkRead {
+                key: chunk,
+                light,
+                next_column: 0,
+                surface,
+                color: [0; 256],
+                height: [0; 256],
+                depth: [0; 256],
+                tint: [0; 256],
+            }
+        };
         let late = self.until.saturating_add(LATE_MS);
-        for i in 0..256 {
-            if i % 32 == 31 && host.millis() >= late {
+        for i in read.next_column..256 {
+            let out_of_time = i % 32 == 31 && host.millis() >= late;
+            let out_of_calls = cfg!(feature = "switch-minimap") && self.calls >= self.budget;
+            if out_of_time || out_of_calls {
+                if cfg!(feature = "switch-minimap") {
+                    read.next_column = i;
+                    self.pending = Some(read);
+                }
                 return Read::Late;
             }
-            let (x, z) = columns[i];
+            let (x, z) = (bx + i as i32 % 16, bz + i as i32 / 16);
             let column = match self.layer {
                 Layer::Surface => {
                     if let Some(old) = old
-                        && old[i] == surface[i]
+                        && old[i] == read.surface[i]
                         && let Some(kept) = store.column(x, z)
                     {
-                        (color[i], height[i], depth[i]) = kept;
-                        tint[i] = store.tint(x, z);
+                        (read.color[i], read.height[i], read.depth[i]) = kept;
+                        read.tint[i] = store.tint(x, z);
                         continue;
                     }
-                    self.surface_column(host, level, legend, x, z, i32::from(surface[i]))
+                    self.surface_column(host, level, legend, x, z, i32::from(read.surface[i]))
                 }
                 Layer::Cave(band) => {
                     let top = band * BAND + CAVE_TOP;
-                    if top >= i32::from(surface[i]) {
+                    if top >= i32::from(read.surface[i]) {
                         // The layer starts in the sky here: it shows the ground.
-                        self.surface_column(host, level, legend, x, z, i32::from(surface[i]))
+                        self.surface_column(host, level, legend, x, z, i32::from(read.surface[i]))
                     } else {
                         self.cave_column(host, level, legend, x, z, top)
                     }
                 }
             };
-            (color[i], height[i], depth[i], tint[i]) = (column.color, column.height, column.depth, column.tint);
+            (read.color[i], read.height[i], read.depth[i], read.tint[i]) =
+                (column.color, column.height, column.depth, column.tint);
         }
-        store.put_chunk(chunk, &color, &height, &depth, Some(&tint));
+        store.put_chunk(chunk, &read.color, &read.height, &read.depth, Some(&read.tint));
+        #[cfg(feature = "switch-minimap")]
+        if store.scan_waiting(chunk) {
+            read.next_column = 256;
+            self.pending = Some(read);
+            return Read::Late;
+        }
         if !light {
             // The biome of each 4 x 4 cell, where its first column's block is.
             for cell in 0..16 {
                 let (cx, cz) = (cell % 4 * BIOME_CELL, cell / 4 * BIOME_CELL);
                 let i = (cz * 16 + cx) as usize;
                 self.calls += 1;
-                if let Some(id) = level.client_biome(host, [bx + cx, i32::from(height[i]), bz + cz]) {
+                if let Some(id) = level.client_biome(host, [bx + cx, i32::from(read.height[i]), bz + cz]) {
                     store.put_biome(bx + cx, bz + cz, legend.biome_index(&id));
                 }
             }
@@ -341,7 +387,7 @@ impl Scanner {
             (true, Some(seen)) => seen.full_at,
             _ => self.tick,
         };
-        self.seen.insert(chunk, Seen { surface, full_at });
+        self.seen.insert(chunk, Seen { surface: read.surface, full_at });
         self.chunks_read += 1;
         crate::TIMING_COUNT[if light { 3 } else { 4 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Read::Done
@@ -362,6 +408,22 @@ impl Scanner {
     ) {
         self.tick += 1;
         self.calls = 0;
+        self.run_chunks(host, level, store, legend, center, fresh, again);
+        self.calls_total += u64::from(self.calls);
+        self.calls_peak = self.calls_peak.max(self.calls);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_chunks(
+        &mut self,
+        host: &dyn ClientHost,
+        level: LevelRef,
+        store: &mut Store,
+        legend: &mut Legend,
+        center: (i32, i32),
+        fresh: usize,
+        again: usize,
+    ) {
         let tick = self.tick;
         if host.millis() >= self.until {
             // The tick's time went elsewhere: this run's chunks wait for the next one.
@@ -369,18 +431,38 @@ impl Scanner {
         }
         let cave = matches!(self.layer, Layer::Cave(_));
         let radius = if cave { CAVE_RADIUS } else { RADIUS };
-        self.budget = if cave { CALL_BUDGET * 2 } else { CALL_BUDGET };
+        self.budget = if cfg!(feature = "switch-minimap") {
+            SWITCH_CALL_BUDGET
+        } else if cave {
+            CALL_BUDGET * 2
+        } else {
+            CALL_BUDGET
+        };
+        let far = |k: &(i32, i32)| (k.0 - center.0).abs().max((k.1 - center.1).abs()) > radius + 4;
+        if self.pending.as_ref().is_some_and(|read| far(&read.key)) {
+            self.pending = None;
+        }
         if tick.is_multiple_of(200) {
-            let far = |k: &(i32, i32)| (k.0 - center.0).abs().max((k.1 - center.1).abs()) > radius + 4;
             self.seen.retain(|k, _| !far(k));
             self.absent.retain(|k, _| !far(k));
+        }
+        if let Some((key, light)) = self.pending.as_ref().map(|read| (read.key, read.light)) {
+            match self.chunk(host, level, store, legend, key, light) {
+                Read::Done => { self.absent.remove(&key); }
+                Read::Absent => {
+                    self.seen.remove(&key);
+                    self.absent.insert(key, tick);
+                }
+                Read::Late => {}
+            }
+            return;
         }
         // New chunks, nearest ring first.
         let mut done = 0;
         let mut probes = 0;
         'rings: for ring in 0..=radius {
             // A cave layer just entered: the chunks the minimap shows are read two a tick.
-            if cave && ring > 3 {
+            if !cfg!(feature = "switch-minimap") && cave && ring > 3 {
                 self.budget = CALL_BUDGET;
             }
             for (dx, dz) in ring_offsets(ring) {
@@ -405,6 +487,7 @@ impl Scanner {
                     Read::Absent => {
                         self.absent.insert(key, tick);
                     }
+                    Read::Late if self.pending.is_some() => return,
                     Read::Late => break 'rings,
                 }
                 if done >= fresh || probes >= 64 || self.calls >= self.budget || host.millis() >= self.until {
@@ -431,7 +514,7 @@ impl Scanner {
             }
         }
         for (dx, dz) in turn {
-            if host.millis() >= self.until {
+            if host.millis() >= self.until || (cfg!(feature = "switch-minimap") && self.calls >= self.budget) {
                 break;
             }
             let key = (center.0 + dx, center.1 + dz);
@@ -447,8 +530,6 @@ impl Scanner {
                 Read::Late => break,
             }
         }
-        self.calls_total += u64::from(self.calls);
-        self.calls_peak = self.calls_peak.max(self.calls);
     }
 }
 

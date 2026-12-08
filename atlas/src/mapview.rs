@@ -17,7 +17,18 @@ use crate::{IMAGE_MAX, Player, State, Ui};
 
 /// Texels the minimap's image reaches past the map's edge, so walking scrolls the sprite
 /// instead of repainting the image.
-pub const MARGIN: i32 = 16;
+pub const MARGIN: i32 = if cfg!(feature = "switch-minimap") { 8 } else { 16 };
+pub const MINIMAP_TEXTURE_MAX: usize = if cfg!(feature = "switch-minimap") { 64 } else { IMAGE_MAX };
+/// The full map covers the whole viewport by adjusting its block sampling step.
+const WORLD_MAP_PREVIEW_MAX: i32 = if cfg!(feature = "switch-minimap") { 64 } else { IMAGE_MAX as i32 };
+#[cfg(feature = "switch-minimap")]
+const WORLD_MAP_TEXTURE_MAX: usize = if cfg!(feature = "atlas-detail-128") { 128 } else { 96 };
+#[cfg(feature = "switch-minimap")]
+const MAP_CELLS_PER_FRAME: usize = 1024;
+#[cfg(feature = "switch-minimap")]
+const MAP_WORK_MS: u64 = 2;
+#[cfg(feature = "switch-minimap")]
+const DETAIL_SETTLE: f64 = 0.125;
 /// The full map's zoom range, GUI pixels per block.
 pub const ZOOM_MAX: f32 = 8.0;
 pub const ZOOM_MIN: f32 = 0.125;
@@ -27,14 +38,15 @@ pub const ZOOM_STEP: f32 = 1.15;
 const ZOOM_TIME: f64 = 0.11;
 /// Texels the full map's image reaches past the screen where the slot has room, so dragging
 /// and zooming move the sprite instead of repainting the image.
-const MAP_MARGIN: i32 = 160;
+const MAP_MARGIN: i32 = if cfg!(feature = "switch-minimap") { 8 } else { 160 };
 /// The margin of an image painted in the middle of a zoom: small, so the upload is quick.
-const ZOOM_MARGIN: i32 = 48;
+const ZOOM_MARGIN: i32 = if cfg!(feature = "switch-minimap") { 4 } else { 48 };
 /// The view counts as panning until it has been still this long, in seconds.
 const SETTLE: f64 = 0.07;
 /// The widest the full map may reach, in blocks, so the regions it needs fit in memory.
 const SPAN_MAX: f32 = 4096.0;
 /// The image is painted again after this many milliseconds even when nothing changed.
+#[cfg(not(feature = "switch-minimap"))]
 const REPAINT: u64 = 3000;
 /// Seconds Space takes to bring the view back to the player.
 const SLIDE_TIME: f64 = 0.25;
@@ -107,14 +119,42 @@ pub struct Look {
     pub tints: bool,
 }
 
+#[cfg(feature = "switch-minimap")]
+pub(crate) struct MapJob {
+    frame: Frame,
+    look: Look,
+    zoom: f32,
+    tint_revision: u64,
+    revision: u64,
+    detail: bool,
+    row: usize,
+    rgba: Vec<u8>,
+}
+
+#[cfg(feature = "switch-minimap")]
+impl MapJob {
+    pub(crate) fn bytes_in_memory(&self) -> usize { self.rgba.capacity() }
+
+    fn advance(&mut self, store: &crate::store::Store, palette: &render::Palette, tints: &[render::Tints], mut has_time: impl FnMut() -> bool) {
+        let end = (self.row + MAP_CELLS_PER_FRAME / self.frame.w).min(self.frame.h);
+        while self.row < end && has_time() {
+            let next = (self.row + 2).min(end);
+            render::compose_rows(store, palette, tints, self.frame, self.row..next, &mut self.rgba);
+            self.row = next;
+        }
+    }
+}
+
 impl State {
     // ---- frames ----
 
     /// The minimap's image frame around the player: the map's `span` GUI pixels and a margin.
     pub(crate) fn minimap_frame(&self, player: Player, span: f32) -> Frame {
-        let step = self.config.scale.max(1.0) as i32;
-        let texels = (span * self.config.scale / step as f32).ceil() as i32 + 2 * MARGIN;
-        let texels = texels.min(IMAGE_MAX as i32);
+        let span_blocks = span * self.config.scale;
+        let visible_texels = MINIMAP_TEXTURE_MAX as i32 - 2 * MARGIN;
+        let min_step = (span_blocks / visible_texels as f32).ceil() as i32;
+        let step = (self.config.scale.max(1.0) as i32).max(min_step);
+        let texels = (span_blocks / step as f32).ceil() as i32 + 2 * MARGIN;
         let half = texels * step / 2;
         let snap = |v: f64| ((v.floor() as i32 - half).div_euclid(step)) * step;
         Frame { x0: snap(player.pos[0]), z0: snap(player.pos[2]), step, w: texels as usize, h: texels as usize }
@@ -128,7 +168,8 @@ impl State {
         while (step as f32) * zoom < 1.0 {
             step *= 2;
         }
-        while (w.max(h) / zoom / step as f32).ceil() as i32 + 2 > IMAGE_MAX as i32 {
+        let keep = if cfg!(feature = "switch-minimap") { 2 * ZOOM_MARGIN } else { 0 };
+        while (w.max(h) / zoom / step as f32).ceil() as i32 + 2 + keep > WORLD_MAP_PREVIEW_MAX {
             step *= 2;
         }
         step
@@ -138,7 +179,7 @@ impl State {
     fn map_extent(&self, view: View, most: i32) -> ([i32; 2], [i32; 2], i32) {
         let step = self.map_step(view.zoom);
         let need = |gui: f32| (gui / view.zoom / step as f32).ceil() as i32 + 2;
-        let margin = |need: i32| most.min((IMAGE_MAX as i32 - need) / 2).max(0);
+        let margin = |need: i32| most.min((WORLD_MAP_PREVIEW_MAX - need) / 2).max(0);
         let need = [need(self.gui[0]), need(self.gui[1])];
         (need, [margin(need[0]), margin(need[1])], step)
     }
@@ -147,8 +188,21 @@ impl State {
     /// up to `most` texels, as far as the slot allows, moved `lead` blocks towards where the
     /// view is going (no further than keeps the view itself inside).
     pub(crate) fn map_frame(&self, view: View, lead: [f64; 2], most: i32) -> Frame {
-        let [w, h] = self.gui;
         let (need, margin, step) = self.map_extent(view, most);
+        self.frame_from_extent(view, lead, need, margin, step)
+    }
+
+    #[cfg(feature = "switch-minimap")]
+    fn switch_detail_frame(&self, view: View, limit: usize) -> Frame {
+        let available = (limit as i32 - 2 * MAP_MARGIN - 2) as f32;
+        let widest = self.gui[0].max(self.gui[1]);
+        let step = (widest / available / view.zoom).max(view.zoom.recip()).ceil() as i32;
+        let need = self.gui.map(|dimension| (dimension / view.zoom / step as f32).ceil() as i32 + 2);
+        self.frame_from_extent(view, [0.0; 2], need, [MAP_MARGIN; 2], step)
+    }
+
+    fn frame_from_extent(&self, view: View, lead: [f64; 2], need: [i32; 2], margin: [i32; 2], step: i32) -> Frame {
+        let [w, h] = self.gui;
         let shift = |lead: f64, margin: i32| {
             let most = f64::from((margin - 2).max(0) * step);
             lead.clamp(-most, most)
@@ -367,12 +421,17 @@ impl State {
         }
     }
 
-    fn upload(&mut self, host: &mut dyn ClientHost, full: bool, frame: Frame, revision: u64, look: Look) {
-        if host.mod_image(frame.w as u32, frame.h as u32, &self.pixels) {
-            self.image = Some(Image { full, soft: false, frame, revision, look, at: self.now });
-            self.stats.uploads += 1;
-            self.stats.texels += (frame.w * frame.h) as u64;
-            self.stats.while_panning += u64::from(full && self.panning());
+    fn publish_map(&mut self, frame: Frame, revision: u64, look: Look) {
+        self.image = Some(Image { full: true, soft: false, frame, revision, look, at: self.now });
+        self.stats.uploads += 1;
+        self.stats.texels += (frame.w * frame.h) as u64;
+        self.stats.while_panning += u64::from(self.panning());
+    }
+
+    pub(crate) fn cancel_map_job(&mut self) {
+        #[cfg(feature = "switch-minimap")]
+        {
+            self.map_job = None;
         }
     }
 
@@ -382,6 +441,9 @@ impl State {
         self.refresh_tints();
         let look = self.look();
         let on_map = matches!(self.ui, Ui::Map | Ui::Edit(crate::bubble::Edit { from_map: true, .. }));
+        if !on_map || self.view.is_none() {
+            self.cancel_map_job();
+        }
         match (on_map, self.view, self.player) {
             (true, Some(view), _) => self.refresh_map(host, view, look),
             (false, _, Some(player)) if self.config.minimap && !self.hud.hidden => {
@@ -391,6 +453,7 @@ impl State {
         }
     }
 
+    #[cfg(not(feature = "switch-minimap"))]
     fn refresh_map(&mut self, host: &mut dyn ClientHost, view: View, look: Look) {
         // A zoom on its way is painted for where it ends, when that is wider.
         let zooming = self.zoom_anim.is_some();
@@ -441,7 +504,58 @@ impl State {
         render::compose(store, &self.palette, if look.tints { &tints } else { &[] }, frame, &mut pixels);
         self.tints = tints;
         self.pixels = pixels;
-        self.upload(host, true, frame, revision, look);
+        if host.mod_image(frame.w as u32, frame.h as u32, &self.pixels) {
+            self.publish_map(frame, revision, look);
+        }
+    }
+
+    #[cfg(feature = "switch-minimap")]
+    fn refresh_map(&mut self, host: &mut dyn ClientHost, view: View, look: Look) {
+        if self.image.is_some_and(|image| image.full && image.look != look) {
+            self.image = None;
+        }
+        let target_zoom = self.zoom_anim.map_or(view.zoom, |anim| anim.to);
+        let aim = View { zoom: view.zoom.min(target_zoom), ..view };
+        let revision = self.painted();
+        let mut job = self.map_job.take().filter(|job| {
+            job.look == look && job.zoom == target_zoom && job.tint_revision == self.tints_revision
+                && !(job.detail && self.zoom_anim.is_some()) && self.covers(job.frame, aim)
+        });
+        if job.is_none() {
+            let image = self.image.filter(|image| image.full && self.covers(image.frame, aim));
+            let (frame, detail) = match image {
+                None => (self.map_frame(aim, [0.0; 2], MAP_MARGIN), false),
+                Some(image) => {
+                    if self.zoom_anim.is_some() || self.panning() || self.clock - self.panned < DETAIL_SETTLE {
+                        return;
+                    }
+                    let frame = self.switch_detail_frame(view, WORLD_MAP_TEXTURE_MAX);
+                    if image.frame.step <= frame.step && (image.revision == revision || self.now.saturating_sub(image.at) < 250) {
+                        return;
+                    }
+                    (frame, true)
+                }
+            };
+            let store = if look.cave.is_some() { &mut self.cave } else { &mut self.surface };
+            render::prepare(store, frame);
+            job = Some(MapJob {
+                frame, look, zoom: target_zoom, tint_revision: self.tints_revision, revision, detail,
+                row: 0, rgba: vec![0; frame.w * frame.h * 4],
+            });
+        }
+        let Some(mut job) = job else { return };
+        let deadline = self.until.min(host.millis() + MAP_WORK_MS);
+        if host.millis() < self.until {
+            let tints = if look.tints { &self.tints[..] } else { &[] };
+            job.advance(self.shown(), &self.palette, tints, || host.millis() < deadline);
+            if job.row == job.frame.h && host.millis() < self.until
+                && host.mod_image(job.frame.w as u32, job.frame.h as u32, &job.rgba)
+            {
+                self.publish_map(job.frame, job.revision, look);
+                return;
+            }
+        }
+        self.map_job = Some(job);
     }
 }
 
@@ -466,7 +580,7 @@ mod tests {
                 assert!(f.w <= IMAGE_MAX && f.h <= IMAGE_MAX, "{f:?}");
                 assert!(st.covers(f, view), "{f:?} {lead:?}");
             }
-            assert!(!st.covers(st.map_frame(view, [0.0; 2], 160), View { cx: view.cx + 4000.0, ..view }));
+            assert!(!st.covers(st.map_frame(view, [0.0; 2], MAP_MARGIN), View { cx: view.cx + 32_000.0, ..view }));
         }
         st.config.size = 200.0;
         for scale in crate::MINIMAP_ZOOMS {
@@ -475,6 +589,98 @@ mod tests {
             assert!(f.w <= IMAGE_MAX);
             assert!(f.w as f32 * f.step as f32 >= 200.0 * scale + 16.0);
             assert_eq!(f.x0.rem_euclid(f.step), 0);
+        }
+    }
+
+    #[cfg(feature = "switch-minimap")]
+    #[test]
+    fn switch_world_map_fits_a_bounded_texture_at_every_zoom() {
+        let st = State { gui: [427.0, 240.0], ..State::default() };
+        for zoom in [0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0] {
+            let view = View { cx: -325.25, cz: -51.75, zoom };
+            for lead in [[0.0, 0.0], [1e6, -1e6]] {
+                let f = st.map_frame(view, lead, MAP_MARGIN);
+                assert!(f.w <= 64 && f.h <= 64, "{f:?}");
+                assert!(st.covers(f, view), "{f:?} {lead:?}");
+            }
+        }
+        let zoomed = st.map_frame(View { cx: 0.0, cz: 0.0, zoom: 8.0 }, [0.0, 0.0], MAP_MARGIN);
+        assert_eq!(zoomed.step, 1);
+    }
+
+    #[cfg(feature = "switch-minimap")]
+    #[test]
+    fn detailed_frame_adds_world_samples_and_covers_the_window_across_zero() {
+        let st = State { gui: [427.0, 240.0], ..State::default() };
+        for zoom in [0.125, 0.25, 0.5, 1.0, 2.0, 4.0] {
+            for center in [-0.5, 0.5] {
+                let view = View { cx: center, cz: -center, zoom };
+                let preview = st.map_frame(view, [0.0; 2], MAP_MARGIN);
+                for limit in [96, 128] {
+                    let detail = st.switch_detail_frame(view, limit);
+                    assert!(detail.step <= preview.step, "{zoom} {limit} {detail:?}");
+                    if zoom <= 2.0 {
+                        assert!(detail.step < preview.step, "{zoom} {limit} {detail:?}");
+                    }
+                    assert!(detail.w <= limit && detail.h <= limit, "{detail:?}");
+                    assert_eq!(detail.x0.rem_euclid(detail.step), 0);
+                    assert_eq!(detail.z0.rem_euclid(detail.step), 0);
+                    assert!(st.covers(detail, view));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "switch-minimap")]
+    #[test]
+    fn interrupted_map_composition_matches_the_single_pass() {
+        let mut store = crate::store::Store::keeping(4);
+        store.open_memory();
+        for z in 0..3 {
+            for x in 0..5 {
+                let colors = std::array::from_fn(|i| (1 + (i + x + z * 5) % 31) as u8);
+                assert!(store.put_chunk((x as i32, z as i32), &colors, &[72; 256], &[1; 256], None));
+            }
+        }
+        let frame = Frame { x0: 0, z0: 0, step: 1, w: 65, h: 48 };
+        let palette = render::Palette::default();
+        let mut expected = Vec::new();
+        render::compose(&mut store, &palette, &[], frame, &mut expected);
+        let mut job = MapJob {
+            frame, look: Look::default(), zoom: 1.0, tint_revision: 0, revision: store.revision,
+            detail: true, row: 0, rgba: vec![0; expected.len()],
+        };
+        job.advance(&store, &palette, &[], || false);
+        assert_eq!(job.row, 0);
+        job.advance(&store, &palette, &[], || true);
+        assert!(job.row > 0 && job.row * frame.w <= MAP_CELLS_PER_FRAME);
+        assert!(job.row < frame.h);
+        while job.row < frame.h {
+            job.advance(&store, &palette, &[], || true);
+        }
+        assert_eq!(job.rgba, expected);
+    }
+
+    #[cfg(feature = "switch-minimap")]
+    #[test]
+    fn switch_minimap_texture_covers_the_hud_at_every_zoom() {
+        let mut st = state();
+        let player = Player { pos: [-16.01, 70.0, 1000.99], yaw: 0.0 };
+        let frame = st.minimap_frame(player, 96.0);
+        assert_eq!((frame.w, frame.h, frame.step), (64, 64, 2));
+        // Include the span of the enlarged rotating minimap.
+        for span in [48.0, 96.0, 200.0, 200.0 * 2.2 * 1.42] {
+            for scale in crate::MINIMAP_ZOOMS {
+                st.config.scale = scale;
+                let f = st.minimap_frame(player, span);
+                assert!(f.w <= 64 && f.h <= 64, "{f:?}");
+                let across = span * scale / f.step as f32;
+                for (p, origin) in [(player.pos[0], f.x0), (player.pos[2], f.z0)] {
+                    let start = (p - f64::from(origin)) as f32 / f.step as f32 - across / 2.0;
+                    let margin = (MARGIN - 2) as f32;
+                    assert!(start >= margin && start + across <= f.w as f32 - margin, "{f:?}");
+                }
+            }
         }
     }
 
@@ -565,8 +771,8 @@ mod tests {
     fn a_moving_view_is_painted_ahead() {
         let st = state();
         let view = View { cx: 0.0, cz: 0.0, zoom: 2.0 };
-        let still = st.map_frame(view, [0.0; 2], 160);
-        let east = st.map_frame(view, [80.0, 0.0], 160);
+        let still = st.map_frame(view, [0.0; 2], MAP_MARGIN);
+        let east = st.map_frame(view, [80.0, 0.0], MAP_MARGIN);
         assert!(east.x0 > still.x0 && st.covers(east, view));
         assert!(st.covers(east, View { cx: 200.0, ..view }), "{east:?}");
         assert!(!st.covers(still, View { cx: 200.0, ..view }), "{still:?}");

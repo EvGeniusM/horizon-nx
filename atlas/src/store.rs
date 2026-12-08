@@ -5,6 +5,9 @@ use std::collections::{HashMap, HashSet};
 
 use mod_api::{ConfigFiles, ConfigPath};
 
+#[cfg(any(feature = "switch-minimap", test))]
+mod codec;
+
 /// A region's side in blocks.
 pub const REGION: i32 = 512;
 const CELLS: usize = (REGION * REGION) as usize;
@@ -37,7 +40,10 @@ pub struct Region {
     /// An index into the legend's biomes for each 4 x 4 cell, 0 where it wasn't read.
     pub biome: Vec<u8>,
     pub dirty: bool,
+    change: u64,
     used: u64,
+    #[cfg(feature = "switch-minimap")]
+    reservation: Option<Reservation>,
 }
 
 impl Region {
@@ -49,7 +55,10 @@ impl Region {
             tint: None,
             biome: vec![0; BIOME_CELLS],
             dirty: false,
+            change: 0,
             used: 0,
+            #[cfg(feature = "switch-minimap")]
+            reservation: None,
         }
     }
 
@@ -122,8 +131,27 @@ impl Region {
             tint,
             biome,
             dirty: false,
+            change: 0,
             used: 0,
+            #[cfg(feature = "switch-minimap")]
+            reservation: None,
         })
+    }
+
+    #[cfg(any(feature = "switch-minimap", test))]
+    fn snapshot(&self) -> Self {
+        Self {
+            color: self.color.clone(), height: self.height.clone(), depth: self.depth.clone(),
+            tint: self.tint.clone(), biome: self.biome.clone(), dirty: self.dirty, change: self.change, used: 0,
+            #[cfg(feature = "switch-minimap")]
+            reservation: None,
+        }
+    }
+
+    #[cfg(feature = "switch-minimap")]
+    fn bytes_in_memory(&self) -> usize {
+        self.color.capacity() + self.height.capacity() * size_of::<i16>() + self.depth.capacity()
+            + self.tint.as_ref().map_or(0, Vec::capacity) + self.biome.capacity()
     }
 }
 
@@ -132,6 +160,12 @@ impl Region {
 fn pack(plane: &[u8], out: &mut Vec<u8>) {
     let start = out.len();
     out.extend_from_slice(&[0; 4]);
+    pack_data(plane, out);
+    let len = (out.len() - start - 4) as u32;
+    out[start..start + 4].copy_from_slice(&len.to_le_bytes());
+}
+
+fn pack_data(plane: &[u8], out: &mut Vec<u8>) {
     let mut i = 0;
     while i < plane.len() {
         let b = plane[i];
@@ -156,8 +190,6 @@ fn pack(plane: &[u8], out: &mut Vec<u8>) {
         out.push((i - from - 1) as u8);
         out.extend_from_slice(&plane[from..i]);
     }
-    let len = (out.len() - start - 4) as u32;
-    out[start..start + 4].copy_from_slice(&len.to_le_bytes());
 }
 
 /// One plane of `cells` bytes; None for anything else. Never makes more than `cells` bytes,
@@ -213,6 +245,40 @@ unsafe impl Sync for Files {}
 /// Changed regions an eviction writes at most in one call.
 const EVICT_WRITES: usize = 2;
 
+// Every reservation includes a tint plane, which can be added later without a second allocation vote.
+#[cfg(feature = "switch-minimap")]
+const REGION_RESERVED_BYTES: usize = CELLS * 5 + BIOME_CELLS + size_of::<Region>();
+#[cfg(feature = "switch-minimap")]
+const CACHE_BYTES: usize = 5_500_000;
+#[cfg(feature = "switch-minimap")]
+type RegionKey = (i32, i32);
+
+#[cfg(feature = "switch-minimap")]
+#[derive(Clone, Default)]
+struct CacheBudget(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(feature = "switch-minimap")]
+struct Reservation(CacheBudget);
+
+#[cfg(feature = "switch-minimap")]
+impl CacheBudget {
+    fn reserve(&self) -> Option<Reservation> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.0.try_update(Relaxed, Relaxed, |current| {
+            let next = current + REGION_RESERVED_BYTES;
+            (next <= CACHE_BYTES).then_some(next)
+        }).ok()?;
+        Some(Reservation(self.clone()))
+    }
+}
+
+#[cfg(feature = "switch-minimap")]
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(REGION_RESERVED_BYTES, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub struct Store {
     /// At most this many regions stay in memory (about 1.3 MiB each).
     keep: usize,
@@ -232,6 +298,20 @@ pub struct Store {
     clock: u64,
     /// Bumped whenever a column or a loaded region changes: what was drawn from it is stale.
     pub revision: u64,
+    #[cfg(feature = "switch-minimap")]
+    cache: Option<CacheBudget>,
+    #[cfg(feature = "switch-minimap")]
+    encoding: Option<(RegionKey, codec::Encoder)>,
+    #[cfg(feature = "switch-minimap")]
+    decoding: Option<(RegionKey, codec::Decoder, Reservation)>,
+    #[cfg(feature = "switch-minimap")]
+    absent: std::collections::VecDeque<RegionKey>,
+    #[cfg(feature = "switch-minimap")]
+    retry_write_at: u64,
+    #[cfg(feature = "switch-minimap")]
+    retry_read_at: u64,
+    #[cfg(feature = "switch-minimap")]
+    pub(crate) pressure: bool,
 }
 
 impl Default for Store {
@@ -253,6 +333,33 @@ impl Store {
             broke: false,
             clock: 0,
             revision: 0,
+            #[cfg(feature = "switch-minimap")]
+            cache: None,
+            #[cfg(feature = "switch-minimap")]
+            encoding: None,
+            #[cfg(feature = "switch-minimap")]
+            decoding: None,
+            #[cfg(feature = "switch-minimap")]
+            absent: std::collections::VecDeque::new(),
+            #[cfg(feature = "switch-minimap")]
+            retry_write_at: 0,
+            #[cfg(feature = "switch-minimap")]
+            retry_read_at: 0,
+            #[cfg(feature = "switch-minimap")]
+            pressure: false,
+        }
+    }
+
+    #[cfg(feature = "switch-minimap")]
+    pub(crate) fn tracked(keep: usize) -> Self {
+        Self { cache: Some(CacheBudget::default()), ..Self::keeping(keep) }
+    }
+
+    pub(crate) fn empty_like(&self, keep: usize) -> Self {
+        Self {
+            #[cfg(feature = "switch-minimap")]
+            cache: self.cache.clone(),
+            ..Self::keeping(keep)
         }
     }
 
@@ -269,6 +376,11 @@ impl Store {
         for rz in min[1].div_euclid(REGION)..=max[1].div_euclid(REGION) {
             for rx in min[0].div_euclid(REGION)..=max[0].div_euclid(REGION) {
                 let key = (rx, rz);
+                #[cfg(feature = "switch-minimap")]
+                if self.cache.is_some() {
+                    self.want(key);
+                    continue;
+                }
                 if self.on_disk.contains(&key) && !self.regions.contains_key(&key) {
                     if !more() {
                         return false;
@@ -297,6 +409,11 @@ impl Store {
     /// The region, read from its file now when it isn't in memory.
     pub fn load(&mut self, key: (i32, i32)) -> Option<&Region> {
         if !self.regions.contains_key(&key) {
+            #[cfg(feature = "switch-minimap")]
+            if self.cache.is_some() {
+                self.want(key);
+                return None;
+            }
             if !self.on_disk.contains(&key) || self.broken.contains(&key) {
                 return None;
             }
@@ -321,6 +438,12 @@ impl Store {
     pub fn open(&mut self, files: &'static dyn ConfigFiles, dir: String) {
         debug_assert!(!self.dirty(), "opened over unsaved regions");
         self.close();
+        #[cfg(feature = "switch-minimap")]
+        if self.cache.is_some() {
+            self.files = Some(Files(files));
+            self.dir = Some(dir);
+            return;
+        }
         if let Ok(folder) = ConfigPath::new(&dir) {
             let mut after: Option<String> = None;
             while let Ok(page) = files.list(&folder, after.as_deref(), 512) {
@@ -345,6 +468,15 @@ impl Store {
 
     /// Forgets everything, written or not: [`take`](Self::take) a store to keep what changed.
     pub fn close(&mut self) {
+        #[cfg(feature = "switch-minimap")]
+        {
+            self.encoding = None;
+            self.decoding = None;
+            self.absent.clear();
+            self.retry_write_at = 0;
+            self.retry_read_at = 0;
+            self.pressure = false;
+        }
         self.regions.clear();
         self.on_disk.clear();
         self.wanted.clear();
@@ -361,7 +493,7 @@ impl Store {
     /// it is written by whoever holds it now, a region at a time (`save(1)`): a hook call has
     /// no time to write many at once.
     pub fn take(&mut self) -> Store {
-        let mut fresh = Store::keeping(self.keep);
+        let mut fresh = self.empty_like(self.keep);
         fresh.revision = self.revision + 1;
         std::mem::replace(self, fresh)
     }
@@ -393,11 +525,20 @@ impl Store {
 
     /// Queues `key` for reading when it has a file and isn't in memory.
     pub fn want(&mut self, key: (i32, i32)) {
-        if self.on_disk.contains(&key)
+        let wanted = self.on_disk.contains(&key);
+        #[cfg(feature = "switch-minimap")]
+        let wanted = if self.cache.is_some() {
+            !self.absent.contains(&key) && self.decoding.as_ref().is_none_or(|(reading, _, _)| *reading != key)
+        } else { wanted };
+        if wanted
             && !self.broken.contains(&key)
             && !self.regions.contains_key(&key)
             && !self.wanted.contains(&key)
         {
+            #[cfg(feature = "switch-minimap")]
+            if self.cache.is_some() && self.wanted.len() >= 128 {
+                self.wanted.remove(0);
+            }
             self.wanted.push(key);
         }
     }
@@ -411,6 +552,7 @@ impl Store {
     }
 
     /// Reads up to `budget` queued regions. True when one came in.
+    #[cfg(not(feature = "switch-minimap"))]
     pub fn pump(&mut self, budget: usize) -> bool {
         let mut loaded = false;
         for _ in 0..budget {
@@ -453,6 +595,10 @@ impl Store {
     }
 
     fn mark_broken(&mut self, key: (i32, i32)) {
+        #[cfg(feature = "switch-minimap")]
+        if self.cache.is_some() && self.broken.len() >= 128 && let Some(&old) = self.broken.iter().next() {
+            self.broken.remove(&old);
+        }
         self.broken.insert(key);
         self.regions.remove(&key);
         self.broke = true;
@@ -462,6 +608,10 @@ impl Store {
         self.clock += 1;
         region.used = self.clock;
         self.regions.insert(key, region);
+        #[cfg(feature = "switch-minimap")]
+        if self.cache.is_some() {
+            return;
+        }
         if self.regions.len() > self.keep {
             self.evict(key);
         }
@@ -507,6 +657,19 @@ impl Store {
             return None;
         }
         if !self.regions.contains_key(&key) {
+            #[cfg(feature = "switch-minimap")]
+            if self.cache.is_some() {
+                if !self.absent.contains(&key) {
+                    self.want(key);
+                    return None;
+                }
+                let reservation = self.reserve_region()?;
+                let mut region = Region::empty();
+                region.reservation = Some(reservation);
+                self.insert(key, region);
+                self.pressure = false;
+                return self.regions.get_mut(&key);
+            }
             let region = if self.on_disk.contains(&key) {
                 match self.read(key) {
                     Read::Region(region) => region,
@@ -569,6 +732,7 @@ impl Store {
         }
         if changed {
             region.dirty = true;
+            region.change += 1;
             self.revision += 1;
         }
         changed
@@ -584,6 +748,7 @@ impl Store {
         if region.biome[i] != biome {
             region.biome[i] = biome;
             region.dirty = true;
+            region.change += 1;
         }
     }
 
@@ -624,6 +789,7 @@ impl Store {
     }
 
     /// Writes up to `budget` changed regions. Returns how many it wrote.
+    #[cfg(any(not(feature = "switch-minimap"), test))]
     pub fn save(&mut self, budget: usize) -> usize {
         let dirty: Vec<(i32, i32)> = self
             .regions
@@ -633,6 +799,163 @@ impl Store {
             .take(budget)
             .collect();
         dirty.into_iter().filter(|key| self.save_region(*key)).count()
+    }
+}
+
+#[cfg(feature = "switch-minimap")]
+impl Store {
+    fn reserve_region(&mut self) -> Option<Reservation> {
+        let cache = self.cache.as_ref()?.clone();
+        let reservation = cache.reserve().or_else(|| {
+            self.drop_oldest_clean();
+            cache.reserve()
+        });
+        self.pressure = reservation.is_none();
+        reservation
+    }
+
+    pub(crate) fn drop_oldest_clean(&mut self) {
+        if let Some((&key, _)) = self.regions.iter().filter(|(_, region)| !region.dirty)
+            .min_by_key(|(_, region)| region.used)
+        {
+            self.regions.remove(&key);
+            self.revision += 1;
+        }
+    }
+
+    pub(crate) fn scan_waiting(&self, chunk: (i32, i32)) -> bool {
+        let (key, _) = split(chunk.0 * 16, chunk.1 * 16);
+        !self.regions.contains_key(&key) && !self.broken.contains(&key)
+            && (self.pressure || self.cache.is_some() && !self.absent.contains(&key))
+    }
+
+    pub(crate) fn decoding(&self) -> bool {
+        self.decoding.is_some()
+    }
+
+    pub(crate) fn pause_reads(&mut self) {
+        if let Some((key, _, _)) = self.decoding.take() {
+            self.want(key);
+        }
+    }
+
+    pub(crate) fn retire(&mut self) {
+        self.decoding = None;
+        self.wanted.clear();
+        self.regions.retain(|_, region| region.dirty);
+    }
+
+    pub(crate) fn read_step(&mut self, now: u64) -> bool {
+        if let Some((key, mut decoder, reservation)) = self.decoding.take() {
+            match decoder.step() {
+                Some(false) => self.decoding = Some((key, decoder, reservation)),
+                Some(true) => {
+                    let mut region = decoder.finish();
+                    region.reservation = Some(reservation);
+                    self.insert(key, region);
+                    self.revision += 1;
+                }
+                None => self.mark_broken(key),
+            }
+            return true;
+        }
+        if now < self.retry_read_at { return false; }
+        let Some(key) = self.wanted.pop() else { return false };
+        if self.regions.contains_key(&key) || self.broken.contains(&key) { return true; }
+        let (Some(files), Some(path)) = (self.files, self.path(key)) else { return false };
+        if !self.on_disk.contains(&key) {
+            match files.0.stat(&path) {
+                Ok(Some(stat)) if stat.len <= FILE_MAX as u64 => {
+                    if self.on_disk.len() >= 512 && let Some(&old) = self.on_disk.iter().next() {
+                        self.on_disk.remove(&old);
+                    }
+                    self.on_disk.insert(key);
+                    self.wanted.push(key);
+                }
+                Ok(Some(_)) => self.mark_broken(key),
+                Ok(None) | Err(mod_api::ConfigFileError::NotFound) => self.remember_missing(key),
+                Err(_) => {
+                    self.retry_read_at = now + 2000;
+                    self.wanted.push(key);
+                }
+            }
+            return true;
+        }
+        let Some(reservation) = self.reserve_region() else {
+            self.wanted.insert(0, key);
+            self.retry_read_at = now + 250;
+            return false;
+        };
+        crate::TIMING_COUNT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match files.0.read(&path) {
+            Ok(bytes) => {
+                match codec::Decoder::new(bytes) {
+                    Some(decoder) => self.decoding = Some((key, decoder, reservation)),
+                    None => self.mark_broken(key),
+                }
+            }
+            Err(mod_api::ConfigFileError::NotFound) => self.remember_missing(key),
+            Err(_) => {
+                self.retry_read_at = now + 2000;
+                self.wanted.push(key);
+            }
+        }
+        true
+    }
+
+    fn remember_missing(&mut self, key: RegionKey) {
+        self.on_disk.remove(&key);
+        if self.absent.len() == 128 { self.absent.pop_front(); }
+        if !self.absent.contains(&key) { self.absent.push_back(key); }
+    }
+
+    pub(crate) fn encoding(&self) -> bool {
+        self.encoding.is_some()
+    }
+
+    pub(crate) fn write_failed(&self) -> bool {
+        self.retry_write_at != 0
+    }
+
+    pub(crate) fn write_step(&mut self, now: u64) -> bool {
+        if now < self.retry_write_at { return true; }
+        let Some(files) = self.files else { return false };
+        if self.encoding.is_none() {
+            let Some((&key, region)) = self.regions.iter().filter(|(k, r)| r.dirty && !self.broken.contains(k))
+                .min_by_key(|(_, r)| r.used) else { return false };
+            self.encoding = Some((key, codec::Encoder::new(region)));
+            return true;
+        }
+        let (key, mut encoder) = self.encoding.take().unwrap();
+        if !encoder.ready() {
+            encoder.step();
+            self.encoding = Some((key, encoder));
+            return true;
+        }
+        let Some(path) = self.path(key) else { return false };
+        crate::TIMING_COUNT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if files.0.write(&path, &encoder.bytes).is_err() {
+            self.retry_write_at = now + 2000;
+            self.encoding = Some((key, encoder));
+            return true;
+        }
+        self.absent.retain(|&missing| missing != key);
+        if let Some(region) = self.regions.get_mut(&key) && region.change == encoder.version() {
+            region.dirty = false;
+        }
+        self.retry_write_at = 0;
+        self.pressure = false;
+        true
+    }
+
+    pub(crate) fn bytes_in_memory(&self) -> usize {
+        self.regions.values().map(Region::bytes_in_memory).sum::<usize>()
+            + self.regions.capacity() * size_of::<(RegionKey, Region)>()
+            + self.wanted.capacity() * size_of::<RegionKey>()
+            + self.absent.capacity() * size_of::<RegionKey>()
+            + (self.on_disk.capacity() + self.broken.capacity()) * size_of::<RegionKey>()
+            + self.encoding.as_ref().map_or(0, |(_, job)| job.bytes_in_memory())
+            + self.decoding.as_ref().map_or(0, |(_, job, _)| job.bytes_in_memory())
     }
 }
 
@@ -730,6 +1053,129 @@ fn parse_name(name: &str) -> Option<(i32, i32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "switch-minimap")]
+    #[test]
+    fn interrupted_writes_keep_the_file_and_acknowledge_only_the_frozen_region() {
+        use mod_api::{ConfigEntry, ConfigEntryKind, ConfigFileError, ConfigStat};
+        use std::sync::{Mutex, atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}};
+
+        struct Disk {
+            path: ConfigPath,
+            bytes: Mutex<Vec<u8>>,
+            refused: AtomicBool,
+            reads: AtomicUsize,
+        }
+        impl ConfigFiles for Disk {
+            fn read(&self, path: &ConfigPath) -> Result<Vec<u8>, ConfigFileError> {
+                assert_eq!(path, &self.path);
+                self.reads.fetch_add(1, Relaxed);
+                Ok(self.bytes.lock().unwrap().clone())
+            }
+            fn write(&self, path: &ConfigPath, bytes: &[u8]) -> Result<(), ConfigFileError> {
+                assert_eq!(path, &self.path);
+                if self.refused.load(Relaxed) { return Err(ConfigFileError::Io("SD full".into())); }
+                *self.bytes.lock().unwrap() = bytes.to_vec();
+                Ok(())
+            }
+            fn list(&self, _: &ConfigPath, _: Option<&str>, _: u32) -> Result<Vec<ConfigEntry>, ConfigFileError> {
+                panic!("the Switch fetches only requested regions")
+            }
+            fn stat(&self, path: &ConfigPath) -> Result<Option<ConfigStat>, ConfigFileError> {
+                assert_eq!(path, &self.path);
+                Ok(Some(ConfigStat::from(mod_api::__private::built::ConfigStat {
+                    kind: ConfigEntryKind::File, len: self.bytes.lock().unwrap().len() as u64, modified_millis: 0,
+                })))
+            }
+        }
+        let directory = "sp/w_Test_/overworld/cave.4";
+        let previous = Region::empty().encode();
+        let disk = Box::leak(Box::new(Disk {
+            path: ConfigPath::new(&format!("{directory}/r.0.0.bin")).unwrap(),
+            bytes: Mutex::new(previous.clone()), refused: AtomicBool::new(true), reads: AtomicUsize::new(0),
+        }));
+        let mut waiting = Store::tracked(4);
+        waiting.open(disk, directory.into());
+        waiting.want((0, 0));
+        assert!(waiting.read_step(0)); // stat discovers the file without reading its contents
+        let cache = waiting.cache.clone().unwrap();
+        let reservations: Vec<_> = (0..4).map(|_| cache.reserve().unwrap()).collect();
+        assert!(!waiting.read_step(1));
+        assert_eq!(disk.reads.load(Relaxed), 0);
+        drop(reservations);
+        assert!(waiting.read_step(251));
+        assert!(waiting.decoding());
+        waiting.pause_reads();
+        assert!(!waiting.decoding());
+        assert_eq!(cache.0.load(Relaxed), 0);
+        assert!(waiting.read_step(252));
+        assert_eq!(disk.reads.load(Relaxed), 2);
+        drop(waiting);
+        let reload = || {
+            let mut store = Store::tracked(4);
+            store.open(disk, directory.into());
+            store.want((0, 0));
+            for now in 0..250 { store.read_step(now); }
+            store
+        };
+        let mut store = reload();
+        assert!(store.put_chunk((0, 0), &[7; 256], &[33; 256], &[0; 256], None));
+        assert!(store.write_step(300));
+        assert!(store.write_step(301));
+        assert!(store.put_chunk((0, 0), &[9; 256], &[34; 256], &[0; 256], None));
+        for now in 302..650 { store.write_step(now); }
+        assert!(store.write_failed());
+        assert_eq!(*disk.bytes.lock().unwrap(), previous);
+        store.drop_oldest_clean();
+        assert_eq!(store.column(1, 1), Some((9, 34, 0)));
+
+        disk.refused.store(false, Relaxed);
+        assert!(store.write_step(3000));
+        assert_eq!(reload().column(1, 1), Some((7, 33, 0)));
+        assert!(store.dirty());
+        for now in 3001..3300 { store.write_step(now); }
+        assert!(!store.dirty());
+        store.drop_oldest_clean();
+        assert_eq!(store.column(1, 1), None);
+        assert_eq!(reload().column(1, 1), Some((9, 34, 0)));
+    }
+
+    #[test]
+    fn budgeted_region_codec_reads_legacy_files_and_finishes_a_snapshot_in_steps() {
+        fn plane(out: &mut Vec<u8>, cells: usize, value: u8) {
+            // Independent fixture: two-byte repeat records of 128 samples.
+            out.extend_from_slice(&((cells / 128 * 2) as u32).to_le_bytes());
+            for _ in 0..cells / 128 {
+                out.extend_from_slice(&[254, value]);
+            }
+        }
+        for extended in [false, true] {
+            let mut input = if extended { b"MMR2".to_vec() } else { b"MMR1".to_vec() };
+            for value in [7, 3, 0xFF, 0xFE] {
+                plane(&mut input, CELLS, value);
+            }
+            if extended {
+                input.push(1);
+                plane(&mut input, CELLS, 2);
+                plane(&mut input, BIOME_CELLS, 4);
+            }
+            let snapshot = codec::decode_in_steps(input).unwrap();
+            assert_eq!(snapshot.color[0], 7);
+            assert_eq!(snapshot.depth[0], 3);
+            assert_eq!(snapshot.height[..3], [-2, -4, -6]);
+            assert_eq!(snapshot.tint.as_ref().map(|plane| plane[0]), extended.then_some(2));
+            assert_eq!(snapshot.biome[0], if extended { 4 } else { 0 });
+            let mut encoder = codec::Encoder::new(&snapshot);
+            assert!(!encoder.step());
+            while !encoder.step() {}
+            let decoded = Region::decode(&encoder.bytes).unwrap();
+            assert_eq!(decoded.height, snapshot.height);
+            assert_eq!(decoded.color, snapshot.color);
+            assert_eq!(decoded.depth, snapshot.depth);
+            assert_eq!(decoded.tint, snapshot.tint);
+            assert_eq!(decoded.biome, snapshot.biome);
+        }
+    }
 
     #[test]
     fn a_region_survives_its_file() {

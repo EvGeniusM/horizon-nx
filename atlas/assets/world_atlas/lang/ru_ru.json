@@ -1,0 +1,9 @@
+{
+  "world_atlas.storage.paused": "Хранилище Atlas занято или недоступно. Запись рельефа будет повторена.",
+  "key.world_atlas.map": "Открыть карту мира",
+  "key.world_atlas.waypoint": "Создать метку",
+  "key.world_atlas.waypoint_list": "Открыть список меток",
+  "key.world_atlas.waypoint_visibility": "Показать или скрыть метки",
+  "world_atlas.setting.show_waypoints": "Показывать метки",
+  "world_atlas.setting.show_waypoints.tooltip": "Показывает значки, названия и лучи меток. Скрытые метки остаются в списке."
+}
