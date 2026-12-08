@@ -23,7 +23,8 @@ const ROW_ACTIONS: f32 = 71.0;
 const ICON_SLOT: f32 = 13.0;
 /// The icon picker's size, GUI pixels, and its gap from the bubble.
 const PICKER_W: f32 = 166.0;
-const PICKER_H: f32 = 130.0;
+/// The Switch picker displays one scrollable row so that it can draw over a live map.
+const PICKER_H: f32 = if cfg!(feature = "switch-minimap") { 55.0 } else { 130.0 };
 const PICKER_GAP: f32 = 3.0;
 
 /// What a button of the bubble does to its waypoint.
@@ -524,6 +525,11 @@ impl State {
                 }
             }
         }
+        #[cfg(feature = "switch-minimap")]
+        for (rect, key) in edit_footer(p).into_iter().zip(["gui.done", "gui.cancel"]) {
+            let label = host.translate(key).unwrap_or_else(|| key.to_owned());
+            bubble_button(draw, rect, &label, false, inside(rect, mouse), 0xFFE0_E0E0);
+        }
         if let Some(picker) = edit.picker.as_mut() {
             let rect = picker_rect;
             let rgb = COLORS.get(edit.color).copied().unwrap_or(look.color);
@@ -531,11 +537,6 @@ impl State {
             if inside(rect, mouse_raw) {
                 tip_line = Some("Click: this icon   Type: search   Enter: the first found   Esc: close".to_string());
             }
-        }
-        #[cfg(feature = "switch-minimap")]
-        for (rect, key) in edit_footer(p).into_iter().zip(["gui.done", "gui.cancel"]) {
-            let label = host.translate(key).unwrap_or_else(|| key.to_owned());
-            bubble_button(draw, rect, &label, false, inside(rect, mouse), 0xFFE0_E0E0);
         }
         self.tip = tip_line;
     }

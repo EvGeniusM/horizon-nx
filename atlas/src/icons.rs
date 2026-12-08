@@ -692,6 +692,7 @@ pub fn matches(hay: &str, query: &str) -> bool {
 }
 
 /// The places in `all` of those that search `query` finds, in their order.
+#[cfg(test)]
 fn search(all: &[Choice], query: &str) -> Vec<usize> {
     let query = query.trim().to_lowercase();
     all.iter().enumerate().filter(|(_, c)| matches(&c.hay, &query)).map(|(i, _)| i).collect()
@@ -701,8 +702,11 @@ fn search(all: &[Choice], query: &str) -> Vec<usize> {
 const CELL: f32 = 18.0;
 /// Pixels either side of the scrollbar that take the mouse too: the gap to the grid and the rim.
 const BAR_PAD: f32 = 3.0;
-/// Items named a frame while the list is filled.
-const NAMES_A_FRAME: usize = 192;
+/// Items named a frame while the list is filled. Switch Wasmi charges the picker for every
+/// item name and draw call in the same screen hook.
+const NAMES_A_FRAME: usize = if cfg!(feature = "switch-minimap") { 16 } else { 192 };
+const FACES_A_FRAME: usize = if cfg!(feature = "switch-minimap") { 8 } else { FACES.len() };
+const SEARCH_A_FRAME: usize = if cfg!(feature = "switch-minimap") { 32 } else { usize::MAX };
 
 /// What a key did in the picker.
 #[derive(Debug, PartialEq, Eq)]
@@ -717,10 +721,12 @@ pub enum Reply {
 pub struct Picker {
     query: String,
     choices: Vec<Choice>,
+    named_faces: usize,
     /// The item registry, named a few each frame into `choices`.
     items: Option<Vec<ItemKey>>,
     named: usize,
     shown: Vec<usize>,
+    searched: usize,
     stale: bool,
     /// The first row shown.
     row: usize,
@@ -750,9 +756,11 @@ impl Picker {
         Self {
             query: String::new(),
             choices: Vec::new(),
+            named_faces: 0,
             items: None,
             named: 0,
             shown: Vec::new(),
+            searched: 0,
             stale: true,
             row: 0,
             current: current.to_string(),
@@ -805,6 +813,9 @@ impl Picker {
             "page.up" | "up" => self.scroll(if short == "up" { 1.0 } else { 4.0 }),
             "page.down" | "down" => self.scroll(if short == "down" { -1.0 } else { -4.0 }),
             "enter" | "keypad.enter" if !self.query.is_empty() => {
+                if self.stale {
+                    return Reply::Handled;
+                }
                 return match self.shown.first() {
                     Some(i) => Reply::Chose(self.choices[*i].id.clone()),
                     None => Reply::Handled,
@@ -876,15 +887,30 @@ impl Picker {
             for (name, words, shape) in SHAPES.iter().filter(|s| s.2 != Shape::Diamond) {
                 self.choices.push(Choice::new(format!("shape:{name}"), (*words).into(), What::Shape(*shape)));
             }
-            for (i, face) in FACES.iter().enumerate() {
+            if cfg!(feature = "switch-minimap") {
+                return;
+            }
+        }
+        let next_face = (self.named_faces + FACES_A_FRAME).min(FACES.len());
+        if self.named_faces < next_face {
+            for (i, face) in FACES.iter().enumerate().take(next_face).skip(self.named_faces) {
                 let name = host
                     .translate(&format!("entity.minecraft.{}", face.name))
                     .unwrap_or_else(|| crate::radar::pretty(face.name));
                 self.choices.push(Choice::new(format!("mob:minecraft:{}", face.name), name, What::Mob(i)));
             }
-            self.stale = true;
+            self.named_faces = next_face;
+            if cfg!(feature = "switch-minimap") {
+                return;
+            }
         }
+        let fetching_registry = self.items.is_none();
         let items = self.items.get_or_insert_with(|| host.item_keys());
+        // The entire registry crosses into the guest at once. Let the picker draw before
+        // that transfer and start naming the items on the following frame.
+        if cfg!(feature = "switch-minimap") && fetching_registry {
+            return;
+        }
         let end = (self.named + NAMES_A_FRAME).min(items.len());
         for &key in &items[self.named..end] {
             let id = key.id(host);
@@ -895,14 +921,25 @@ impl Picker {
             let name = if name.is_empty() { crate::radar::pretty(&id) } else { name };
             self.choices.push(Choice::new(format!("item:{id}"), name, What::Item(key)));
         }
-        if end > self.named {
-            self.named = end;
-            self.stale = true;
+        self.named = end;
+    }
+
+    fn update_search(&mut self) {
+        if self.stale {
+            self.shown.clear();
+            self.searched = 0;
+            self.stale = false;
+        }
+        let end = self.searched.saturating_add(SEARCH_A_FRAME).min(self.choices.len());
+        if self.searched < end {
+            let query = self.query.trim().to_lowercase();
+            self.shown.extend((self.searched..end).filter(|&i| matches(&self.choices[i].hay, &query)));
+            self.searched = end;
         }
     }
 
     fn loading(&self) -> bool {
-        self.items.as_ref().is_none_or(|items| self.named < items.len())
+        self.searched < self.choices.len() || self.items.as_ref().is_none_or(|items| self.named < items.len())
     }
 
     /// Draws the picker in `rect` (GUI pixels): a tooltip-coloured panel with the search box at
@@ -914,10 +951,7 @@ impl Picker {
             self.set_query(&text);
         }
         self.fill(host);
-        if self.stale {
-            self.shown = search(&self.choices, &self.query);
-            self.stale = false;
-        }
+        self.update_search();
         let [x, y, w, h] = rect;
         gfx::bubble(draw, rect, None);
         // The search, as a vanilla text box in focus.
@@ -1367,7 +1401,7 @@ mod tests {
         assert_eq!(p.key("key.keyboard.backspace"), Reply::Ignored);
         assert_eq!(p.key("key.keyboard.escape"), Reply::Ignored);
         p.set_query("pearl");
-        p.shown = search(&p.choices, p.query());
+        p.update_search();
         assert_eq!(p.key("key.keyboard.enter"), Reply::Chose("item:minecraft:ender_pearl".into()));
     }
 
