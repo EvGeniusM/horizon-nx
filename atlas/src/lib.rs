@@ -705,6 +705,24 @@ fn block_of(pos: [f64; 3]) -> [i32; 3] {
 }
 
 impl State {
+    fn close_view(&mut self) {
+        #[cfg(feature = "switch-minimap")]
+        {
+            self.terrain_saving |= matches!(self.ui, Ui::Map | Ui::Edit(Edit { from_map: true, .. }));
+        }
+        self.ui = Ui::Closed;
+        self.close = false;
+        self.cancel_map_job();
+        self.search.focus = false;
+        self.explore.entry = None;
+        self.drag = None;
+        self.list_held = None;
+        self.stop_motion();
+        if !cfg!(feature = "switch-minimap") || self.image.is_some_and(|image| image.full) {
+            self.image = None;
+        }
+    }
+
     /// The folder of the open world's current dimension: its surface regions, and a folder
     /// `cave.<band>` in it for each cave layer.
     fn dim_dir(&self) -> Option<String> {
@@ -1836,21 +1854,14 @@ impl Hooks for Atlas {
         }
         let ours = host.mod_screen() == Some(ID);
         if st.close && ours {
-            st.close = false;
-            st.ui = Ui::Closed;
-            st.cancel_map_job();
-            #[cfg(feature = "switch-minimap")]
-            st.save_terrain_step(host, true);
+            st.close_view();
             drop(guard);
             host.mod_screen_close(ID);
             return;
         }
         if !ours && !matches!(st.ui, Ui::Closed) {
             // Escape, or another screen, closed it.
-            st.ui = Ui::Closed;
-            st.close = false;
-            #[cfg(feature = "switch-minimap")]
-            st.save_terrain_step(host, true);
+            st.close_view();
         }
         mk.mark(host, "anim");
         if host.millis() < st.until {
@@ -2002,10 +2013,14 @@ impl Hooks for Atlas {
             Ui::Closed => {}
             Ui::Map => {
                 st.ui = Ui::Map;
+                #[cfg(feature = "switch-minimap")]
+                st.replace_search_from_keyboard(host);
                 st.draw_map(host, event.draw, mouse, true);
             }
             Ui::Waypoints => {
                 st.ui = Ui::Waypoints;
+                #[cfg(feature = "switch-minimap")]
+                st.replace_search_from_keyboard(host);
                 st.draw_waypoint_screen(event.draw, mouse);
             }
             Ui::Edit(mut edit) => {
@@ -2112,20 +2127,12 @@ impl Hooks for Atlas {
         })
     }
 
-    fn screen_closing(&self, _: &dyn ClientHost, event: &mut ScreenClosingEvent<'_>) {
-        if event.screen.id != "mod" {
+    fn screen_closing(&self, host: &dyn ClientHost, event: &mut ScreenClosingEvent<'_>) {
+        if event.screen.id != "mod" || host.mod_screen() != Some(ID) {
             return;
         }
         if let Ok(mut st) = self.state.try_lock() {
-            st.ui = Ui::Closed;
-            st.cancel_map_job();
-            #[cfg(feature = "switch-minimap")]
-            { st.terrain_saving = true; }
-            st.search.focus = false;
-            st.drag = None;
-            st.list_held = None;
-            st.stop_motion();
-            st.image = None;
+            st.close_view();
         }
     }
 
@@ -2174,6 +2181,26 @@ impl Hooks for Atlas {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(feature = "switch-minimap")]
+    fn closing_a_standalone_waypoint_editor_keeps_the_minimap_image() {
+        let mut st = super::State {
+            ui: super::Ui::Edit(super::bubble::Edit::new([1, 64, 3], 0, false)),
+            image: Some(super::mapview::Image {
+                full: false,
+                soft: false,
+                frame: super::render::Frame { x0: 0, z0: 0, step: 1, w: 64, h: 64 },
+                revision: 1,
+                look: super::mapview::Look::default(),
+                at: 1,
+            }),
+            ..super::State::default()
+        };
+        st.close_view();
+        assert!(matches!(st.ui, super::Ui::Closed));
+        assert!(st.image.is_some());
+        assert!(!st.terrain_saving);
+    }
     use super::*;
 
     #[test]

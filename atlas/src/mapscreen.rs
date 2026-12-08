@@ -13,6 +13,10 @@ use crate::{ID, KEY_MAP, KEY_WAYPOINT_LIST, Mode, SPRITE, State, UNSEEN_COLOR, U
 
 const PANEL_W: f32 = 140.0;
 const ROW_H: f32 = 12.0;
+#[cfg(feature = "switch-minimap")]
+const WAYPOINT_SEARCH_FIELD: u32 = 5;
+#[cfg(feature = "switch-minimap")]
+const SEED_FIELD: u32 = 6;
 
 /// What a click on the world map lands on.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -812,7 +816,10 @@ impl State {
         // A click anywhere else lets go of the search box (what it holds stays).
         self.search.focus = matches!(hit, Some(Hit::Search));
         match hit {
-            Some(Hit::Search) => {}
+            Some(Hit::Search) => {
+                #[cfg(feature = "switch-minimap")]
+                host.request_screen_keyboard(WAYPOINT_SEARCH_FIELD, &self.search.text);
+            }
             Some(Hit::SearchClear) => {
                 self.search.text.clear();
                 self.list_scroll = 0.0;
@@ -872,7 +879,13 @@ impl State {
                 }
             }
             Some(Hit::Set(index)) => self.explore.flip_set(index),
-            Some(Hit::Seed) => self.explore.begin_entry(),
+            Some(Hit::Seed) => {
+                self.explore.begin_entry();
+                #[cfg(feature = "switch-minimap")]
+                if let Some(entry) = &self.explore.entry {
+                    host.request_screen_keyboard(SEED_FIELD, entry);
+                }
+            }
             Some(Hit::RowDelete(id)) => {
                 if button == 0
                     && let Some(index) = self.find(id)
@@ -926,6 +939,23 @@ impl State {
                 self.ui = Ui::Edit(Edit::new([x, y, z], self.next_color, true));
             }
             None => {}
+        }
+    }
+
+    #[cfg(feature = "switch-minimap")]
+    pub(crate) fn replace_search_from_keyboard(&mut self, host: &dyn ClientHost) {
+        if self.search.focus && let Some(text) = host.take_screen_keyboard_text(WAYPOINT_SEARCH_FIELD) {
+            self.search.text.clear();
+            for c in text.chars() {
+                self.search.type_char(c);
+            }
+            self.list_scroll = 0.0;
+        }
+        if let Some(entry) = &mut self.explore.entry
+            && let Some(text) = host.take_screen_keyboard_text(SEED_FIELD)
+        {
+            *entry = text.chars().filter(|c| !c.is_control()).take(40).collect();
+            self.explore_key("enter");
         }
     }
 

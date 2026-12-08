@@ -246,8 +246,8 @@ impl Explore {
 
     /// Starts typing the seed, unless the server half gave it.
     pub fn begin_entry(&mut self) {
-        if !self.seed.is_some_and(|s| s.1) {
-            self.entry = Some(String::new());
+        if !self.seed.is_some_and(|s| s.1) && self.entry.is_none() {
+            self.entry = Some(self.typed.map(|seed| seed.to_string()).unwrap_or_default());
         }
     }
 

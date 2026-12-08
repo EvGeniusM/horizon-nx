@@ -153,6 +153,21 @@ impl Edit {
         }
     }
 
+    #[cfg(feature = "switch-minimap")]
+    fn replace_focused(&mut self, text: &str) {
+        if self.focus == 0 {
+            self.name.clear();
+            self.named = true;
+        } else {
+            self.xyz[self.focus - 1].clear();
+        }
+        self.fresh = false;
+        self.typed = true;
+        for c in text.chars() {
+            self.type_char(c);
+        }
+    }
+
     fn backspace(&mut self) {
         if self.focus == 0 {
             self.name.pop();
@@ -215,6 +230,13 @@ fn action(panel: [f32; 4], index: usize) -> [f32; 4] {
     [(panel[0] + 5.0 + col * (w + 2.0)).round(), panel[1] + ROW_ACTIONS + row * 13.0, w.floor(), 12.0]
 }
 
+#[cfg(feature = "switch-minimap")]
+fn edit_footer(panel: [f32; 4]) -> [[f32; 4]; 2] {
+    let [x, y, w, h] = panel;
+    let width = ((w - 12.0) / 2.0).floor();
+    [[x + 5.0, y + h - 17.0, width, 12.0], [x + 7.0 + width, y + h - 17.0, width, 12.0]]
+}
+
 /// A button of the bubble: lit while on, lighter under the cursor, its label in the middle.
 fn bubble_button(draw: &mut dyn DrawContext, r: [f32; 4], label: &str, lit: bool, hot: bool, color: u32) {
     draw.fill(r, if hot { 0xFF3A_2A7A } else if lit { 0xFF2A_2050 } else { 0xFF1C_1430 });
@@ -246,6 +268,8 @@ impl State {
     pub(crate) fn bubble(&self, edit: &Edit) -> Bubble {
         let [w, h] = self.gui;
         let (bw, bh) = if edit.target.is_some() { (W, EDIT_H) } else { (W, NEW_H) };
+        #[cfg(feature = "switch-minimap")]
+        let bh = bh + 17.0;
         let spot = match (edit.from_map, self.view) {
             (true, Some(view)) => self.screen_at(view, f64::from(edit.pos[0]) + 0.5, f64::from(edit.pos[2]) + 0.5),
             // In the world: the aimed block as the view shows it, else the crosshair.
@@ -355,6 +379,12 @@ impl State {
     }
 
     pub(crate) fn draw_edit(&mut self, host: &dyn ClientHost, draw: &mut dyn DrawContext, edit: &mut Edit, mouse: [f32; 2]) {
+        #[cfg(feature = "switch-minimap")]
+        if edit.picker.is_none()
+            && let Some(text) = host.take_screen_keyboard_text(edit.focus as u32)
+        {
+            edit.replace_focused(&text);
+        }
         let Bubble { panel: p, tip, below } = self.bubble(edit);
         let picking = edit.picker.is_some();
         let picker_rect = self.picker_rect(edit);
@@ -502,6 +532,11 @@ impl State {
                 tip_line = Some("Click: this icon   Type: search   Enter: the first found   Esc: close".to_string());
             }
         }
+        #[cfg(feature = "switch-minimap")]
+        for (rect, key) in edit_footer(p).into_iter().zip(["gui.done", "gui.cancel"]) {
+            let label = host.translate(key).unwrap_or_else(|| key.to_owned());
+            bubble_button(draw, rect, &label, false, inside(rect, mouse), 0xFFE0_E0E0);
+        }
         self.tip = tip_line;
     }
 
@@ -632,6 +667,10 @@ impl State {
                 }
                 let Ui::Edit(edit) = &self.ui else { return };
                 let Some(picker) = &edit.picker else { return };
+                #[cfg(feature = "switch-minimap")]
+                if picker.request_keyboard(host, rect, mouse) {
+                    return;
+                }
                 if let Some(id) = picker.click(mouse) {
                     self.choose_icon(host, id);
                 }
@@ -649,10 +688,19 @@ impl State {
             }
             return;
         }
+        #[cfg(feature = "switch-minimap")]
+        if _button == 0
+            && let Some(index) = edit_footer(panel).into_iter().position(|rect| inside(rect, mouse))
+        {
+            self.finish_edit(host, index == 0);
+            return;
+        }
         // A field takes the typing.
         let clicked = (0..4).find(|i| inside(if *i == 0 { field(panel) } else { coord_field(panel, i - 1) }, mouse));
         if let (Some(i), Ui::Edit(edit)) = (clicked, &mut self.ui) {
             edit.focus_on(i);
+            #[cfg(feature = "switch-minimap")]
+            host.request_screen_keyboard(i as u32, if i == 0 { &edit.name } else { &edit.xyz[i - 1] });
             return;
         }
         let picked = (0..COLORS.len()).find(|i| {
@@ -826,6 +874,21 @@ mod tests {
         assert_eq!(e.focus, 0, "Tab past Z is the name again");
         e.place([1, 2, 3]);
         assert_eq!(e.xyz, ["1", "2", "3"]);
+    }
+
+    #[test]
+    #[cfg(feature = "switch-minimap")]
+    fn keyboard_confirmation_replaces_only_the_focused_field() {
+        let mut edit = Edit::new([12, 72, 32], 0, false);
+        edit.focus_on(1);
+        edit.replace_focused("-128x");
+        assert_eq!(edit.xyz, ["-128", "72", "32"]);
+        edit.focus_on(0);
+        edit.replace_focused("Метка");
+        assert_eq!(edit.name, "Метка");
+        edit.replace_focused("");
+        assert_eq!(edit.name, "");
+        assert_eq!(edit.coords(), Some([-128, 72, 32]));
     }
 
     #[test]

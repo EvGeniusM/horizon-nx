@@ -735,6 +735,9 @@ pub struct Picker {
     held: Option<f32>,
 }
 
+#[cfg(feature = "switch-minimap")]
+const PICKER_SEARCH_FIELD: u32 = 4;
+
 impl Default for Picker {
     fn default() -> Self {
         Self::new("")
@@ -765,9 +768,9 @@ impl Picker {
         &self.query
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "switch-minimap"))]
     pub fn set_query(&mut self, query: &str) {
-        self.query = query.chars().take(40).collect();
+        self.query = query.chars().filter(|c| !c.is_control()).take(40).collect();
         self.stale = true;
         self.row = 0;
     }
@@ -778,6 +781,13 @@ impl Picker {
             self.stale = true;
             self.row = 0;
         }
+    }
+
+    #[cfg(feature = "switch-minimap")]
+    pub fn request_keyboard(&self, host: &dyn ClientHost, rect: [f32; 4], mouse: [f32; 2]) -> bool {
+        let [x, y, w, _] = rect;
+        crate::gfx::inside([x + 5.0, y + 5.0, w - 10.0, 14.0], mouse)
+            && host.request_screen_keyboard(PICKER_SEARCH_FIELD, &self.query)
     }
 
     /// A key (`key.keyboard.backspace`): Backspace edits the search, Page Up / Down and the
@@ -899,6 +909,10 @@ impl Picker {
     /// the top, the grid under it and the name of what the cursor is on at the bottom. Shapes
     /// are shown in colour `rgb`. About 150 x 120 or more reads well.
     pub fn draw(&mut self, draw: &mut dyn DrawContext, rect: [f32; 4], mouse: [f32; 2], host: &dyn ClientHost, rgb: u32) {
+        #[cfg(feature = "switch-minimap")]
+        if let Some(text) = host.take_screen_keyboard_text(PICKER_SEARCH_FIELD) {
+            self.set_query(&text);
+        }
         self.fill(host);
         if self.stale {
             self.shown = search(&self.choices, &self.query);
