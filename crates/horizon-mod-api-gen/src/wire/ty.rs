@@ -35,6 +35,17 @@ pub(crate) enum Ty {
     Handler(String, bool),
 }
 
+impl Ty {
+    pub(super) fn is_byte_slice(&self) -> bool {
+        matches!(self, Self::List(item, List::Slice) if **item == Self::Prim("u8"))
+    }
+
+    pub(super) fn is_byte_result(&self) -> bool {
+        matches!(self, Self::Result(value, _) if matches!(value.as_ref(),
+            Self::List(item, List::Vec) if **item == Self::Prim("u8")))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Str {
     Owned,

@@ -482,6 +482,9 @@ fn uncached_import_body(
             ty if lifetime_def(types, ty) => {
                 put.push_str(&snapshot(types, ty, &format!("p{i}")).unwrap());
             }
+            ty if ty.is_byte_slice() => put.push_str(&format!(
+                "<u8 as crate::wire::Wire>::put_list(p{i}, &mut w);"
+            )),
             Ty::Ref(..) | Ty::Str(Str::Borrowed) | Ty::List(_, List::Slice) => {
                 put.push_str(&format!("w.put(p{i});"))
             }
@@ -538,8 +541,13 @@ fn uncached_import_body(
     } else if m.ret == Ty::Unit {
         String::new()
     } else {
+        let take_method = if m.ret.is_byte_result() {
+            "take_byte_result"
+        } else {
+            "take"
+        };
         format!(
-            "let answer: {owned} = r.take().expect(\"the host answered with a value of the wrong type\"); {lent}"
+            "let answer: {owned} = r.{take_method}().expect(\"the host answered with a value of the wrong type\"); {lent}"
         )
     };
     format!(

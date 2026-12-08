@@ -1255,6 +1255,49 @@ mod fieldless_enum_goldens;
 #[cfg(test)]
 mod tests {
     #[test]
+    fn byte_lists_keep_the_legacy_wire_format_and_bounds() {
+        use super::{Put, Reader, Wire, WireError, Writer};
+
+        fn take_bytes<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], WireError> {
+            let len = reader.take_len(1)?;
+            reader.take_bytes(len)
+        }
+
+        for size in [0, 3, 65_536, 262_144] {
+            let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let mut legacy = Writer::new();
+            payload.as_slice().put_to(&mut legacy);
+            let mut bulk = Writer::new();
+            u8::put_list(&payload, &mut bulk);
+            bulk.put(&17_u32);
+            assert_eq!(legacy.bytes(), &bulk.bytes()[..size + 4]);
+
+            let mut reader = Reader::new(bulk.bytes());
+            assert_eq!(take_bytes(&mut reader).unwrap(), payload);
+            assert_eq!(reader.take::<u32>().unwrap(), 17);
+            assert!(reader.rest().is_empty());
+            assert_eq!(
+                Reader::new(legacy.bytes()).take::<Vec<u8>>().unwrap(),
+                payload
+            );
+
+            assert!(matches!(
+                take_bytes(&mut Reader::new(&legacy.bytes()[..legacy.bytes().len() - 1])),
+                Err(WireError::Length | WireError::Eof)
+            ));
+        }
+        assert!(matches!(
+            take_bytes(&mut Reader::new(&u32::MAX.to_le_bytes())),
+            Err(WireError::Length)
+        ));
+        let mut bounded = Writer::new();
+        bounded.limit(6);
+        u8::put_list(&[1, 2, 3], &mut bounded);
+        assert!(matches!(bounded.error(), Some(WireError::Length)));
+        assert!(bounded.bytes().is_empty());
+    }
+
+    #[test]
     fn derive_shapes_roundtrip_with_golden_bytes() {
         #[derive(horizon_mod_api_macros::Wire, Debug, PartialEq)]
         struct Named {
