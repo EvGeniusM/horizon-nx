@@ -439,7 +439,12 @@ impl Game<'_> {
                 | Screen::Stats
                 | Screen::Advancements
         ) || self.book.is_some()
+            || self.switch_mod_pointer_screen()
             || (self.screen == Screen::Options && self.ui.options.page() == Page::Packs)
+    }
+
+    pub(super) fn switch_mod_pointer_screen(&self) -> bool {
+        cfg!(target_os = "horizon") && self.mod_screen().is_some()
     }
 
     pub(super) fn pad_focus_mode(&self) -> bool {
@@ -2087,7 +2092,9 @@ impl Game<'_> {
     fn pad_open_keyboard(&mut self) {
         #[cfg(target_os = "horizon")]
         if gamepad::switch_keyboard(self.settings.controller.keyboard) {
-            self.pad_switch_keyboard();
+            if !self.ui.mod_text_keyboard.borrow().has_pending() {
+                self.pad_switch_keyboard();
+            }
             return;
         }
         // Without xdg-open (macOS, Windows), Horizon's keyboard instead.

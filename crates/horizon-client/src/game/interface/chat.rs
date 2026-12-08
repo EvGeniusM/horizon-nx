@@ -276,6 +276,8 @@ impl Default for SessionDispatcher {
 /// UI and command state that lives beside the game.
 #[derive(Default)]
 pub struct UiState {
+    #[cfg(target_os = "horizon")]
+    pub(super) mod_text_keyboard: std::cell::RefCell<super::mod_text_keyboard::ModTextKeyboard>,
     pub chat: Chat,
     pub chat_screen: Option<ChatScreen>,
     /// `ChatComponent.latestDraft`.

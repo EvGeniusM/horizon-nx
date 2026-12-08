@@ -844,6 +844,9 @@ impl Game<'_> {
             self.close_book();
             return Ok(());
         }
+        if self.switch_mod_pointer_screen() && self.screen_key_pressed(KeyCode::Escape, false) {
+            return Ok(());
+        }
         self.key_pressed(KeyCode::Escape, KeyCode::Escape)
     }
 

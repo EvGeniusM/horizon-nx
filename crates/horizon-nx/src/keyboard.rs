@@ -36,6 +36,7 @@ pub fn software_keyboard(initial: &str) -> Option<String> {
     // swkbdShow blocks the applet pump. Restore optional clocks before handing over focus;
     // the next outer pump, not the keyboard return, decides when to reapply them.
     if !crate::clocks::pause() {
+        log::warn!("Switch keyboard: could not restore clocks before opening the applet");
         return None;
     }
     let initial = CString::new(initial.replace('\0', "")).unwrap_or_default();
@@ -48,7 +49,9 @@ pub fn software_keyboard(initial: &str) -> Option<String> {
     // into the keyboard's work buffer. swkbdShow writes at most `text.len()` bytes, the NUL
     // included.
     let rc = unsafe {
-        if swkbdCreate(config, 0) != 0 {
+        let rc = swkbdCreate(config, 0);
+        if rc != 0 {
+            log::warn!("Switch keyboard: swkbdCreate failed with {rc:#x}");
             return None;
         }
         swkbdConfigMakePresetDefault(config);
@@ -59,6 +62,7 @@ pub fn software_keyboard(initial: &str) -> Option<String> {
         rc
     };
     if rc != 0 {
+        log::debug!("Switch keyboard: swkbdShow returned {rc:#x}");
         return None;
     }
     let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());

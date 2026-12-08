@@ -140,6 +140,10 @@ impl Game<'_> {
     /// What `set_screen` does once the hooks have answered: `screen` opens,
     /// and the mod `owner`'s own screen when one answered `ModScreen`.
     fn apply_screen(&mut self, screen: Screen, owner: Option<&str>) {
+        #[cfg(target_os = "horizon")]
+        if self.screen == Screen::Mod || screen == Screen::Mod {
+            *self.ui.mod_text_keyboard.get_mut() = Default::default();
+        }
         self.screen = screen;
         if let Some(owner) = owner {
             self.native_mod_screen = Some(owner.to_owned());

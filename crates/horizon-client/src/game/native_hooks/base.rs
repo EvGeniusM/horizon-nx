@@ -4681,6 +4681,36 @@ impl Game<'_> {
             .as_deref()
             .filter(|_| self.screen == Screen::Mod)
     }
+
+    pub(in crate::game) fn request_screen_keyboard(&self, _field: u32, _initial: &str) -> bool {
+        #[cfg(target_os = "horizon")]
+        {
+            let owner = mod_api::content::crash::current_native_mod();
+            if owner.is_some()
+                && self.mod_screen() == owner
+                && horizon_client::gamepad::switch_keyboard(self.settings.controller.keyboard)
+                && _initial.len() < 1024
+            {
+                return self
+                    .ui
+                    .mod_text_keyboard
+                    .borrow_mut()
+                    .request(_field, _initial);
+            }
+        }
+        false
+    }
+
+    pub(in crate::game) fn take_screen_keyboard_text(&self, _field: u32) -> Option<String> {
+        #[cfg(target_os = "horizon")]
+        {
+            let owner = mod_api::content::crash::current_native_mod();
+            if owner.is_some() && self.mod_screen() == owner {
+                return self.ui.mod_text_keyboard.borrow_mut().take(_field);
+            }
+        }
+        None
+    }
     /// The open menu's title (the block's name, or the one it was given),
     /// as plain text.
     pub(in crate::game) fn screen_title(&self) -> Option<String> {

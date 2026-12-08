@@ -9271,7 +9271,7 @@ impl Game<'_> {
         let mut mouse_post: Option<native_hooks::ScreenMousePost> = None;
         let result: Result<()> = (|| {
             if let WindowEvent::MouseInput { state, button, .. } = &event
-                && !self.pad_synthetic_input()
+                && (!self.pad_synthetic_input() || self.switch_mod_pointer_screen())
             {
                 self.track_drag_button(*button, *state == ElementState::Pressed);
             }
@@ -9304,9 +9304,9 @@ impl Game<'_> {
             // button, no sort, no drag. First in the event, so none of the
             // arms below (which hold the container hotkey and the sort and
             // header buttons too) see it. A click the pad or the keyboard's
-            // focus made up is not the mouse: it fires nothing.
+            // focus made up reaches mouse hooks on the Switch's mod screens.
             if let WindowEvent::MouseInput { state, button, .. } = &event
-                && !self.pad_synthetic_input()
+                && (!self.pad_synthetic_input() || self.switch_mod_pointer_screen())
                 && let Some(screen) = self.screen_view_now()
             {
                 let (button, modifiers) = (glfw_button(*button), glfw_modifiers(self.modifiers));
@@ -9484,7 +9484,7 @@ impl Game<'_> {
                     // playing, which the gate excludes. A wheel the pad or the
                     // keyboard's focus made up is not the mouse: it fires
                     // nothing.
-                    if !self.pad_synthetic_input()
+                    if (!self.pad_synthetic_input() || self.switch_mod_pointer_screen())
                         && let Some(screen) = self.screen_view_now()
                     {
                         let mut canceled = false;
