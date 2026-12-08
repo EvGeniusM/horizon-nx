@@ -52,10 +52,17 @@ fn saved_code(data: &Tag) -> Option<Vec<ModRecord>> {
 
 /// The code mods, then the content mods, a level.dat's root lists; `None` without either list.
 pub(super) fn saved(data: &Tag) -> Option<Vec<ModRecord>> {
-    let content = horizon_records(data).content_mods;
-    match (saved_code(data), content) {
+    let HorizonRecords {
+        content_mods,
+        block_namespaces,
+        ..
+    } = horizon_records(data);
+    match (saved_code(data), content_mods) {
         (None, None) => None,
-        (code, content) => Some(code.into_iter().chain(content).flatten().collect()),
+        (code, content) => Some(world_records(
+            code.into_iter().chain(content).flatten().collect(),
+            block_namespaces.as_deref().unwrap_or_default(),
+        )),
     }
 }
 
@@ -82,10 +89,14 @@ pub(super) fn list(mods: &[ModRecord]) -> Tag {
 /// of `fml` (left as it is while the loaded mods aren't known), and Horizon's records into its
 /// `horizon` compound.
 pub(super) fn write(data: &mut Tag) {
+    let namespaces = block_namespaces();
     if let Some(mods) = loaded() {
-        write_list(data, &mods);
+        write_list(
+            data,
+            &world_records(mods, namespaces.as_deref().unwrap_or_default()),
+        );
     }
-    write_horizon(data);
+    write_horizon(data, namespaces.as_deref());
 }
 
 /// `write` with the list given.
@@ -243,13 +254,20 @@ pub fn horizon_records(root: &Tag) -> HorizonRecords {
 /// content mods and block namespaces once startup said them (left as they are before), and this
 /// build's commit (removed when the build does not know it, so the marker never names an
 /// earlier build than the last one to save).
-fn write_horizon(root: &mut Tag) {
-    write_with(
-        root,
-        content_mods().as_deref(),
-        block_namespaces().as_deref(),
-        build_commit(),
-    );
+fn write_horizon(root: &mut Tag, namespaces: Option<&[String]>) {
+    let content = content_mods().map(|mods| world_records(mods, namespaces.unwrap_or_default()));
+    write_with(root, content.as_deref(), namespaces, build_commit());
+}
+
+fn world_records(records: Vec<ModRecord>, _namespaces: &[String]) -> Vec<ModRecord> {
+    #[cfg(target_os = "horizon")]
+    {
+        let mut records = records;
+        records.retain(|record| !switch_client_utility(record, _namespaces));
+        records
+    }
+    #[cfg(not(target_os = "horizon"))]
+    records
 }
 
 /// `write` with what it records given.
@@ -325,9 +343,40 @@ pub struct MissingMod {
 /// now, by id. A mod whose version changed is no loss here (`mod_mismatch` still hears it); nor is
 /// a world saved before these records, for what it does not record.
 pub fn missing(root: &Tag, loaded: &Loaded) -> Vec<MissingMod> {
+    #[cfg(target_os = "horizon")]
+    return missing_switch_m(root, loaded);
+    #[cfg(not(target_os = "horizon"))]
+    missing_ignoring(root, loaded, |_, _| false)
+}
+
+#[cfg(any(test, target_os = "horizon"))]
+fn missing_switch_m(root: &Tag, loaded: &Loaded) -> Vec<MissingMod> {
+    missing_ignoring(root, loaded, switch_client_utility)
+}
+
+/// These released Switch M packages can carry UI assets, but add no world data.
+/// Older M builds wrote them as both code and content mods. Restrict migration to the
+/// versions we know, and keep the warning if a saved block namespace points at the mod.
+#[cfg(any(test, target_os = "horizon"))]
+fn switch_client_utility(record: &ModRecord, namespaces: &[String]) -> bool {
+    matches!(
+        (record.id.as_str(), record.version.as_str()),
+        ("coords_hud", "3.0.0")
+            | ("zoom", "3.0.3")
+            | ("world_atlas", "0.4.1")
+            | ("appleskin_hzn", "0.2.3")
+    ) && !namespaces.contains(&record.id)
+}
+
+fn missing_ignoring(
+    root: &Tag,
+    loaded: &Loaded,
+    ignore: impl Fn(&ModRecord, &[String]) -> bool,
+) -> Vec<MissingMod> {
     let saved_code = saved_code(root).unwrap_or_default();
     let saved = horizon_records(root);
     let saved_content = saved.content_mods.unwrap_or_default();
+    let namespaces = saved.block_namespaces.as_deref().unwrap_or_default();
     let mut missing: Vec<MissingMod> = Vec::new();
     // The entry for `id`, added with `version` when there is none yet.
     fn entry<'m>(missing: &'m mut Vec<MissingMod>, id: &str, version: &str) -> &'m mut MissingMod {
@@ -347,12 +396,12 @@ pub fn missing(root: &Tag, loaded: &Loaded) -> Vec<MissingMod> {
         &mut missing[index]
     }
     for record in &saved_code {
-        if record.id != "minecraft" && !loaded.has_mod(&record.id) {
+        if record.id != "minecraft" && !loaded.has_mod(&record.id) && !ignore(record, namespaces) {
             entry(&mut missing, &record.id, &record.version).code = true;
         }
     }
     for record in &saved_content {
-        if record.id != "minecraft" && !loaded.has_mod(&record.id) {
+        if record.id != "minecraft" && !loaded.has_mod(&record.id) && !ignore(record, namespaces) {
             entry(&mut missing, &record.id, &record.version).content = true;
         }
     }
