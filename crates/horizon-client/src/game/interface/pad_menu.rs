@@ -2138,6 +2138,15 @@ impl Game<'_> {
     /// not the sleeper's chat (closing it would make the player leave bed).
     #[cfg(target_os = "horizon")]
     fn pad_switch_keyboard(&mut self) {
+        if self.screen == Screen::Options
+            && !self.dialog_open()
+            && self
+                .ui
+                .options
+                .edit_radial_name_with_keyboard(horizon_nx::software_keyboard)
+        {
+            return;
+        }
         let chat = self.screen == Screen::Chat && self.title.is_none() && !self.dialog_open();
         let current = self.pad_field_text();
         let Some(text) = horizon_nx::software_keyboard(current.as_deref().unwrap_or_default())

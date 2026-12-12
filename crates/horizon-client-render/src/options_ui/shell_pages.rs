@@ -216,6 +216,20 @@ impl OptionsUi {
             .as_ref()
             .is_some_and(|n| n.typing())
     }
+    /// A whole-line keyboard handles the focused wheel name even when cancelled.
+    pub fn edit_radial_name_with_keyboard(
+        &mut self,
+        keyboard: impl FnOnce(&str) -> Option<String>,
+    ) -> bool {
+        if self.page() != Page::ControllerRadialName || !self.typing() {
+            return false;
+        }
+        let Some(entry) = self.radial.screen.naming.as_mut() else {
+            return false;
+        };
+        entry.edit_with_keyboard(keyboard);
+        true
+    }
     /// Text typed into a radial page's name.
     pub(super) fn type_radial_name(&mut self, text: &str) {
         if let Some(entry) = &mut self.radial.screen.naming {

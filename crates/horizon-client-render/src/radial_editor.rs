@@ -451,6 +451,13 @@ impl NameEntry {
         self.field.focused
     }
 
+    pub(crate) fn edit_with_keyboard(&mut self, keyboard: impl FnOnce(&str) -> Option<String>) {
+        if let Some(text) = keyboard(&self.field.value) {
+            self.field.select_all();
+            self.field.insert_text(&text);
+        }
+    }
+
     pub(crate) fn type_text(&mut self, text: &str) {
         if self.field.focused {
             self.field.insert_text(text);
@@ -713,6 +720,28 @@ mod tests {
         assert_eq!(
             s.controller.radial.page(0).name,
             PageName::Custom("Mine!".to_owned())
+        );
+    }
+
+    #[test]
+    fn wheel_keyboard_edits_the_whole_draft_and_cancel_keeps_it() {
+        let mut pages = Pages::default();
+        let mut entry = NameEntry::new(0, "New wheel");
+        let mut seed = String::new();
+        entry.edit_with_keyboard(|current| {
+            seed = current.to_owned();
+            Some("Map Functions".to_owned())
+        });
+        assert_eq!(entry.field.value, "Map Functions");
+        assert_eq!(seed, "New wheel");
+        entry.edit_with_keyboard(|current| {
+            assert_eq!(current, "Map Functions");
+            None
+        });
+        assert!(entry.apply(&mut pages));
+        assert_eq!(
+            pages.page(0).name,
+            PageName::Custom("Map Functions".to_owned())
         );
     }
 
