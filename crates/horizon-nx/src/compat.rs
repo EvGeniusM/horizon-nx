@@ -665,6 +665,7 @@ pub mod horizon_stubs {
     }
 
     pub(super) static THREADS_CREATED: AtomicU32 = AtomicU32::new(0);
+    pub(crate) static EXIT_THREADS: crate::shutdown::Threads = crate::shutdown::Threads::new();
 
     unsafe extern "C" {
         /// libnx's own `threadCreate`; `--wrap=threadCreate` gives it this name.
@@ -677,12 +678,15 @@ pub mod horizon_stubs {
             prio: c_int,
             cpuid: c_int,
         ) -> u32;
+        fn __real_threadClose(t: *mut c_void) -> u32;
         fn malloc(size: usize) -> *mut c_void;
         fn free(ptr: *mut c_void);
     }
 
     /// `MAKERESULT(Module_Libnx, LibnxError_OutOfMemory)`, which libnx itself returns.
     const LIBNX_OUT_OF_MEMORY: u32 = 345 | (2 << 9);
+    /// `MAKERESULT(Module_Libnx, LibnxError_NotInitialized)`: shutdown closed admission.
+    const LIBNX_NOT_INITIALIZED: u32 = 345 | (8 << 9);
 
     /// Every thread is created by libnx's `threadCreate`, Rust's included: `std::thread::spawn`
     /// -> `pthread_create` (newlib) -> `__syscall_thread_create` (libnx) -> `threadCreate`.
@@ -699,6 +703,11 @@ pub mod horizon_stubs {
         prio: c_int,
         cpuid: c_int,
     ) -> u32 {
+        // Reserve before any native creation: shutdown must also see creators that have not
+        // published a handle yet. Once sealed, return a real spawn failure to the caller.
+        let Some(reservation) = EXIT_THREADS.admit() else {
+            return LIBNX_NOT_INITIALIZED;
+        };
         // The creator's frame record: C between here and std (pthread_create) keeps x29 as it was.
         let fp: u64;
         unsafe { asm!("mov {}, x29", out(reg) fp, options(nomem, nostack, preserves_flags)) };
@@ -711,6 +720,7 @@ pub mod horizon_stubs {
         let number = THREADS_CREATED.fetch_add(1, Ordering::Relaxed) + 1;
         if start.is_null() {
             log_thread_created(number, stack_sz, prio, cpuid, LIBNX_OUT_OF_MEMORY, None, &creator[..creator_len]);
+            EXIT_THREADS.creation_failed(reservation);
             return LIBNX_OUT_OF_MEMORY;
         }
         let policy = super::thread_core_policy();
@@ -743,6 +753,7 @@ pub mod horizon_stubs {
             // `Thread.handle` is the first field of libnx's `Thread` (switch/kernel/thread.h).
             let placed = if rc == 0 {
                 let handle = t.cast::<u32>().read();
+                EXIT_THREADS.created(reservation, handle);
                 crate::profiler::register_thread(handle, number);
                 let rc = match placement {
                     Some((ideal, mask)) if policy_rc == 0 => {
@@ -757,9 +768,29 @@ pub mod horizon_stubs {
             log_thread_created(number, stack_sz, prio, create_core, rc, placed.as_ref(), &creator[..creator_len]);
             if rc != 0 {
                 free(start.cast());
+                EXIT_THREADS.creation_failed(reservation);
             }
             rc
         }
+    }
+
+    /// Keep a thread accounted for until libnx has successfully unmapped its stack and closed
+    /// its handle. In particular, returning from `entry` does not finish pthread/TLS cleanup.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __wrap_threadClose(t: *mut c_void) -> u32 {
+        // libnx only checks tls_array, which threadExit clears immediately before svcExitThread.
+        // Require the kernel's termination signal too; a premature close is never a proof of
+        // quiescence (including a never-started native thread, which conservatively forces AM).
+        let handle = unsafe { t.cast::<u32>().read() };
+        let mut index = 0;
+        let exited = unsafe { svcWaitSynchronization(&mut index, &handle, 1, 0) } == 0;
+        let rc = unsafe { __real_threadClose(t) };
+        if rc == 0 && exited {
+            EXIT_THREADS.closed(handle);
+        } else {
+            EXIT_THREADS.close_failed();
+        }
+        rc
     }
 
     /// First code on every new thread. libnx's `_EntryWrap` calls it after setting `tls_tp`.

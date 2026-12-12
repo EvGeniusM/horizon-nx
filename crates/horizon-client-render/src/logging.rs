@@ -312,11 +312,26 @@ impl Writer {
                 }
             }
         }
+        if let Some(latest) = &mut self.file {
+            let _ = latest.file.flush();
+        }
     }
 }
 
+enum Output {
+    Running {
+        out: mpsc::Sender<Out>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    },
+    /// Startup failed: preserve the existing stderr-only diagnostic path.
+    Unavailable,
+    /// Shutdown has closed admission: neither the file nor stderr may be touched again.
+    Stopped,
+}
+
 struct Logger {
-    out: mpsc::Sender<Out>,
+    out: Mutex<Output>,
+    shutdown_lock: Mutex<()>,
     /// The last lines, kept here (not on the writer) so a crash report has them at once.
     recent: Mutex<VecDeque<String>>,
     /// What the main thread is called in the log: "Render thread", or "Server thread" for the
@@ -520,7 +535,14 @@ impl log::Log for Logger {
     /// Waits (a second at most) until every line logged before is in the file.
     fn flush(&self) {
         let (done, wait) = mpsc::sync_channel(1);
-        if self.out.send(Out::Flush(done)).is_ok() {
+        let sent = {
+            let output = self.out.lock().unwrap_or_else(|e| e.into_inner());
+            match &*output {
+                Output::Running { out, .. } => out.send(Out::Flush(done)).is_ok(),
+                _ => false,
+            }
+        };
+        if sent {
             let _ = wait.recv_timeout(std::time::Duration::from_secs(1));
         }
     }
@@ -532,6 +554,12 @@ impl Logger {
     }
 
     fn send(&self, thread: &str, level: log::Level, message: &str, stderr: Option<String>) {
+        // Timestamp conversion can consult platform timezone state too: close admission before
+        // formatting, not only before sending the eventual file-write message.
+        let output = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*output, Output::Stopped) {
+            return;
+        }
         let now = Local::now();
         // As log4j writes a multi-line message: the pattern once, the rest as it is.
         let lines: Vec<String> = message
@@ -559,14 +587,36 @@ impl Logger {
             lines,
             stderr,
         };
+        let sent = match &*output {
+            Output::Running { out, .. } => out.send(msg),
+            Output::Unavailable => Err(mpsc::SendError(msg)),
+            Output::Stopped => return,
+        };
         if let Err(mpsc::SendError(Out::Write {
             stderr: Some(message),
             ..
-        })) = self.out.send(msg)
+        })) = sent
         {
             // No writer (it could not start): the terminal still gets Horizon's messages.
             eprintln!("{message}");
         }
+    }
+
+    fn shutdown(&self) -> std::thread::Result<()> {
+        // Serialize callers through the join, but release the producer lock first: a writer's
+        // panic hook can itself log/flush and must observe Stopped rather than deadlock with us.
+        let _shutdown = self.shutdown_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let stopped = {
+            let mut output = self.out.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *output, Output::Stopped)
+        };
+        if let Output::Running { out, worker } = stopped {
+            drop(out);
+            if let Some(worker) = worker {
+                return worker.join();
+            }
+        }
+        Ok(())
     }
 }
 
@@ -598,14 +648,19 @@ pub fn init(home: &Path, main_thread: &'static str) {
             dir,
             date: Local::now().date_naive(),
         };
-        if let Err(e) = std::thread::Builder::new()
+        let output = match std::thread::Builder::new()
             .name("Log writer".into())
             .spawn(move || writer.run(receive))
         {
-            eprintln!("Horizon: could not start the log writer: {e}");
-        }
+            Ok(worker) => Output::Running { out, worker: Some(worker) },
+            Err(e) => {
+                eprintln!("Horizon: could not start the log writer: {e}");
+                Output::Unavailable
+            }
+        };
         Logger {
-            out,
+            out: Mutex::new(output),
+            shutdown_lock: Mutex::new(()),
             recent: Mutex::new(VecDeque::new()),
             main_thread,
             floods: Mutex::new(Floods::default()),
@@ -655,6 +710,14 @@ pub fn recent_lines() -> Vec<String> {
 pub fn flush() {
     if let Some(logger) = LOGGER.get() {
         log::Log::flush(logger);
+    }
+}
+
+/// Closes log admission, drains accepted records and joins the writer before filesystem
+/// teardown. Unlike `flush`, no writer or late stderr fallback can outlive this call.
+pub fn shutdown() {
+    if let Some(logger) = LOGGER.get() {
+        logger.shutdown().expect("log writer panicked");
     }
 }
 
@@ -752,7 +815,8 @@ mod tests {
         };
         let handle = std::thread::spawn(move || writer.run(receive));
         let logger = Logger {
-            out,
+            out: Mutex::new(Output::Running { out, worker: Some(handle) }),
+            shutdown_lock: Mutex::new(()),
             recent: Mutex::new(VecDeque::new()),
             main_thread: "Render thread",
             floods: Mutex::new(Floods::default()),
@@ -773,8 +837,7 @@ mod tests {
             );
         }
         logger.flush();
-        drop(logger);
-        handle.join().unwrap();
+        logger.shutdown().unwrap();
         let text = fs::read_to_string(dir.join("latest.log")).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         assert!(
@@ -792,7 +855,8 @@ mod tests {
         use log::Log;
         let (out, receive) = mpsc::channel();
         let logger = Logger {
-            out,
+            out: Mutex::new(Output::Running { out, worker: None }),
+            shutdown_lock: Mutex::new(()),
             recent: Mutex::new(VecDeque::new()),
             main_thread: "Render thread",
             floods: Mutex::new(Floods::default()),
@@ -820,6 +884,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn shutdown_drains_and_joins_before_dependencies_can_be_released() {
+        let dir = std::env::temp_dir().join(format!("horizon-log-shutdown-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (out, receive) = mpsc::channel();
+        let writer = Writer {
+            file: Some(open_latest(&dir).unwrap().unwrap()),
+            dir: dir.clone(),
+            date: Local::now().date_naive(),
+        };
+        let (drained, wait_drained) = mpsc::channel();
+        let (release, wait_release) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            writer.run(receive);
+            drained.send(()).unwrap();
+            // The queue and files are closed, but native thread cleanup is still in flight.
+            wait_release.recv().unwrap();
+        });
+        let logger = Logger {
+            out: Mutex::new(Output::Running { out, worker: Some(worker) }),
+            shutdown_lock: Mutex::new(()),
+            recent: Mutex::new(VecDeque::new()),
+            main_thread: "Render thread",
+            floods: Mutex::new(Floods::default()),
+        };
+        logger.write("test", log::Level::Info, "accepted before shutdown");
+        std::thread::scope(|scope| {
+            let (finished, wait_finished) = mpsc::channel();
+            let logger = &logger;
+            scope.spawn(move || {
+                logger.shutdown().unwrap();
+                finished.send(()).unwrap();
+            });
+            wait_drained.recv().unwrap();
+            assert!(matches!(wait_finished.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            // A writer's panic hook may log while shutdown is joining it. This must neither
+            // deadlock on the producer lock nor reopen the now-closed file/stderr path.
+            logger.write("test", log::Level::Error, "refused during join");
+            assert!(fs::read_to_string(dir.join("latest.log")).unwrap().contains("accepted before shutdown"));
+            release.send(()).unwrap();
+            wait_finished.recv().unwrap();
+        });
+        logger.write("test", log::Level::Info, "refused after shutdown");
+        logger.shutdown().unwrap();
+        let text = fs::read_to_string(dir.join("latest.log")).unwrap();
+        assert!(!text.contains("refused after shutdown"));
+        assert!(!text.contains("refused during join"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -46,6 +46,20 @@ replaces the folder from its `crates/wgpu_deko3d`, and the folder's `README.md` 
 came from. Change the backend in bevy-horizon and copy it again rather than editing the copy.
 Licenses of everything a deko3d build links: [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md#wgpu_deko3d).
 
+## Shutdown and return to the launcher
+
+Startup/resource-loading owners cancel and join abandoned work, and the renderer logger drains
+and joins its writer before normal application exit. The native runtime then closes admission
+for new threads and allows detached workers a short grace period to finish. A returned worker
+closure is not sufficient: its native thread must have terminated and its stack/handle closed.
+
+If any native lifetime remains, or its accounting is uncertain, Horizon invokes libnx's
+whole-application AM exit protocol **before** release hooks or filesystem teardown. This can
+return to HOME rather than the launcher that started Horizon. Returning to the homebrew loader
+or relaunching another NRO is allowed only after workers are closed and the heap is safe to reuse.
+Selecting an eventual AM-exit flag alone is insufficient: libnx's normal exit sequence would
+still unmount filesystems before reaching `appletExit`.
+
 ## What differs on deko3d
 
 - **One driver per NRO.** `deko3d` (on `horizon-game`, `horizon-client` and `horizon-nx`) can't be

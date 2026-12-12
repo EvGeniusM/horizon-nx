@@ -16,7 +16,7 @@ if [ "$#" -gt 1 ]; then
 fi
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-HORIZON_SWITCH_VERSION=0.3.5M
+HORIZON_SWITCH_VERSION=0.3.6M
 HX_NACP_VERSION=$HORIZON_SWITCH_VERSION
 HX_FEATURES=audio,controllers,horizon-extras,switch-mods,nx-allocator-cache
 export HORIZON_SWITCH_VERSION HX_NACP_VERSION HX_FEATURES

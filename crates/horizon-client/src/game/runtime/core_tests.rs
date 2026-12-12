@@ -885,10 +885,10 @@ fn world_rest_poll_does_not_wait_for_a_blocked_worker() {
     let (release, wait) = std::sync::mpsc::channel();
     let loader = WorldRestLoader {
         progress: Progress::new(),
-        handle: std::thread::spawn(move || {
+        handle: Some(std::thread::spawn(move || {
             wait.recv().unwrap();
             Ok(())
-        }),
+        })),
     };
     assert!(!loader.ready().unwrap());
     release.send(()).unwrap();
@@ -900,10 +900,10 @@ fn world_rest_poll_waits_for_a_slow_worker() {
     let (release, wait) = std::sync::mpsc::channel();
     let loader = WorldRestLoader {
         progress: Progress::new(),
-        handle: std::thread::spawn(move || {
+        handle: Some(std::thread::spawn(move || {
             wait.recv().unwrap();
             Ok(())
-        }),
+        })),
     };
     // However long it takes, a worker still loading is not an error.
     assert!(!loader.ready().unwrap());
@@ -918,7 +918,7 @@ fn world_rest_poll_waits_for_a_slow_worker() {
 fn world_rest_worker_failure_reaches_the_client() {
     let loader = WorldRestLoader {
         progress: Progress::new(),
-        handle: std::thread::spawn(|| Err("missing world table".to_owned())),
+        handle: Some(std::thread::spawn(|| Err("missing world table".to_owned()))),
     };
     assert_eq!(
         loader.finish().unwrap_err().to_string(),
@@ -930,12 +930,54 @@ fn world_rest_worker_failure_reaches_the_client() {
 fn world_rest_worker_panic_reaches_the_client() {
     let loader = WorldRestLoader {
         progress: Progress::new(),
-        handle: std::thread::spawn(|| panic!("broken loader")),
+        handle: Some(std::thread::spawn(|| panic!("broken loader"))),
     };
     assert_eq!(
         loader.finish().unwrap_err().to_string(),
         "world resource loader panicked"
     );
+}
+
+#[test]
+fn dropping_world_rest_cancels_and_joins_its_scoped_readers() {
+    let progress = Progress::new();
+    let worker_progress = progress.clone();
+    let (active, wait_active) = std::sync::mpsc::channel();
+    let (cancelled, wait_cancelled) = std::sync::mpsc::channel();
+    let (release, wait_release) = std::sync::mpsc::channel();
+    let (reader_closed, wait_reader_closed) = std::sync::mpsc::channel();
+    let loader = WorldRestLoader {
+        progress,
+        handle: Some(std::thread::spawn(move || {
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    active.send(()).unwrap();
+                    // Model a fog-table read already using the filesystem at cancellation.
+                    while worker_progress.check().is_ok() {
+                        std::thread::yield_now();
+                    }
+                    cancelled.send(()).unwrap();
+                    wait_release.recv().unwrap();
+                    reader_closed.send(()).unwrap();
+                });
+            });
+            Ok(())
+        })),
+    };
+    wait_active.recv().unwrap();
+    std::thread::scope(|scope| {
+        let (stopped, wait_stopped) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            drop(loader);
+            stopped.send(()).unwrap();
+        });
+        wait_cancelled.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(wait_stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        release.send(()).unwrap();
+        wait_stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The owner cannot return (and permit service teardown) before its scoped reader.
+        wait_reader_closed.try_recv().unwrap();
+    });
 }
 
 /// An integrated server thread shares the loaded resources with the client.

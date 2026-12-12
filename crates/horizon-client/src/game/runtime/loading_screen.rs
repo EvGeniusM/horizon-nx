@@ -63,6 +63,8 @@ pub(super) struct Loading {
     pub(super) pack_error: Option<String>,
     pub(super) started: Instant,
     pub(super) panorama_rotation: horizon_client::gfx::panorama::Rotation,
+    pub(super) limiter: horizon_client::window::FramerateLimiter,
+    pub(super) frame_clock: horizon_client::window::SystemClock,
     pub(super) progress: Progress,
     pub(super) receiver: Receiver<LoaderMsg>,
     pub(super) loaded: Option<std::result::Result<Loaded, String>>,
@@ -78,9 +80,49 @@ pub(super) struct Loading {
     pub(super) menu: startup_menu::StartupMenu,
     pub(super) error: Option<Box<dyn std::error::Error>>,
 }
+
+impl Drop for Loading {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // Abandoned startup, including quitting the title before Done arrives. Join the
+            // producer first, then drop every queued Loaded bundle (which joins its tail).
+            self.progress.cancel();
+            if let Err(payload) = handle.join() {
+                log::error!(
+                    "Horizon: resource loader panicked during shutdown: {}",
+                    startup_menu::panic_text(payload.as_ref())
+                );
+            }
+            self.loaded.take();
+            while self.receiver.try_recv().is_ok() {}
+        }
+    }
+}
 /// How long the handoff waits for the first title frame before building the
 /// world renderer anyway (a hidden window may never be asked to redraw).
 pub(super) const TITLE_FRAME_WAIT: Duration = Duration::from_secs(1);
+
+/// The title/loading renderer exists before Game and must enforce its own frame limit.
+fn pace_startup_frame(
+    settings: &Settings,
+    limiter: &mut horizon_client::window::FramerateLimiter,
+    clock: &mut impl horizon_client::window::LimiterClock,
+    focused: bool,
+    handheld: bool,
+) {
+    let limit = settings
+        .horizon
+        .battery_limit(settings.max_fps as i32, false, focused, handheld);
+    match settings.horizon.pacing {
+        horizon_client::graphics::Pacing::Precise => {
+            horizon_client::window::end_frame(limiter, limit, clock);
+        }
+        horizon_client::graphics::Pacing::Efficient => {
+            horizon_client::window::end_frame_on_grid(limiter, limit, clock);
+        }
+    }
+}
+
 impl Loading {
     /// The world renderer is built on the main thread, so building it before
     /// the title is on the screen holds the title back by that build. Wait for
@@ -102,7 +144,7 @@ impl Loading {
                     && loaded
                         .rest_loader
                         .as_ref()
-                        .is_none_or(|loader| loader.handle.is_finished())
+                        .is_none_or(WorldRestLoader::is_finished)
             }
             Some(Ok(_)) => self.ready_for_handoff(),
             None => false,
@@ -349,9 +391,43 @@ impl Loading {
                 self.started.elapsed().as_millis()
             );
         }
+        if !self.options.as_ref().is_some_and(|options| options.frames.is_some()) {
+            #[cfg(target_os = "horizon")]
+            let handheld = self.settings.horizon.battery == horizon_client::graphics::BatteryMode::Auto
+                && horizon_nx::clocks::handheld();
+            #[cfg(not(target_os = "horizon"))]
+            let handheld = false;
+            let focused = self.window.as_ref().is_none_or(|window| window.has_focus());
+            match self.settings.horizon.pacing {
+                horizon_client::graphics::Pacing::Precise => pace_startup_frame(
+                    &self.settings,
+                    &mut self.limiter,
+                    &mut self.frame_clock,
+                    focused,
+                    handheld,
+                ),
+                horizon_client::graphics::Pacing::Efficient => {
+                    let mut clock = horizon_client::window::SleepingClock(self.frame_clock);
+                    pace_startup_frame(
+                        &self.settings,
+                        &mut self.limiter,
+                        &mut clock,
+                        focused,
+                        handheld,
+                    );
+                }
+            }
+        }
         presented
     }
     pub(super) fn finish(&mut self, mut loaded: Loaded) -> Result<Option<split::Split<'static>>> {
+        // Done is published just before the producer returns. Transfer only after joining
+        // it, so dropping the old Loading screen cannot cancel the handed-off generation.
+        if let Some(handle) = self.handle.take() {
+            handle.join().map_err(|payload| {
+                format!("resource loader panicked: {}", startup_menu::panic_text(payload.as_ref()))
+            })?;
+        }
         let handoff_at = Instant::now();
         #[cfg(target_os = "horizon")]
         let local_entry = matches!(&self.menu.pending, Some(PendingWorldEntry::Local { .. }));
@@ -389,7 +465,7 @@ impl Loading {
                     loaded
                         .rest_loader
                         .as_ref()
-                        .is_none_or(|loader| loader.handle.is_finished()),
+                        .is_none_or(WorldRestLoader::is_finished),
                 );
                 horizon_nx::loading_world();
                 present_handoff(renderer, "horizon.loading.renderer")?;
@@ -697,4 +773,53 @@ pub(super) fn unclean_start_recovery(settings: &mut Settings) -> bool {
         settings.file.fullscreen_resolution = None;
     }
     unclean
+}
+
+#[cfg(test)]
+mod startup_battery_tests {
+    use super::*;
+    use horizon_client::{
+        graphics::{BatteryMode, Pacing},
+        window::{FramerateLimiter, LimiterClock},
+    };
+
+    #[derive(Default)]
+    struct Clock(i64);
+    impl LimiterClock for Clock {
+        fn nanos(&mut self) -> i64 {
+            self.0
+        }
+        fn park(&mut self, nanos: i64) {
+            self.0 += nanos;
+        }
+        fn spin(&mut self) {
+            self.0 += 1_000;
+        }
+    }
+
+    #[test]
+    fn startup_battery_pacing_follows_mode_and_docking_without_raising_lower_limits() {
+        let mut settings = Settings::default();
+        for pacing in [Pacing::Precise, Pacing::Efficient] {
+            settings.horizon.pacing = pacing;
+            for (mode, handheld, max_fps, expected_ns) in [
+                (BatteryMode::Off, true, 120, 8_333_333),
+                (BatteryMode::On, false, 120, 33_333_333),
+                (BatteryMode::Auto, true, 120, 33_333_333),
+                (BatteryMode::Auto, false, 120, 8_333_333),
+                (BatteryMode::Auto, true, 20, 50_000_000),
+            ] {
+                settings.horizon.battery = mode;
+                settings.max_fps = max_fps;
+                let mut limiter = FramerateLimiter::new(0);
+                let mut clock = Clock::default();
+                pace_startup_frame(&settings, &mut limiter, &mut clock, true, handheld);
+                assert!(
+                    (expected_ns..expected_ns + 1_001).contains(&clock.0),
+                    "{pacing:?} {mode:?} handheld={handheld}: waited {} ns, expected {expected_ns}",
+                    clock.0,
+                );
+            }
+        }
+    }
 }

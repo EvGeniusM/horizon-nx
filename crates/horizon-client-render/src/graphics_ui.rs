@@ -7,8 +7,8 @@
 use crate::{
     gfx::EffectiveOutput,
     graphics::{
-        EntityCullingMode, FarDetail, FrameGeneration, GpuCullingMode, GraphicsApi, HdrLook,
-        HdrMode, HdrSetup as Setup, LeafCullingMode, Overlay, Pacing, ParallelTickMode,
+        BatteryMode, EntityCullingMode, FarDetail, FrameGeneration, GpuCullingMode, GraphicsApi,
+        HdrLook, HdrMode, HdrSetup as Setup, LeafCullingMode, Overlay, Pacing, ParallelTickMode,
         ParticleCullingMode, PresentMode, Preset, Upscaling,
     },
     graphics_style::Cost,
@@ -537,7 +537,7 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                     vec![h(
                         H::BatteryMode,
                         None,
-                        "60 FPS cap (30 in menus or unfocused), half the workers: less power.",
+                        "60 FPS (30 in menus or unfocused); half the automatic workers at next start.",
                     )],
                 ),
                 #[cfg(target_os = "horizon")]
@@ -771,6 +771,13 @@ fn description(
         }
         (Item::Horizon(H::GpuCulling), _) if s.horizon.gpu_culling == GpuCullingMode::Auto => {
             "Auto: tries it where your CPU limits the frame, keeps it if frames get faster."
+        }
+        (Item::Horizon(H::BatteryMode), _) if s.horizon.battery == BatteryMode::Auto => {
+            if cfg!(target_os = "horizon") {
+                "Auto: On handheld, Off docked. Cap changes live; workers at next start."
+            } else {
+                "Auto: Off without a docking signal. Choose On to save power."
+            }
         }
         (Item::Horizon(H::EntityCulling), _) => match s.horizon.entity_culling {
             EntityCullingMode::Off => "No entity occlusion culling.",
@@ -1023,7 +1030,7 @@ impl H {
                     HdrLook::Vanilla => lang::get_or("horizon.hdr.look.vanilla", "Vanilla"),
                 }),
             ),
-            H::BatteryMode => labelled("Battery Mode", on_off(g.battery)),
+            H::BatteryMode => labelled("Battery Mode", g.battery.label()),
             #[cfg(target_os = "horizon")]
             H::SwitchCpu | H::SwitchGpu | H::SwitchMemory => {
                 let (key, caption) = self.switch_clock().unwrap();
@@ -1179,7 +1186,7 @@ impl H {
                 }
             }
             H::HdrLook => g.hdr_look = step(&HdrLook::ALL, g.hdr_look, back),
-            H::BatteryMode => g.battery = !g.battery,
+            H::BatteryMode => g.battery = step(&BatteryMode::ALL, g.battery, back),
             H::ShadowCache => g.shadow_cache = !g.shadow_cache,
             H::GraphicsApi => {
                 g.api = step(GraphicsApi::choices(), g.api, back);
@@ -1330,7 +1337,6 @@ impl Item {
             Item::Horizon(H::AnimatedTextures) => g.animated_textures,
             Item::Horizon(H::DynamicResolution) => g.dynamic_resolution,
             Item::Horizon(H::DitherCutoutMips) => g.dither_cutout_mips,
-            Item::Horizon(H::BatteryMode) => g.battery,
             #[cfg(target_os = "horizon")]
             Item::Horizon(h @ (H::SwitchCpu | H::SwitchGpu | H::SwitchMemory)) => {
                 s.file.bool(h.switch_clock().unwrap().0)
@@ -2474,6 +2480,43 @@ mod tests {
         assert!(!shown(upscaling, &s));
         s.horizon.taa = true;
         assert!(shown(upscaling, &s));
+    }
+
+    #[test]
+    fn battery_mode_cycles_both_ways_from_the_performance_row() {
+        let mut s = Settings::default();
+        let item = Item::Horizon(H::BatteryMode);
+        let mut ui = ui();
+        let r = row(&mut ui, &s, item);
+        let at = (r[0] + 4.0, r[1] + 4.0);
+        assert_eq!(ui.current_page(&s, SIZE), Some(Page::Performance));
+        assert_eq!(item.switch(&s), None);
+        assert!(item.steps(&s));
+        assert_eq!(item.label(&s, &NONE).plain(), "Battery Mode: Off");
+        s.horizon.preset = Preset::Balanced;
+        for (mode, label) in [
+            (BatteryMode::On, "On"),
+            (BatteryMode::Auto, "Auto"),
+            (BatteryMode::Off, "Off"),
+        ] {
+            assert_eq!(press(&mut ui, &mut s, at), [CLICK, CHANGED]);
+            assert_eq!(s.horizon.battery, mode);
+            assert_eq!(
+                item.label(&s, &NONE).plain(),
+                format!("Battery Mode: {label}")
+            );
+            assert_eq!(s.horizon.preset, Preset::Balanced);
+        }
+        assert_eq!(press_shift(&mut ui, &mut s, at, true), [CLICK, CHANGED]);
+        assert_eq!(s.horizon.battery, BatteryMode::Auto);
+        let text = description(item, &s, &NONE, "fallback");
+        assert_ne!(text, "fallback");
+        assert!(text.len() < 80);
+        focus_on(&mut ui, item);
+        assert_eq!(key(&mut ui, &mut s, K::ArrowLeft), [CLICK, CHANGED]);
+        assert_eq!(s.horizon.battery, BatteryMode::On);
+        assert_eq!(key(&mut ui, &mut s, K::ArrowRight), [CLICK, CHANGED]);
+        assert_eq!(s.horizon.battery, BatteryMode::Auto);
     }
 
     #[test]

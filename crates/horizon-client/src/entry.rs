@@ -258,6 +258,7 @@ pub fn start<G>(
             eprintln!("Press Enter to close.");
             let _ = std::io::stdin().read_line(&mut String::new());
         }
+        logging::shutdown();
         std::process::exit(if usage {
             game::exit_code::USAGE
         } else {
@@ -265,7 +266,7 @@ pub fn start<G>(
         });
     }
     horizon_hooks::engine::shutdown();
-    logging::flush();
+    logging::shutdown();
     // `/restart`: the world is saved; the supervisor reads this code as "start the game again".
     if game::exit_code::restart_requested() {
         std::process::exit(game::exit_code::RESTART);

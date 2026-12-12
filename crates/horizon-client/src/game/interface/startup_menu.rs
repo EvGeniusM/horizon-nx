@@ -409,7 +409,7 @@ impl StartupMenu {
 }
 
 /// A panic's message: its `&str` or `String` payload.
-fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+pub(super) fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
     payload
         .downcast_ref::<&str>()
         .copied()
@@ -2300,6 +2300,8 @@ mod tests {
             pack_error: None,
             started: Instant::now(),
             panorama_rotation: Default::default(),
+            limiter: horizon_client::window::FramerateLimiter::new(0),
+            frame_clock: Default::default(),
             progress: Progress::new(),
             receiver,
             loaded: None,
@@ -2311,6 +2313,34 @@ mod tests {
             menu: StartupMenu::default(),
             error: None,
         }
+    }
+
+    #[test]
+    fn dropping_loading_cancels_and_joins_the_unpublished_generation() {
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        let mut loading = loading(receiver);
+        let progress = loading.progress.clone();
+        let (cancelled, wait_cancelled) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let (stopped, wait_stopped) = std::sync::mpsc::channel();
+        loading.handle = Some(std::thread::spawn(move || {
+            while progress.check().is_ok() {
+                std::thread::yield_now();
+            }
+            cancelled.send(()).unwrap();
+            wait_release.recv().unwrap();
+            stopped.send(()).unwrap();
+        }));
+        // Loading owns platform window state and must be dropped on this thread. A helper
+        // observes cancellation and releases the simulated read without a timing-based sleep.
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                wait_cancelled.recv_timeout(Duration::from_secs(5)).unwrap();
+                release.send(()).unwrap();
+            });
+            drop(loading);
+            wait_stopped.try_recv().unwrap();
+        });
     }
 
     #[test]

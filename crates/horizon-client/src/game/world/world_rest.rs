@@ -15,6 +15,7 @@ pub(super) fn load_world_rest(
     // renderer or animate tables (client-side display ticks).
     draws: bool,
 ) -> Result<WorldRest> {
+    progress.check()?;
     let root = resource_root.prepared();
     let facts = resources.facts();
     let biomes = resources.biomes();
@@ -37,6 +38,7 @@ pub(super) fn load_world_rest(
         files: &files,
     };
     progress.set(6);
+    progress.check()?;
     // Independent tables load together, within the worker budget the settings
     // allow. Only the recipes and the stations read another table: the items.
     let load_items = || -> Result<_> {
@@ -280,6 +282,9 @@ pub(super) fn load_world_rest(
             }),
         )
     };
+    // The scope has joined all children even on cancellation; none can keep reading while
+    // its generation (or the application's filesystem services) is released.
+    progress.check()?;
     let (items, recipes, stations) = items?;
     let (animate, fog) = animate?;
     let (mob_types, mob_data) = mobs?;

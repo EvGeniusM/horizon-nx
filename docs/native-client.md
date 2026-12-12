@@ -110,6 +110,22 @@ game restores settings it owns when it loses focus or exits. Higher
 clocks can increase battery drain and heat; keep them off for stock-clock
 comparisons.
 
+### Battery Mode
+
+**Video Settings → Performance → Battery Mode** offers **Off**, **On** and **Auto**.
+Off remains the default. On limits a focused world to 60 FPS and menus or an unfocused window
+to 30 FPS; it never raises a lower frame limit chosen elsewhere.
+This also applies to the launch/loading screen and the title menu before world resources finish loading.
+
+On Switch, Auto applies those limits in handheld mode, including on Switch Lite, and removes
+Battery Mode's limit when docked. Docking and undocking take effect on the next frame without
+changing the saved Auto choice. Manual On and Off ignore docking. Other platforms have no Switch
+docking signal, so Auto behaves as Off there.
+
+Worker-pool sizing still applies at the next launch, not when docking or changing this setting;
+explicit worker counts remain unchanged. Existing `batteryMode:true` and `batteryMode:false`
+settings retain manual On and Off respectively; new files write `on`, `off` or `auto`.
+
 ### Test a local skin without signing in
 
 Put a recognizable Java skin PNG on the SD card. For example, if the NRO is in

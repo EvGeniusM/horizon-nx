@@ -3,8 +3,8 @@
 //! needs, ported from bevy-horizon's `bevy_horizon` crate with the Bevy parts removed.
 //!
 //! Linking this crate is what makes an NRO work: its `#[no_mangle]` `userAppInit`/`userAppExit`,
-//! `__wrap_threadCreate`/`__wrap_fchmod`/`__wrap_rename`/`__wrap_rmdir` (the target spec's
-//! `--wrap=` pre-link args), `getrandom`/`_getentropy_r`/`sysconf`/`_init`/`_fini` and exception
+//! `__wrap_threadCreate`/`__wrap_threadClose`/`__wrap_fchmod`/`__wrap_rename`/`__wrap_rmdir`
+//! (the executable's `--wrap=` link args), `getrandom`/`_getentropy_r`/`sysconf`/`_init`/`_fini` and exception
 //! handlers come from `compat`, and its `build.rs` adds the devkitA64 link-search paths and
 //! `-lnx -lsysbase -lc -lm -lgcc` that nothing else in the Horizon graph emits.
 //!
@@ -53,6 +53,8 @@ mod motion;
 mod sd_names;
 #[cfg(any(all(test, unix), target_os = "horizon"))]
 mod replace;
+#[cfg(any(test, target_os = "horizon"))]
+mod shutdown;
 
 pub use compat::{
     ThreadCorePolicy, set_thread_core_policy, set_thread_logging, thread_core_policy,
@@ -66,9 +68,10 @@ pub use keyboard::software_keyboard;
 pub use lifecycle::relaunch_on_exit;
 #[cfg(target_os = "horizon")]
 pub use main_stack::run_on_main_stack;
+pub use lifecycle::register_release_hook;
+#[cfg(target_os = "horizon")]
 pub use lifecycle::{
-    flush_logs, init_horizon_services, process_applet_messages, register_release_hook,
-    suspend_until_out_of_background,
+    flush_logs, init_horizon_services, process_applet_messages, suspend_until_out_of_background,
 };
 #[cfg(target_os = "horizon")]
 pub use motion::{Motion, MotionSensor};

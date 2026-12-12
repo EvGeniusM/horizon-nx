@@ -148,6 +148,13 @@ fn configuration(mode: i32) -> String {
     }
 }
 
+/// Whether libnx currently reports handheld operation mode. Its applet message pump
+/// refreshes this on docking transitions; clock/performance overrides do not affect it.
+pub fn handheld() -> bool {
+    // SAFETY: libnx initializes its applet state before main; this is a plain getter.
+    unsafe { appletGetOperationMode() == OPERATION_HANDHELD }
+}
+
 /// Request the three independent Switch video preferences. The next applet pump applies them.
 pub fn set_preferences(cpu: bool, gpu: bool, memory: bool) {
     let selected = (u8::from(cpu) * CPU) | (u8::from(gpu) * GPU) | (u8::from(memory) * RAM);

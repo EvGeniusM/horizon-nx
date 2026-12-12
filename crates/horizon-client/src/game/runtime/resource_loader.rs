@@ -225,7 +225,7 @@ pub(super) enum PendingWorldEntry {
 
 pub(super) struct WorldRestLoader {
     pub(super) progress: Progress,
-    pub(super) handle: JoinHandle<std::result::Result<(), String>>,
+    pub(super) handle: Option<JoinHandle<std::result::Result<(), String>>>,
 }
 
 impl WorldRestLoader {
@@ -233,14 +233,38 @@ impl WorldRestLoader {
         // No time limit: the title stays usable while this loads, and a slow
         // disk or a debug build can take minutes. A failure ends the thread
         // and is reported by `finish`.
-        Ok(self.handle.is_finished())
+        Ok(self.is_finished())
     }
 
-    pub(super) fn finish(self) -> Result<()> {
+    pub(super) fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    pub(super) fn finish(mut self) -> Result<()> {
         self.handle
+            .take()
+            .expect("world resource loader handle")
             .join()
             .map_err(|_| "world resource loader panicked")?
             .map_err(Into::into)
+    }
+}
+
+impl Drop for WorldRestLoader {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // Scoped table workers belong to this outer worker. Cancelling and joining the
+            // owner also joins every child, including animation/fog reads still in flight.
+            self.progress.cancel();
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => log::warn!("Horizon: stopped world resource loader: {error}"),
+                Err(payload) => log::error!(
+                    "Horizon: world resource loader panicked during shutdown: {}",
+                    startup_menu::panic_text(payload.as_ref())
+                ),
+            }
+        }
     }
 }
 
@@ -269,6 +293,7 @@ pub(super) fn run_loading(
     pack_error: Option<String>,
     started: Instant,
 ) -> Result<()> {
+    let menu = startup_menu::StartupMenu::new(&options, pack_error.as_deref())?;
     let progress = Progress::new();
     let (receiver, loader) = startup_menu::spawn_loader(
         &options,
@@ -278,7 +303,6 @@ pub(super) fn run_loading(
         started,
         &progress,
     )?;
-    let menu = startup_menu::StartupMenu::new(&options, pack_error.as_deref())?;
     let loading = Loading {
         window: None,
         renderer: None,
@@ -292,6 +316,8 @@ pub(super) fn run_loading(
         pack_error,
         started,
         panorama_rotation: Default::default(),
+        limiter: horizon_client::window::FramerateLimiter::new(0),
+        frame_clock: Default::default(),
         progress,
         receiver,
         loaded: None,
@@ -319,8 +345,8 @@ pub(super) fn run_loading(
                 return Err(e);
             }
         }
-        App::Loading(loading) => {
-            if let Some(e) = loading.error {
+        App::Loading(mut loading) => {
+            if let Some(e) = loading.error.take() {
                 return Err(e);
             }
         }

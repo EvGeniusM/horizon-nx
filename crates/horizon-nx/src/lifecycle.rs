@@ -23,9 +23,12 @@ mod ffi {
         pub fn nvExit();
         /// libnx's `Service` for the nvdrv session (`nv.c`), zeroed while nvdrv is closed.
         pub fn nvGetServiceSession() -> *const Service;
-        /// libnx `applet.c`: when 1, `appletExit` (run by `__appExit` after `userAppExit`) has AM
-        /// end the process, as libnx always does for an NSO. An application asks with
-        /// `ISelfController::Exit`, a library applet with `ExitProcessAndReturn`.
+        pub fn appletExit();
+        /// libnx's final exit callback, installed by appletExit's first AM-exit phase.
+        pub fn envGetExitFuncPtr() -> unsafe extern "C" fn(i32) -> !;
+        pub fn diagAbortWithResult(result: u32) -> !;
+        pub fn svcSleepThread(nanos: i64);
+        pub fn threadGetCurHandle() -> u32;
         pub static mut __nx_applet_exit_mode: u32;
         /// libnx `env.h`: whether the homebrew loader takes an NRO to start after this one, and
         /// setting it (copied into the loader's buffers, as hbmenu does for the NRO picked in it).
@@ -201,49 +204,48 @@ pub fn relaunch_on_exit(path: &str) -> bool {
     unsafe { ffi::envHasNextLoad() && ffi::envSetNextLoad(path.as_ptr(), argv.as_ptr()) == 0 }
 }
 
-/// Undoes `init_horizon_services` and checks that the homebrew loader can read the next NRO into
-/// the malloc heap. Called from libnx's `userAppExit` hook (`compat.rs`), which runs whenever
-/// the NRO ends itself: `main` returning, `std::process::exit`, or an abort. Closing the app
-/// from HOME doesn't run it: without `appletLockExit`, the system ends the whole process.
+/// Releases services only after native thread admission is sealed and every admitted thread
+/// has been joined/closed. Called first by libnx's `__appExit`, before its filesystem teardown.
+/// A Rust closure returning is not sufficient: pthread and TLS destructors can still do I/O.
 ///
-/// The homebrew loader reuses the heap for the next NRO. sphaira's loader reads the whole heap
-/// in one `fsFileRead`, and the kernel rejects that read with 2001-0106 if any page of it is
-/// still locked: by a service's transfer memory until the service is closed (`socketExit`,
-/// `nvExit`), or by a thread's stack until the thread is joined or, if detached, closed. Bevy's
-/// global task pools never join theirs, so this stops them first (`stop_task_pools`), and it
-/// closes detached threads once they exit (`close_detached_threads`), bevy_horizon's log writer
-/// among them (`stop_log_writer`).
-///
-/// Runs once and allocates nothing: an abort in here would come back through `userAppExit`.
-///
-/// If heap pages are still locked at the end, returning to the loader would crash it, so it
-/// sets libnx's `__nx_applet_exit_mode` instead: AM then ends the whole process and the Switch
-/// goes back to HOME, as it does when any game exits.
+/// Owners stop/join ordinary resource and renderer-log workers before main returns. Detached
+/// or otherwise unfinished workers get a short grace period. If any remain, exit the whole
+/// application through libnx's AM protocol *now*, with their dependencies still intact; merely
+/// setting the eventual applet-exit flag would let __appExit unmount filesystems under them.
+/// The loader/relaunch path is retained only when all workers and heap mappings are gone.
 #[cfg(target_os = "horizon")]
 pub(crate) fn release_horizon_services() {
     use crate::logging::{sync_log, write_log, write_log_line};
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
-    static RELEASED: AtomicBool = AtomicBool::new(false);
-    if RELEASED.swap(true, Ordering::SeqCst) {
-        return;
+    static RELEASE_THREAD: AtomicU32 = AtomicU32::new(0);
+    let current = unsafe { ffi::threadGetCurHandle() };
+    if let Err(owner) = RELEASE_THREAD.compare_exchange(0, current, Ordering::SeqCst, Ordering::SeqCst) {
+        if owner == current {
+            // A recursive abort cannot return into __appExit's service teardown.
+            exit_application();
+        }
+        // The first exiting thread owns service/AM operations; a second must not race them.
+        wait_for_application_exit();
     }
-
+    crate::compat::horizon_stubs::EXIT_THREADS.seal();
     let clocks_restored = crate::clocks::on_exit();
     crate::boost::on_exit();
-    write_log(b"[Exit] userAppExit: main has returned; releasing services before the loader takes the heap back\n");
-    // From here on every log line is written before the next step runs. The writer's stack is
-    // closed with the other detached threads' below.
+    write_log(b"[Exit] userAppExit: thread admission closed; draining workers before releasing services\n");
     crate::logging::stop_log_writer();
-    if !clocks_restored {
-        // Let AM tear down the application and choose the HOME profile, rather than
-        // handing the loader another title or changing focus mode with a restore still owed.
-        unsafe { ffi::__nx_applet_exit_mode = 1 };
-        write_log(b"[Exit] clock restore incomplete; exiting through AM instead\n");
+    let running = close_detached_threads();
+    if running != 0 || !crate::compat::horizon_stubs::EXIT_THREADS.quiescent() {
+        write_log(b"[Exit] workers or native creation/close operations remain; exiting through AM before release hooks or filesystem teardown\n");
+        sync_log();
+        exit_application();
     }
-    // The loader runs in this process until the next NRO's libnx sets the mode again.
-    if clocks_restored && NO_SUSPEND_SET.swap(false, Ordering::SeqCst) {
+    if !clocks_restored {
+        write_log(b"[Exit] clock restore incomplete; exiting through AM with services intact\n");
+        sync_log();
+        exit_application();
+    }
+    if NO_SUSPEND_SET.swap(false, Ordering::SeqCst) {
         let rc = unsafe { ffi::appletSetFocusHandlingMode(focus::MODE_SUSPEND_HOME_SLEEP) };
         write_log_line(format_args!(
             "[Exit] focus handling back to SuspendHomeSleep: {}",
@@ -252,23 +254,9 @@ pub(crate) fn release_horizon_services() {
     }
     let blocked = crate::memory::check_heap_for_exit("before releasing services");
     run_release_hooks();
-    let running = close_detached_threads();
-    // `socketExit` frees libnx's socket fd table, and libnx's `bsdExit` is not safe against a
-    // concurrent socket call: run 10 crashed when the game's detached Heartbeat thread, still
-    // inside an HTTPS ping, reached `close` after the table was gone - a data abort at far=0x18
-    // in newlib's `_close_r` (nro+0x1aa4fb0: `ldr x2, [table, fd]; ldr x3, [x2, #0x18]` with a
-    // NULL entry), under `ureq::Response::do_from_stream`'s drop. The pinger can block for
-    // minutes, so waiting it out is not an option. With any thread still running, leave the
-    // sockets open instead: their transfer memory keeps 2.2 MiB of the heap locked, the heap
-    // check below fails, and the exit goes through AM, which ends the process and lets the
-    // system reclaim everything - as for any game.
-    if running == 0 && SOCKETS_UP.swap(false, Ordering::SeqCst) {
+    if SOCKETS_UP.swap(false, Ordering::SeqCst) {
         unsafe { ffi::socketExit() };
-        write_log(b"[Exit] socketExit: done; the socket sessions and our handle to their transfer memory are closed\n");
-    } else if SOCKETS_UP.load(Ordering::SeqCst) {
-        write_log_line(format_args!(
-            "[Exit] socketExit: skipped, {running} detached thread(s) may still be inside a socket call; the sockets stay open and the exit goes through AM\n"
-        ));
+        write_log(b"[Exit] socketExit: done; all admitted workers were closed first\n");
     }
     if ROMFS_MOUNTED.swap(false, Ordering::SeqCst) {
         unsafe { ffi::romfsUnmount(c"romfs".as_ptr()) };
@@ -295,15 +283,50 @@ pub(crate) fn release_horizon_services() {
             write_log(b"[Exit] PASS: nothing in the heap is locked, so the loader can read the next NRO into it\n");
         }
         Some(_) => {
-            // SAFETY: only this thread runs now, and libnx reads the flag later on it, in appletExit.
-            unsafe { ffi::__nx_applet_exit_mode = 1 };
-            write_log(b"[Exit] WARN: heap pages are still locked, so the loader would crash reading the next NRO (2001-0106); exiting through AM to HOME instead\n");
+            write_log(b"[Exit] WARN: heap pages are still locked; exiting through AM now instead of returning an unsafe heap to the loader\n");
+            sync_log();
+            exit_application();
         }
         None => {
-            write_log(b"[Exit] heap check failed: svcQueryMemory returned an error; returning to the loader\n");
+            write_log(b"[Exit] heap safety is unknown; exiting through AM instead of returning to the loader\n");
+            sync_log();
+            exit_application();
         }
     }
     sync_log();
+}
+
+/// libnx v4.12 applet.c has a two-phase exit: the first appletExit installs
+/// _appletExitProcess in env and retains AM; that callback reinitializes applet, sends
+/// ISelfController::Exit (application) or ExitProcessAndReturn (library applet), then waits
+/// for HOS to terminate us. Invoke the callback before __appExit can touch fs/hid/sm.
+#[cfg(target_os = "horizon")]
+fn exit_application() -> ! {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static EXIT_STARTED: AtomicBool = AtomicBool::new(false);
+    if !EXIT_STARTED.swap(true, Ordering::SeqCst) {
+        unsafe {
+            let previous = ffi::envGetExitFuncPtr();
+            ffi::__nx_applet_exit_mode = 1;
+            ffi::appletExit();
+            let exit = ffi::envGetExitFuncPtr();
+            if exit as usize != previous as usize {
+                exit(0);
+            }
+            // Unsupported applet context or an unexpected libnx reference count: do not call
+            // the unchanged loader callback with live workers, or fall through to teardown.
+            ffi::diagAbortWithResult(345 | (11 << 9)); // LibnxError_BadInput
+        }
+    }
+    wait_for_application_exit();
+}
+
+#[cfg(target_os = "horizon")]
+fn wait_for_application_exit() -> ! {
+    // Another exit owns AM. Keep dependencies intact until its handshake ends the process.
+    loop {
+        unsafe { ffi::svcSleepThread(86_400_000_000_000) };
+    }
 }
 
 /// Closes nvdrv if something left it open, unless the GPU driver still uses it.
@@ -333,9 +356,7 @@ fn release_nvdrv() {
             write_log(b"[Exit] nvExit: done\n");
         }
         mapped => {
-            // SAFETY: only this thread runs bevy_horizon's exit, and libnx reads the flag later on
-            // it, in appletExit.
-            unsafe { ffi::__nx_applet_exit_mode = 1 };
+            // Do not continue into libnx's filesystem teardown with a live GPU driver.
             match mapped {
                 Some((blocks, bytes)) => write_log_line(format_args!(
                     "[Exit] nvdrv: still open, and {blocks} heap blocks ({:.2} MiB) are still held for the GPU, so the GPU driver never shut down; skipping nvExit, which can wait forever in this state, and exiting through AM to HOME",
@@ -345,6 +366,8 @@ fn release_nvdrv() {
                     write_log(b"[Exit] nvdrv: still open, and svcQueryMemory failed, so whether the GPU driver still holds heap pages is unknown; skipping nvExit, which could wait forever, and exiting through AM to HOME\n");
                 }
             }
+            crate::logging::sync_log();
+            exit_application();
         }
     }
 }

@@ -136,6 +136,55 @@ impl Preset {
     }
 }
 
+/// Power saving chosen by the player. Auto needs a confirmed handheld operation mode;
+/// platforms without a docking signal leave it off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BatteryMode {
+    #[default]
+    Off,
+    On,
+    Auto,
+}
+impl BatteryMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::On, Self::Auto];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::On => "On",
+            Self::Auto => "Auto",
+        }
+    }
+
+    fn parse(value: &str, previous: Self) -> Self {
+        match value {
+            // Saved booleans remain manual choices, never Auto.
+            "false" | "off" => Self::Off,
+            "true" | "on" => Self::On,
+            "auto" => Self::Auto,
+            _ => previous,
+        }
+    }
+
+    /// `handheld` is the current platform operation mode, not the startup mode or
+    /// performance/clock mode. Pass false when the platform has no docking signal.
+    pub fn enabled(self, handheld: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::On => true,
+            Self::Auto => handheld,
+        }
+    }
+}
+
 /// Entity occlusion strategy. The synchronous mode preserves the original
 /// same-frame CPU test; asynchronous results only hide a mesh when their
 /// camera, bounds and occluder evidence still match.
@@ -954,9 +1003,10 @@ pub struct Graphics {
     /// or behind other windows, and half the automatic size of the pools the
     /// client starts — chunk building, the tick's helpers, chunk decoding, saves,
     /// network and chunk encoding — which they take at the next start; the frame
-    /// cap applies at once. Off by default; it changes when frames are drawn and
-    /// how many threads run, never what they show or the ticks.
-    pub battery: bool,
+    /// cap applies at once, including Auto's handheld/docked transitions. Off by
+    /// default; it changes when frames are drawn and how many threads run, never
+    /// what they show or the ticks.
+    pub battery: BatteryMode,
     /// Reuse the shader pack's last shadow map when sun, view, scene revision and
     /// pack uniforms still match. Off by default: vanilla loaders redraw every frame
     /// (or every `shadowInterval`), and a hit with a stale key shows old shadows.
@@ -1035,7 +1085,7 @@ impl Default for Graphics {
             hdr_look: HdrLook::Horizon,
             hdr_failed_start: None,
             safe_start: None,
-            battery: false,
+            battery: BatteryMode::Off,
             shadow_cache: false,
             api: GraphicsApi::Auto,
             watchdog_api: None,
@@ -1233,7 +1283,7 @@ impl Graphics {
                 "hdrColorBoost" => g.hdr_color_boost = number(g.hdr_color_boost).min(100),
                 "hdrFailedStart" => g.hdr_failed_start = Some(value.to_owned()),
                 "safeStart" => g.safe_start = Some(value.to_owned()),
-                "batteryMode" => g.battery = flag(g.battery),
+                "batteryMode" => g.battery = BatteryMode::parse(value, g.battery),
                 "shadowCache" => g.shadow_cache = flag(g.shadow_cache),
                 "batchTranslucent" => g.translucent_batching = flag(g.translucent_batching),
                 "graphicsApi" => g.api = GraphicsApi::from_name(value).unwrap_or_default(),
@@ -1324,7 +1374,7 @@ impl Graphics {
             self.hdr_ui_nits,
             self.hdr_color_boost,
             self.hdr_look.name(),
-            bool_text(self.battery),
+            self.battery.name(),
             bool_text(self.shadow_cache),
             self.api.name(),
             self.shader_pack,
@@ -1412,7 +1462,12 @@ impl Graphics {
         // raises its server thread). Leaving two idled a core of a 4-thread
         // laptop while a world loaded: a teleport there took ~15% longer. On Apple
         // silicon only the performance cores count (horizon_threads::default_workers).
-        horizon_threads::sizing::for_pool_with(self.battery, horizon_threads::sizing::Pool::Jobs)
+        // Only desktop reaches this point, and it has no handheld/docked signal:
+        // Auto stays off. The Switch's play worker count above is fixed either way.
+        horizon_threads::sizing::for_pool_with(
+            self.battery.enabled(false),
+            horizon_threads::sizing::Pool::Jobs,
+        )
     }
     /// Worker threads while a world loads (`horizon_threads::jobs::set_loading`): the
     /// automatic count without Battery Mode's halving, or the player's own count if it
@@ -1425,9 +1480,10 @@ impl Graphics {
         ))
     }
     /// The frame cap battery mode adds: 60 in a world, 30 in menus without a
-    /// world or while another window has focus.
-    pub fn battery_limit(&self, limit: i32, in_world: bool, focused: bool) -> i32 {
-        if !self.battery {
+    /// world or while another window has focus. The caller supplies the current
+    /// handheld operation mode so docking changes take effect on the next frame.
+    pub fn battery_limit(&self, limit: i32, in_world: bool, focused: bool, handheld: bool) -> i32 {
+        if !self.battery.enabled(handheld) {
             limit
         } else if in_world && focused {
             limit.min(60)
@@ -1750,7 +1806,7 @@ mod tests {
                 "Vulkan 10de:2684 NVIDIA GeForce RTX 4090; NVIDIA; 581.57".into(),
             ),
             safe_start: Some("Dx12 10de:25a9 NVIDIA GeForce RTX 2050; ; 32.0.16.2124".into()),
-            battery: true,
+            battery: BatteryMode::On,
             shadow_cache: true,
             api: GraphicsApi::Dx12,
             watchdog_api: Some(GraphicsApi::OpenGl),
@@ -2140,12 +2196,81 @@ mod tests {
     #[test]
     fn battery_mode_only_lowers_the_frame_cap() {
         let mut g = Graphics::default();
-        assert_eq!(g.battery_limit(260, true, true), 260);
-        g.battery = true;
-        assert_eq!(g.battery_limit(260, true, true), 60);
-        assert_eq!(g.battery_limit(30, true, true), 30);
-        assert_eq!(g.battery_limit(260, false, true), 30);
-        assert_eq!(g.battery_limit(260, true, false), 30);
-        assert_eq!(g.battery_limit(10, true, false), 10);
+        for handheld in [false, true] {
+            assert_eq!(g.battery_limit(260, true, true, handheld), 260);
+            g.battery = BatteryMode::On;
+            assert_eq!(g.battery_limit(260, true, true, handheld), 60);
+            assert_eq!(g.battery_limit(30, true, true, handheld), 30);
+            assert_eq!(g.battery_limit(260, false, true, handheld), 30);
+            assert_eq!(g.battery_limit(260, true, false, handheld), 30);
+            assert_eq!(g.battery_limit(10, true, false, handheld), 10);
+            g.battery = BatteryMode::Off;
+        }
+    }
+
+    #[test]
+    fn battery_mode_migrates_saved_bools_and_round_trips_every_choice() {
+        assert_eq!(Graphics::default().battery, BatteryMode::Off);
+        for (text, mode) in [
+            ("", BatteryMode::Off),
+            ("batteryMode:false\n", BatteryMode::Off),
+            ("batteryMode:true\n", BatteryMode::On),
+            ("batteryMode:invalid\n", BatteryMode::Off),
+            ("batteryMode:true\nbatteryMode:invalid\n", BatteryMode::On),
+        ] {
+            assert_eq!(Graphics::parse(text).battery, mode, "{text:?}");
+        }
+        for mode in BatteryMode::ALL {
+            let g = Graphics {
+                battery: mode,
+                ..Graphics::default()
+            };
+            let text = g.serialize();
+            assert!(text.contains(&format!("batteryMode:{}\n", mode.name())));
+            assert_eq!(Graphics::parse(&text).battery, mode);
+        }
+    }
+
+    #[test]
+    fn battery_mode_auto_follows_live_docking_without_changing_the_saved_choice() {
+        let g = Graphics {
+            battery: BatteryMode::Auto,
+            ..Graphics::default()
+        };
+        let saved = g.serialize();
+        // Handheld -> docked -> handheld, in a world, in menus and unfocused.
+        for handheld in [true, false, true] {
+            assert_eq!(g.battery.enabled(handheld), handheld);
+            assert_eq!(
+                g.battery_limit(260, true, true, handheld),
+                if handheld { 60 } else { 260 }
+            );
+            assert_eq!(
+                g.battery_limit(260, false, true, handheld),
+                if handheld { 30 } else { 260 }
+            );
+            assert_eq!(
+                g.battery_limit(260, true, false, handheld),
+                if handheld { 30 } else { 260 }
+            );
+            assert_eq!(g.battery_limit(20, true, true, handheld), 20);
+            assert_eq!(g.battery_limit(20, false, false, handheld), 20);
+            assert_eq!(g.serialize(), saved);
+        }
+    }
+
+    #[test]
+    fn battery_mode_auto_preserves_desktop_automatic_worker_counts() {
+        let mut g = Graphics::default();
+        let workers = g.worker_threads();
+        let loading = g.loading_worker_threads();
+        g.battery = BatteryMode::Auto;
+        assert_eq!(g.worker_threads(), workers);
+        assert_eq!(g.loading_worker_threads(), loading);
+        g.workers = 3;
+        for mode in BatteryMode::ALL {
+            g.battery = mode;
+            assert_eq!(g.worker_threads(), 3);
+        }
     }
 }
