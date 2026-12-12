@@ -74,6 +74,25 @@ def stage(profile, nro, packages, resources):
         dict(release=release, nro=digest, mods=MODS), indent=2) + "\n")
 
 
+def game_log(profile):
+    return profile / "sdcard/switch/horizon/log.txt"
+
+
+def reports(profile):
+    folder = profile / "sdcard/Horizon/crash-reports"
+    return {path: path.stat().st_mtime_ns for path in folder.glob("*.txt")}
+
+
+def check_boot(profile, previous):
+    for path, timestamp in reports(profile).items():
+        if previous.get(path) != timestamp:
+            raise SystemExit(f"Horizon crashed. See {path}")
+    path = game_log(profile)
+    if not path.exists() or "[Main] init_switch_logging" not in path.read_text(errors="replace"):
+        raise SystemExit(f"No Horizon startup log. See {profile / 'ryujinx.log'}")
+    print(f"Horizon reached main. See {path}")
+
+
 def windows(path):
     return subprocess.check_output(["wslpath", "-w", str(path)], text=True).strip()
 
@@ -123,9 +142,17 @@ def main():
     for key in ("HORIZON_HOME", "HORIZON_LAUNCHER_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"):
         env[key] = tempfile.mkdtemp(dir=profile)
     env.update(HORIZON_LAUNCHER_NO_SELF_UPDATE="1", HORIZON_NO_AUDIO="1")
+    previous = reports(profile)
+    path = game_log(profile)
+    if path.exists():
+        path.rename(path.with_name(f"log-{path.stat().st_mtime_ns}.txt"))
     with (profile / "ryujinx.log").open("ab") as log:
-        subprocess.run([args.exe, "-r", windows(profile), windows(profile / "sdcard/horizon.nro")],
-                       cwd=profile, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+        result = subprocess.run(
+            [args.exe, "-r", windows(profile), windows(profile / "sdcard/horizon.nro")],
+            cwd=profile, env=env, stdout=log, stderr=subprocess.STDOUT)
+    if result.returncode:
+        raise SystemExit(f"Ryujinx exited with {result.returncode}. See {profile / 'ryujinx.log'}")
+    check_boot(profile, previous)
 
 
 if __name__ == "__main__":

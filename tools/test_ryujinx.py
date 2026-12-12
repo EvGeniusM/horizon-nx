@@ -49,6 +49,23 @@ class RyujinxTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             ryujinx.stage(profile, self.nro, self.root, resources)
 
+    def test_emulator_exit_without_game_start(self):
+        with self.assertRaisesRegex(SystemExit, "No Horizon startup"):
+            ryujinx.check_boot(self.root, {})
+
+    def test_only_new_crashes_fail_a_resumed_run(self):
+        log = ryujinx.game_log(self.root)
+        log.parent.mkdir(parents=True)
+        log.write_text("[Main] init_switch_logging")
+        reports = self.root / "sdcard/Horizon/crash-reports"
+        reports.mkdir(parents=True)
+        (reports / "old.txt").touch()
+        previous = ryujinx.reports(self.root)
+        ryujinx.check_boot(self.root, previous)
+        (reports / "new.txt").touch()
+        with self.assertRaisesRegex(SystemExit, "new.txt"):
+            ryujinx.check_boot(self.root, previous)
+
     def test_old_atlas(self):
         (self.root / "world_atlas-0.4.1.hmod").write_bytes(b"old")
         with self.assertRaisesRegex(ValueError, "world_atlas"):
