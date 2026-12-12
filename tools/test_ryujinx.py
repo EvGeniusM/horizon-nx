@@ -1,0 +1,76 @@
+import hashlib
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import ryujinx
+
+
+class RyujinxTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.nro = self.root / "game.nro"
+        self.data = bytearray(0x4200)
+        struct.pack_into("<4sII", self.data, 16, b"NRO0", 0, 0x100)
+        self.data[0x100:0x104] = b"ASET"
+        struct.pack_into("<QQ", self.data, 0x118, 0x100, 0x4000)
+        self.data[0x3260:0x3266] = b"0.3.6M"
+        self.write_nro()
+        self.release = dict(schema=2, target="switch", repository="EvGeniusM/horizon-nx",
+                            version="0.3.6M", tag="v0.3.6M", revision="a" * 40)
+        self.manifest = self.nro.with_suffix(".nro.release.json")
+        self.manifest.write_text(json.dumps(self.release))
+        mods = {name: hashlib.sha256(name.encode()).hexdigest() for name in ryujinx.MODS}
+        for name in mods:
+            (self.root / name).write_text(name)
+        self.enterContext(patch.object(ryujinx, "MODS", mods))
+
+    def write_nro(self):
+        self.nro.write_bytes(self.data)
+        (self.root / "SHA256SUMS").write_text(hashlib.sha256(self.data).hexdigest() + "  game.nro\n")
+
+    def test_isolated_sd(self):
+        profile = self.root / "profile"
+        resources = self.root / "resources"
+        resources.mkdir()
+        (resources / "sample").touch()
+        (self.root / "old.hmod").touch()
+        ryujinx.stage(profile, self.nro, self.root, resources)
+        sd = profile / "sdcard"
+        self.assertEqual({p.name for p in (sd / "Horizon/horizon-mods").iterdir()}, set(ryujinx.MODS))
+        self.assertTrue((sd / "resources/sample").exists())
+        self.assertIn("HORIZON_NX_SKIP_ROMFS=1", (sd / "env.txt").read_text().splitlines())
+        self.assertEqual((sd / "horizon.nro").read_bytes(), self.data)
+        with self.assertRaises(FileExistsError):
+            ryujinx.stage(profile, self.nro, self.root, resources)
+
+    def test_old_atlas(self):
+        (self.root / "world_atlas-0.4.1.hmod").write_bytes(b"old")
+        with self.assertRaisesRegex(ValueError, "world_atlas"):
+            ryujinx.verify(self.nro, self.root)
+
+    def test_wrong_channel(self):
+        self.release["repository"] = "JohnUzoka/horizon-nx"
+        self.manifest.write_text(json.dumps(self.release))
+        with self.assertRaisesRegex(ValueError, "channel"):
+            ryujinx.verify(self.nro, self.root)
+
+    def test_wrong_nacp(self):
+        self.data[0x3264] = ord("5")
+        self.write_nro()
+        with self.assertRaisesRegex(ValueError, "NACP"):
+            ryujinx.verify(self.nro, self.root)
+
+    def test_corrupt_nro(self):
+        self.nro.write_bytes(b"bad")
+        with self.assertRaisesRegex(ValueError, "SHA256"):
+            ryujinx.verify(self.nro, self.root)
+
+
+if __name__ == "__main__":
+    unittest.main()

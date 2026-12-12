@@ -1,0 +1,204 @@
+{
+  "folders": [
+    {
+      "name": "Horizon NX",
+      "path": "."
+    },
+    {
+      "name": "World Atlas",
+      "path": "../horizon-mods/sdk/atlas-probe"
+    },
+    {
+      "name": "AppleSkin",
+      "path": "../horizon-mods/sdk/transfer/appleskin_hzn-0.2.3"
+    },
+    {
+      "name": "Coordinates HUD",
+      "path": "../horizon-mods/sources/coords_hud-3.0.0"
+    },
+    {
+      "name": "Zoom",
+      "path": "../horizon-mods/sources/zoom-3.0.3"
+    },
+    {
+      "name": "Packages",
+      "path": "../horizon-mods/packages"
+    }
+  ],
+  "settings": {
+    "rust-analyzer.checkOnSave": false,
+    "rust-analyzer.cargo.buildScripts.enable": false,
+    "rust-analyzer.procMacro.enable": false,
+    "files.watcherExclude": {
+      "**/.horizon/**": true,
+      "**/target/**": true,
+      "**/.local/**": true
+    }
+  },
+  "extensions": {
+    "recommendations": [
+      "rust-lang.rust-analyzer"
+    ]
+  },
+  "tasks": {
+    "version": "2.0.0",
+    "options": {
+      "cwd": "${workspaceFolder:Horizon NX}"
+    },
+    "tasks": [
+      {
+        "label": "Horizon / Status",
+        "type": "process",
+        "command": "./.local/horizon",
+        "args": [
+          "status"
+        ],
+        "problemMatcher": []
+      },
+      {
+        "label": "Horizon / Core",
+        "type": "process",
+        "command": "./.local/horizon",
+        "args": [
+          "host",
+          "test",
+          "-j",
+          "3",
+          "-p",
+          "horizon-core",
+          "--lib"
+        ],
+        "problemMatcher": []
+      },
+      {
+        "label": "Horizon / Input",
+        "type": "process",
+        "command": "./.local/horizon",
+        "args": [
+          "host",
+          "test",
+          "-j",
+          "3",
+          "-p",
+          "horizon-client-input",
+          "--features",
+          "switch-mods",
+          "--lib"
+        ],
+        "problemMatcher": []
+      },
+      {
+        "label": "Horizon / World Atlas 128",
+        "type": "process",
+        "command": "./.local/horizon",
+        "args": [
+          "atlas",
+          "test",
+          "--locked",
+          "--features",
+          "atlas-detail-128",
+          "--workspace",
+          "-j",
+          "3"
+        ],
+        "problemMatcher": []
+      },
+      {
+        "label": "Horizon / AppleSkin",
+        "type": "process",
+        "command": "./.local/horizon",
+        "args": [
+          "apple",
+          "test",
+          "--locked",
+          "--lib",
+          "-j",
+          "3"
+        ],
+        "problemMatcher": []
+      },
+      {
+        "label": "Horizon / Coordinates HUD",
+        "type": "process",
+        "command": "./.local/horizon",
+        "args": [
+          "coords",
+          "test",
+          "--lib",
+          "-j",
+          "3"
+        ],
+        "problemMatcher": []
+      },
+      {
+        "label": "Horizon / Zoom",
+        "type": "process",
+        "command": "./.local/horizon",
+        "args": [
+          "zoom",
+          "test",
+          "--lib",
+          "-j",
+          "3"
+        ],
+        "problemMatcher": []
+      },
+      {
+        "label": "Horizon / Prepare",
+        "type": "process",
+        "command": "./.local/horizon",
+        "args": [
+          "prepare"
+        ],
+        "problemMatcher": []
+      },
+      {
+        "label": "Horizon / Build 0.3.6M",
+        "type": "process",
+        "command": "./.local/horizon",
+        "args": [
+          "switch"
+        ],
+        "problemMatcher": [],
+        "group": {
+          "kind": "build",
+          "isDefault": true
+        }
+      },
+      {
+        "label": "Horizon / Verify 0.3.6M",
+        "type": "process",
+        "command": "python3",
+        "args": [
+          "tools/ryujinx.py",
+          "--verify"
+        ],
+        "problemMatcher": []
+      },
+      {
+        "label": "Horizon / Ryujinx 0.3.6M",
+        "type": "process",
+        "command": "python3",
+        "args": [
+          "tools/ryujinx.py"
+        ],
+        "problemMatcher": []
+      },
+      {
+        "label": "Horizon / Test all mods",
+        "dependsOrder": "sequence",
+        "dependsOn": [
+          "Horizon / World Atlas 128",
+          "Horizon / AppleSkin",
+          "Horizon / Coordinates HUD",
+          "Horizon / Zoom"
+        ],
+        "group": {
+          "kind": "test",
+          "isDefault": true
+        },
+        "problemMatcher": []
+      }
+    ]
+  }
+}

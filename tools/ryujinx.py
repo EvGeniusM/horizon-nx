@@ -1,0 +1,132 @@
+"""Verify Horizon 0.3.6M and run it from WSL in a dedicated Windows profile."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+
+BUILD = Path.home() / "horizon-build"
+PACKAGES = Path(__file__).resolve().parents[2] / "horizon-mods/packages"
+MODS = {
+    "appleskin_hzn-0.2.3.hmod": "afcdd7a6ff98f3e1118775299e9391512ffe28bfcbbe322ea458fe2ea36d099e",
+    "coords_hud-3.0.0.hmod": "9ea6c123f2cbb1f461c884d8dcc50dc9efd50bb885844b7ea3bd19a705384055",
+    "world_atlas-0.4.1.hmod": "a7972e25096906b3a10bbb2813259f60ca6358a80f4be68522a5b81a0bea2a1e",
+    "zoom-3.0.3.hmod": "53935d0af3307bbe8fa5057103a62b13a8cb6a69431b3058f3981b9c1313d348",
+}
+
+
+def check(path, expected):
+    with path.open("rb") as f:
+        actual = hashlib.file_digest(f, "sha256").hexdigest()
+    if actual != expected:
+        raise ValueError(f"SHA256 mismatch for {path}")
+    return actual
+
+
+def verify(nro, packages):
+    digest, filename = (nro.parent / "SHA256SUMS").read_text().split()
+    if filename != nro.name:
+        raise ValueError("Unexpected NRO checksum entry")
+    check(nro, digest)
+    release = json.loads(nro.with_suffix(".nro.release.json").read_text())
+    if (release.get("schema"), release.get("target"), release.get("repository"),
+            release.get("version"), release.get("tag")) != (
+            2, "switch", "EvGeniusM/horizon-nx", "0.3.6M", "v0.3.6M"):
+        raise ValueError("Wrong Switch release channel or version")
+    if not re.fullmatch("[0-9a-f]{40}", release.get("revision", "")):
+        raise ValueError("Missing build revision")
+    with nro.open("rb") as f:
+        f.seek(16)
+        magic, _, aset = struct.unpack("<4sII", f.read(12))
+        f.seek(aset)
+        if magic != b"NRO0" or f.read(4) != b"ASET":
+            raise ValueError("Invalid NRO")
+        f.seek(aset + 24)
+        offset, size = struct.unpack("<QQ", f.read(16))
+        f.seek(aset + offset + 0x3060)
+        if size != 0x4000 or f.read(16).split(b"\0")[0] != b"0.3.6M":
+            raise ValueError("Wrong NACP version")
+    for name, sha in MODS.items():
+        check(packages / name, sha)
+    return digest, release
+
+
+def stage(profile, nro, packages, resources):
+    digest, release = verify(nro, packages)
+    sd = profile / "sdcard"
+    mods = sd / "Horizon/horizon-mods"
+    mods.mkdir(parents=True)
+    check(Path(shutil.copyfile(nro, sd / "horizon.nro")), digest)
+    for name, sha in MODS.items():
+        check(Path(shutil.copyfile(packages / name, mods / name)), sha)
+    if resources.is_dir():
+        shutil.copytree(resources, sd / "resources")
+    else:
+        print("No prepared resources. Boot test only.")
+    (sd / "args.txt").write_text("--game-dir Horizon --resources resources --name HorizonTest\n")
+    (sd / "env.txt").write_text("HORIZON_NO_AUDIO=1\nHORIZON_NX_SKIP_ROMFS=1\n")
+    (profile / "run.json").write_text(json.dumps(
+        dict(release=release, nro=digest, mods=MODS), indent=2) + "\n")
+
+
+def windows(path):
+    return subprocess.check_output(["wslpath", "-w", str(path)], text=True).strip()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify", action="store_true")
+    parser.add_argument("--resume", type=Path, help="Reuse a previous test profile")
+    parser.add_argument("--nro", type=Path)
+    parser.add_argument("--resources", type=Path, default=BUILD / "resources")
+    parser.add_argument("--exe", type=Path, default=Path("/mnt/g/Switch Emulator/Ryujinx.exe"))
+    args = parser.parse_args()
+    nro = args.nro or max((BUILD / "output").glob("0.3.6M-*/horizon-0.3.6M.nro"),
+                          key=lambda p: p.stat().st_mtime_ns, default=None)
+    if not nro:
+        parser.error("Build 0.3.6M first")
+    digest, release = verify(nro, PACKAGES)
+    print(nro, digest, release["revision"], "NACP 0.3.6M + 4 packages OK", flush=True)
+    if args.verify:
+        return
+    if not args.exe.is_file():
+        parser.error(f"Missing {args.exe}")
+    local = subprocess.check_output(["powershell.exe", "-NoProfile", "-Command",
+                                     "$env:LOCALAPPDATA"], text=True).strip()
+    root = Path(subprocess.check_output(["wslpath", "-u", local], text=True).strip()) / "HorizonNX"
+    root.mkdir(exist_ok=True)
+    if args.resume:
+        profile = args.resume.resolve()
+        if profile.parent != root or not profile.name.startswith("036M-"):
+            parser.error("Expected a HorizonNX/036M-* test profile")
+        if json.loads((profile / "run.json").read_text())["nro"] != digest:
+            parser.error("Select the original build with --nro")
+        check(profile / "sdcard/horizon.nro", digest)
+    else:
+        template = root / "Ryujinx"
+        firmware = Path("bis/system/Contents/registered")
+        if not (template / firmware).is_dir() or not (template / "system/prod.keys").is_file():
+            parser.error(f"Configure the private Ryujinx template at {template} first")
+        profile = Path(tempfile.mkdtemp(prefix="036M-", dir=root))
+        (profile / "system").mkdir()
+        os.link(template / "system/prod.keys", profile / "system/prod.keys")
+        shutil.copytree(template / firmware, profile / firmware)
+        shutil.copyfile(template / "Config.json", profile / "Config.json")
+        stage(profile, nro, PACKAGES, args.resources)
+    print("Ryujinx profile:", windows(profile), flush=True)
+    env = os.environ.copy()
+    for key in ("HORIZON_HOME", "HORIZON_LAUNCHER_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"):
+        env[key] = tempfile.mkdtemp(dir=profile)
+    env.update(HORIZON_LAUNCHER_NO_SELF_UPDATE="1", HORIZON_NO_AUDIO="1")
+    with (profile / "ryujinx.log").open("ab") as log:
+        subprocess.run([args.exe, "-r", windows(profile), windows(profile / "sdcard/horizon.nro")],
+                       cwd=profile, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+
+
+if __name__ == "__main__":
+    main()

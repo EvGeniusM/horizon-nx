@@ -135,6 +135,7 @@ pub fn init() {
         // `KEY=VALUE` per line, `#` starts a comment, blank lines ignored. A variable the loader
         // already set wins; each applied line is logged.
         apply_env_file();
+        lifecycle::mount_romfs();
         // Cores 0-2 for new threads unless HORIZON_NX_THREAD_CORES says otherwise (compat.rs);
         // before the profiler, so its thread follows the choice too.
         compat::thread_cores_from_env();
@@ -180,7 +181,8 @@ fn check_std_stat() {
 /// be changed by editing a text file on the SD card instead of reflashing the NRO.
 #[cfg(target_os = "horizon")]
 fn apply_env_file() {
-    let Some(dir) = nro_dir() else { return };
+    // As for args.txt, use the working directory when the loader omits argv[0].
+    let dir = nro_dir().unwrap_or_default();
     let path = dir.join("env.txt");
     let Ok(text) = std::fs::read_to_string(&path) else {
         return;

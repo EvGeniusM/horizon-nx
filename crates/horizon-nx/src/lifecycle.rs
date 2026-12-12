@@ -135,11 +135,17 @@ fn run_release_hooks() {
     }
 }
 
+/// The SD-only NRO has no RomFS. Ryujinx 1.4.0 aborts in OpenDataStorageByCurrentProcess
+/// instead of returning an error for that probe. Keep the probe for other loaders by default.
 #[cfg(target_os = "horizon")]
-pub fn init_horizon_services() {
+pub(crate) fn mount_romfs() {
     use crate::logging::ResultCode;
     use core::sync::atomic::Ordering;
 
+    if std::env::var("HORIZON_NX_SKIP_ROMFS").as_deref() == Ok("1") {
+        crate::logging::write_log(b"[Boot] skipping RomFS probe by request\n");
+        return;
+    }
     unsafe {
         let name = c"romfs".as_ptr();
         let romfs_res = ffi::romfsMountSelf(name);
@@ -154,7 +160,15 @@ pub fn init_horizon_services() {
             ROMFS_MOUNTED.store(true, Ordering::SeqCst);
             log::info!("romfs initialized successfully");
         }
+    }
+}
 
+#[cfg(target_os = "horizon")]
+pub fn init_horizon_services() {
+    use crate::logging::ResultCode;
+    use core::sync::atomic::Ordering;
+
+    unsafe {
         // libnx makes a 2.2 MiB transfer memory for the socket service out of the malloc heap,
         // with no access left for this process. The kernel keeps those pages locked until
         // socketExit, so `release_horizon_services` must run it before the NRO exits.
