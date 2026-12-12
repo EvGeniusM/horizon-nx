@@ -368,6 +368,8 @@ impl Game<'_> {
             return;
         }
         horizon_client::spans::time("pads", || self.poll_pads(event_loop));
+        #[cfg(target_os = "horizon")]
+        self.poll_mod_text_keyboard();
         self.settle_after_run(event_loop);
         self.pause_if_inactive();
         if let Some(limit) = self.options.time_limit()

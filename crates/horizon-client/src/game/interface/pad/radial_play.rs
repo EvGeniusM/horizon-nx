@@ -156,6 +156,10 @@ impl Game<'_> {
     fn pad_radial_why(&self, action: RadialAction) -> Option<&'static str> {
         match action {
             #[cfg(feature = "switch-mods")]
+            RadialAction::Atlas(action) if !self.pad_atlas_action_available(action) => {
+                Some("horizon.radial.why.mod_disabled")
+            }
+            #[cfg(feature = "switch-mods")]
             RadialAction::CoordsToggle | RadialAction::CoordsWhere
                 if !self.pad_coords_enabled() =>
             {

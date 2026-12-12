@@ -473,6 +473,23 @@ impl Reply {
             false => Err(WireError::Trailing),
         }
     }
+
+    /// Reads the ordinary `Result<Vec<u8>, E>` encoding, copying the entire byte list at once.
+    pub fn take_byte_result<E: Wire>(&self) -> Result<Result<Vec<u8>, E>, WireError> {
+        let mut reader = Reader::new(&self.0);
+        let value = match reader.take::<u8>()? {
+            0 => {
+                let len = reader.take_len(1)?;
+                Ok(reader.take_bytes(len)?)
+            }
+            1 => Err(reader.take::<E>()?),
+            tag => return Err(WireError::Tag(tag.into())),
+        };
+        if !reader.rest().is_empty() {
+            return Err(WireError::Trailing);
+        }
+        Ok(value.map(<[u8]>::to_vec))
+    }
 }
 
 impl Drop for Reply {
@@ -822,6 +839,28 @@ fn release(ids: Vec<Id>) {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_result_reads_owned_replies_and_checks_the_complete_message() {
+        for value in [Ok(vec![]), Ok(vec![4, 8, 15, 16, 23, 42]), Err(7_u8)] {
+            let mut writer = Writer::new();
+            writer.put(&value);
+            assert_eq!(Reply(writer.bytes().to_vec()).take_byte_result(), Ok(value));
+            writer.put(&0_u8);
+            assert!(matches!(
+                Reply(writer.into_bytes()).take_byte_result::<u8>(),
+                Err(WireError::Trailing)
+            ));
+        }
+        assert!(matches!(
+            Reply(vec![0, 3, 0, 0, 0, 1, 2]).take_byte_result::<u8>(),
+            Err(WireError::Length)
+        ));
+        assert!(matches!(
+            Reply(vec![2]).take_byte_result::<u8>(),
+            Err(WireError::Tag(2))
+        ));
+    }
 
     #[test]
     fn attachment_refusals_decode_in_guest_reply_without_reinterning() {

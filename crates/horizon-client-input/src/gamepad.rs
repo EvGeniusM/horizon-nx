@@ -262,6 +262,48 @@ pub const COORDS_TOGGLE: &str = "coords_hud.toggle";
 #[cfg(feature = "switch-mods")]
 pub const COORDS_WHERE: &str = "coords_hud.where";
 
+/// Atlas mappings that act once per press and can therefore also be used from the wheel.
+#[cfg(feature = "switch-mods")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AtlasAction {
+    Map,
+    Waypoint,
+    Visibility,
+    List,
+}
+
+#[cfg(feature = "switch-mods")]
+impl AtlasAction {
+    pub const OWNER: &str = "world_atlas";
+    const ALL: [Self; 4] = [Self::Map, Self::Waypoint, Self::Visibility, Self::List];
+
+    pub const fn action(self) -> &'static str {
+        match self {
+            Self::Map => "world_atlas.map",
+            Self::Waypoint => "world_atlas.waypoint",
+            Self::Visibility => "world_atlas.waypoint_visibility",
+            Self::List => "world_atlas.waypoint_list",
+        }
+    }
+
+    pub fn mapping(self) -> &'static str {
+        self.action().split_once('.').unwrap().1
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Map => "key.world_atlas.map",
+            Self::Waypoint => "key.world_atlas.waypoint",
+            Self::Visibility => "key.world_atlas.waypoint_visibility",
+            Self::List => "key.world_atlas.waypoint_list",
+        }
+    }
+
+    fn from_action(action: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|candidate| candidate.action() == action)
+    }
+}
+
 mod radial_file;
 pub mod store;
 pub use radial_file::{RadialMode, RadialStick, opener_refused};
@@ -296,6 +338,14 @@ pub const ACTIONS: &[(&str, Option<Button>)] = &[
     (COORDS_TOGGLE, None),
     #[cfg(feature = "switch-mods")]
     (COORDS_WHERE, None),
+    #[cfg(feature = "switch-mods")]
+    (AtlasAction::Map.action(), None),
+    #[cfg(feature = "switch-mods")]
+    (AtlasAction::Waypoint.action(), None),
+    #[cfg(feature = "switch-mods")]
+    (AtlasAction::Visibility.action(), None),
+    #[cfg(feature = "switch-mods")]
+    (AtlasAction::List.action(), None),
     ("key.advancements", None),
     ("key.playerlist", None),
     ("key.command", None),
@@ -338,6 +388,8 @@ pub enum Route {
     DebugOverlay,
     #[cfg(feature = "switch-mods")]
     CoordsCommand(&'static str),
+    #[cfg(feature = "switch-mods")]
+    Atlas(AtlasAction),
     /// Does nothing by itself: what reads it asks whether the button is held
     /// (`Minecraft.handleKeybinds`' toolbar keys, held with a hotbar key).
     Held,
@@ -347,6 +399,10 @@ pub enum Route {
 
 /// The route of a bindable action; `None` for one the pad can't reach.
 pub fn route(action: &str) -> Option<Route> {
+    #[cfg(feature = "switch-mods")]
+    if let Some(action) = AtlasAction::from_action(action) {
+        return Some(Route::Atlas(action));
+    }
     match action {
         HOTBAR_PREVIOUS => Some(Route::HotbarStep { next: false }),
         HOTBAR_NEXT => Some(Route::HotbarStep { next: true }),
@@ -378,6 +434,10 @@ pub const RADIAL_CAPTION: &str = "horizon.pad.action.radial";
 /// An action's name in the binds list: vanilla's translation key, or
 /// Horizon's own English for the pad-only actions.
 pub fn action_caption(action: &str) -> &str {
+    #[cfg(feature = "switch-mods")]
+    if let Some(action) = AtlasAction::from_action(action) {
+        return action.label();
+    }
     match action {
         HOTBAR_PREVIOUS => "Hotbar: Previous Slot",
         HOTBAR_NEXT => "Hotbar: Next Slot",
@@ -2031,6 +2091,22 @@ pub fn bow_power(ticks: u32) -> f32 {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "switch-mods")]
+    #[test]
+    fn atlas_actions_are_shared_by_the_controller_and_radial_menu() {
+        let mut settings = PadSettings::default();
+        for id in ["map", "waypoint", "waypoint_visibility", "waypoint_list"] {
+            let action = format!("world_atlas.{id}");
+            assert!(route(&action).is_some(), "{action}");
+            let radial = crate::radial::RadialAction::from_id(&action).unwrap();
+            assert_eq!(radial.action(), action);
+            assert_eq!(settings.binding(&action), None);
+            settings.bind(&action, Some(Button::West));
+            let restored = PadSettings::parse(&settings.serialize());
+            assert_eq!(restored.binding(&action), Some(Button::West));
+        }
+    }
+
     #[test]
     fn every_bindable_action_reaches_the_game() {
         for (action, _) in ACTIONS {
@@ -2208,7 +2284,7 @@ bind_key.hotbar.2:north
         // Every default action names a key mapping or a pad action.
         for (action, _) in ACTIONS {
             #[cfg(feature = "switch-mods")]
-            if matches!(*action, COORDS_TOGGLE | COORDS_WHERE) {
+            if matches!(*action, COORDS_TOGGLE | COORDS_WHERE) || AtlasAction::from_action(action).is_some() {
                 continue;
             }
             assert!(

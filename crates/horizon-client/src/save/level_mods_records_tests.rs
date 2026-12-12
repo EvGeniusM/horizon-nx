@@ -58,6 +58,30 @@ fn missing_mod(id: &str, version: &str, code: bool, content: bool, blocks: bool)
     }
 }
 
+#[test]
+fn switch_m_skips_legacy_client_utilities_but_still_protects_world_content() {
+    let codes = &[("coords_hud", "3.0.0"), ("zoom", "3.0.3")];
+    let content = &[("coords_hud", "3.0.0"), ("decor", "1.0.0")];
+    let saved = root(codes, content, &["decor"]);
+    assert_eq!(
+        missing_switch_m(&saved, &Loaded::default()),
+        vec![missing_mod("decor", "1.0.0", false, true, true)]
+    );
+    let saved = root(codes, content, &["coords_hud", "decor"]);
+    assert_eq!(
+        missing_switch_m(&saved, &Loaded::default()),
+        vec![
+            missing_mod("coords_hud", "3.0.0", true, true, true),
+            missing_mod("decor", "1.0.0", false, true, true),
+        ]
+    );
+    let newer = root(&[("coords_hud", "4.0.0")], &[], &[]);
+    assert_eq!(
+        missing_switch_m(&newer, &Loaded::default()),
+        vec![missing_mod("coords_hud", "4.0.0", true, false, false)]
+    );
+}
+
 /// A code mod and a content mod no longer loaded, each named once with what is lost; a block
 /// namespace nothing registers now joins its mod, or stands alone when no saved mod has its id.
 /// A changed version, a mod loaded now in either list, and `minecraft` are no loss.

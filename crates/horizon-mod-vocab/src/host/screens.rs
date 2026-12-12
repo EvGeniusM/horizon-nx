@@ -75,6 +75,17 @@ pub trait ScreensClientHost {
     /// Closes mod `mod_id`'s own screen, if it is open.
     #[access(WorldOnly)]
     fn mod_screen_close(&mut self, mod_id: &str);
+    /// Request the system keyboard for a field on the calling mod's own screen. Call from
+    /// field activation. The host opens the applet after the input hook returns. Returns
+    /// false when the platform or keyboard setting does not offer a system keyboard.
+    #[access(ClientSetup)]
+    #[default_on_unavailable]
+    fn request_screen_keyboard(&self, field: u32, initial: &str) -> bool;
+    /// Take the whole confirmed text for this field once, from the calling mod's own screen.
+    /// Cancelling the applet yields no replacement. An empty confirmation yields an empty string.
+    #[access(ClientSetup)]
+    #[default_on_unavailable]
+    fn take_screen_keyboard_text(&self, field: u32) -> Option<String>;
     /// Side: client.
     /// Closes the open screen as its Escape key does: a container screen
     /// closes as the player's container close (`ServerboundContainerClosePacket`

@@ -604,6 +604,15 @@ impl Cx {
                 ));
                 continue;
             }
+            if ty.is_byte_slice() {
+                writeln!(
+                    body,
+                    "let len = input.take_len(1)?; let p{i} = input.take_bytes(len)?;"
+                )
+                .unwrap();
+                args.push(format!("p{i}"));
+                continue;
+            }
             writeln!(
                 body,
                 "let {mutable}p{i}: {} = input.take()?;",

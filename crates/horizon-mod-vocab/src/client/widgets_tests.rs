@@ -9,11 +9,21 @@ struct Fake {
     now: Cell<u64>,
     clipboard: RefCell<String>,
     sounds: RefCell<Vec<String>>,
+    keyboard: RefCell<Option<(u32, String)>>,
 }
 impl Host for Fake {}
 crate::impl_host_areas!(Fake);
 impl ClientHost for Fake {}
-crate::impl_client_host_areas!(Fake, except(client_input, effects));
+crate::impl_client_host_areas!(Fake, except(client_input, effects, screens));
+impl ScreensClientHost for Fake {
+    fn take_screen_keyboard_text(&self, field: u32) -> Option<String> {
+        let mut reply = self.keyboard.borrow_mut();
+        if reply.as_ref().is_some_and(|(id, _)| *id == field) {
+            return reply.take().map(|(_, text)| text);
+        }
+        None
+    }
+}
 impl ClientInputClientHost for Fake {
     fn millis(&self) -> u64 {
         self.now.get()
@@ -77,6 +87,22 @@ fn screen() -> (Widgets, [WidgetId; 4]) {
         Text::literal("Done"),
     ));
     (widgets, [a, b, copy, done])
+}
+
+#[test]
+fn keyboard_confirmation_uses_the_field_filter_and_reports_the_edit() {
+    let host = Fake::default();
+    let (mut widgets, [first, second, ..]) = screen();
+    widgets.set_focus(&host, Some(second));
+    widgets.text_field_mut(second).unwrap().set_value("old");
+    *host.keyboard.borrow_mut() = Some((second.0 as u32, "a\n\u{a7}b".into()));
+    assert_eq!(
+        widgets.take_system_keyboard_edit(&host),
+        Outcome::Changed(second)
+    );
+    assert_eq!(widgets.text_field(first).unwrap().value(), "");
+    assert_eq!(widgets.text_field(second).unwrap().value(), "ab");
+    assert_eq!(widgets.take_system_keyboard_edit(&host), Outcome::Ignored);
 }
 
 /// A press focuses the field under it and puts the cursor at the character it is on; typing,

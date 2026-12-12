@@ -397,6 +397,7 @@ impl Widgets {
         host: &dyn ClientHost,
         mouse: [f32; 2],
     ) -> Result<(), crate::text::TextFormError> {
+        self.take_system_keyboard_edit(host);
         let now = host.millis();
         for (index, widget) in self.widgets.iter_mut().enumerate() {
             let focused = self.focus == Some(index);
@@ -413,6 +414,29 @@ impl Widgets {
             }
         }
         Ok(())
+    }
+
+    /// Applies a confirmed system keyboard edit to the focused text field. Call before
+    /// drawing if the screen needs to observe the edit via `Outcome::Changed`.
+    pub fn take_system_keyboard_edit(&mut self, host: &dyn ClientHost) -> Outcome {
+        let Some(index) = self.active_focus() else {
+            return Outcome::Ignored;
+        };
+        let Some(Widget::TextField(field)) = self.widgets.get_mut(index) else {
+            return Outcome::Ignored;
+        };
+        let Some(text) = host.take_screen_keyboard_text(index as u32) else {
+            return Outcome::Ignored;
+        };
+        let previous = field.edit.value.clone();
+        field.edit.select_all();
+        field.edit.insert_text(&text);
+        field.moved(host.millis());
+        if field.edit.value == previous {
+            Outcome::Handled
+        } else {
+            Outcome::Changed(WidgetId(index))
+        }
     }
 
     /// A mouse button went down at `at` (the screen's `mouse`): `Screen.mouseClicked`. Only the
@@ -452,6 +476,7 @@ impl Widgets {
                 Outcome::Pressed(WidgetId(index))
             }
             Widget::TextField(field) => {
+                host.request_screen_keyboard(index as u32, field.value());
                 let pos = field.position_at(at[0]);
                 if double {
                     let (start, end) = field.edit.word_at(pos);

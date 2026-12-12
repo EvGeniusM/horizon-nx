@@ -105,6 +105,14 @@ actions! {
     CoordsToggle, "coords_hud.toggle", None;
     #[cfg(feature = "switch-mods")]
     CoordsWhere, "coords_hud.where", None;
+    #[cfg(feature = "switch-mods")]
+    AtlasMap, "world_atlas.map", None;
+    #[cfg(feature = "switch-mods")]
+    AtlasWaypoint, "world_atlas.waypoint", None;
+    #[cfg(feature = "switch-mods")]
+    AtlasVisibility, "world_atlas.waypoint_visibility", None;
+    #[cfg(feature = "switch-mods")]
+    AtlasList, "world_atlas.waypoint_list", None;
 }
 
 impl Action {
@@ -128,7 +136,9 @@ mod tests {
         assert_eq!(names[mappings.len()..end], horizon[..]);
         for action in &names[end..] {
             #[cfg(feature = "switch-mods")]
-            if matches!(*action, crate::gamepad::COORDS_TOGGLE | crate::gamepad::COORDS_WHERE) {
+            if matches!(*action, crate::gamepad::COORDS_TOGGLE | crate::gamepad::COORDS_WHERE)
+                || matches!(crate::gamepad::route(action), Some(crate::gamepad::Route::Atlas(_)))
+            {
                 continue;
             }
             assert!(action.starts_with("pad."), "{action}");

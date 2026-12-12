@@ -140,6 +140,10 @@ impl Game<'_> {
     /// What `set_screen` does once the hooks have answered: `screen` opens,
     /// and the mod `owner`'s own screen when one answered `ModScreen`.
     fn apply_screen(&mut self, screen: Screen, owner: Option<&str>) {
+        #[cfg(target_os = "horizon")]
+        if self.screen == Screen::Mod || screen == Screen::Mod {
+            *self.ui.mod_text_keyboard.get_mut() = Default::default();
+        }
         self.screen = screen;
         if let Some(owner) = owner {
             self.native_mod_screen = Some(owner.to_owned());
@@ -919,7 +923,7 @@ impl Game<'_> {
         self.drag_button = pressed.then_some(button);
     }
     pub(super) fn screen_mouse_dragged(&self, previous: (f32, f32)) -> ScreenMousePre {
-        if self.pad_synthetic_input() || self.cursor == previous {
+        if !self.screen_pointer_hooks_allowed() || self.cursor == previous {
             return ScreenMousePre::NotFired;
         }
         let Some(button) = self

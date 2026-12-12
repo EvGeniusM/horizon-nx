@@ -1464,7 +1464,7 @@ impl WasmMod {
                 let reason = fault.unwrap_or_default();
                 if first_failure {
                     log::error!(
-                        "wasm mod {} stopped its group: {class:?}, depth {depth}, active execution budget {budget}: {reason}: {e:#}",
+                        "wasm mod {} stopped its group: {class:?} {id}, depth {depth}, active execution budget {budget}: {reason}: {e:#}",
                         self.id
                     );
                 }

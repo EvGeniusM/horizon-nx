@@ -132,6 +132,8 @@ pub enum RadialAction {
     CoordsToggle,
     #[cfg(feature = "switch-mods")]
     CoordsWhere,
+    #[cfg(feature = "switch-mods")]
+    Atlas(crate::gamepad::AtlasAction),
 }
 /// Horizon's own actions are named in its namespace; vanilla's by their key mapping.
 #[cfg(test)]
@@ -147,7 +149,7 @@ const ALIASES: [(&str, RadialAction); 3] = [
 ];
 impl RadialAction {
     /// Every action a slot can hold.
-    pub const ALL: [Self; 18 + 2 * cfg!(feature = "switch-mods") as usize] = [
+    pub const ALL: [Self; 18 + 6 * cfg!(feature = "switch-mods") as usize] = [
         Self::Inventory,
         Self::Chat,
         Self::Command,
@@ -170,6 +172,14 @@ impl RadialAction {
         Self::CoordsToggle,
         #[cfg(feature = "switch-mods")]
         Self::CoordsWhere,
+        #[cfg(feature = "switch-mods")]
+        Self::Atlas(crate::gamepad::AtlasAction::Map),
+        #[cfg(feature = "switch-mods")]
+        Self::Atlas(crate::gamepad::AtlasAction::Waypoint),
+        #[cfg(feature = "switch-mods")]
+        Self::Atlas(crate::gamepad::AtlasAction::Visibility),
+        #[cfg(feature = "switch-mods")]
+        Self::Atlas(crate::gamepad::AtlasAction::List),
     ];
     /// Its id in the settings file: a vanilla key mapping's name (`key.chat`), or one of
     /// Horizon's own in its namespace (`horizon:emote`).
@@ -206,6 +216,8 @@ impl RadialAction {
             Self::CoordsToggle => crate::gamepad::COORDS_TOGGLE,
             #[cfg(feature = "switch-mods")]
             Self::CoordsWhere => crate::gamepad::COORDS_WHERE,
+            #[cfg(feature = "switch-mods")]
+            Self::Atlas(action) => action.action(),
         }
     }
     /// The action saved under `id`, its own or one it had before (`ALIASES`).
@@ -250,6 +262,8 @@ impl RadialAction {
             Self::CoordsToggle => "coords_hud.radial.toggle",
             #[cfg(feature = "switch-mods")]
             Self::CoordsWhere => "coords_hud.radial.where",
+            #[cfg(feature = "switch-mods")]
+            Self::Atlas(action) => action.label(),
         }
     }
 }
@@ -1745,7 +1759,7 @@ mod tests {
             if !action.is_horizons() {
                 assert_eq!(action.id(), action.action(), "{action:?}");
                 #[cfg(feature = "switch-mods")]
-                if let A::CoordsToggle | A::CoordsWhere = action {
+                if let A::CoordsToggle | A::CoordsWhere | A::Atlas(_) = action {
                     continue;
                 }
                 assert!(action.id().starts_with("key."), "{action:?}");

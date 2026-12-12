@@ -263,12 +263,15 @@ impl ModKey {
     /// (in game with none open, a GUI with one) and every modifier its binding
     /// holds is down (`KeyModifier.isActive`).
     fn active(&self, held: u32, screen_open: bool) -> bool {
-        let shown = match self.context {
+        self.context_active(screen_open) && self.modifiers & held == self.modifiers
+    }
+
+    fn context_active(&self, screen_open: bool) -> bool {
+        match self.context {
             MappingContext::Universal => true,
             MappingContext::InGame => !screen_open,
             MappingContext::Gui => screen_open,
-        };
-        shown && self.modifiers & held == self.modifiers
+        }
     }
 }
 
@@ -396,6 +399,24 @@ impl ModKeys {
     }
     fn index(&self, owner: &str, id: &str) -> Option<usize> {
         self.by_id.get(owner)?.get(id).copied()
+    }
+
+    /// Whether this owner registered the named mapping.
+    #[cfg(feature = "switch-mods")]
+    pub fn contains(&self, owner: &str, id: &str) -> bool {
+        self.index(owner, id).is_some()
+    }
+
+    /// Counts a press from an independent binding, without changing keyboard held state.
+    #[cfg(feature = "switch-mods")]
+    pub fn click_bound(&mut self, owner: &str, id: &str, screen_open: bool) {
+        if let Some(index) = self.index(owner, id) {
+            let key = &mut self.keys[index];
+            if key.context_active(screen_open) {
+                key.state.click();
+                self.idle = false;
+            }
+        }
     }
     /// `isDown` of mod `owner`'s mapping `id`: held, while its conflict context
     /// and modifiers are active.

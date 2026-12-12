@@ -91,6 +91,13 @@ pub fn icon(action: RadialAction) -> Icon {
         RadialAction::CoordsToggle => Icon::Item("minecraft:compass"),
         #[cfg(feature = "switch-mods")]
         RadialAction::CoordsWhere => Icon::Item("minecraft:paper"),
+        #[cfg(feature = "switch-mods")]
+        RadialAction::Atlas(action) => Icon::Item(match action {
+            crate::gamepad::AtlasAction::Map => "minecraft:map",
+            crate::gamepad::AtlasAction::Waypoint => "minecraft:compass",
+            crate::gamepad::AtlasAction::Visibility => "minecraft:ender_eye",
+            crate::gamepad::AtlasAction::List => "minecraft:book",
+        }),
     }
 }
 

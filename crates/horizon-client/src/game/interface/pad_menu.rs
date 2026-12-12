@@ -439,7 +439,20 @@ impl Game<'_> {
                 | Screen::Stats
                 | Screen::Advancements
         ) || self.book.is_some()
+            || self.switch_mod_pointer_screen()
             || (self.screen == Screen::Options && self.ui.options.page() == Page::Packs)
+    }
+
+    pub(super) fn atlas_pad_screen(&self) -> bool {
+        cfg!(feature = "switch-mods") && self.mod_screen() == Some("world_atlas")
+    }
+
+    pub(super) fn screen_pointer_hooks_allowed(&self) -> bool {
+        !self.pad_synthetic_input() || self.switch_mod_pointer_screen()
+    }
+
+    pub(super) fn switch_mod_pointer_screen(&self) -> bool {
+        cfg!(target_os = "horizon") && self.mod_screen().is_some()
     }
 
     pub(super) fn pad_focus_mode(&self) -> bool {
@@ -970,6 +983,7 @@ impl Game<'_> {
                     self.pad_open_keyboard();
                 }
             }
+            Button::North if !prompt && self.atlas_pad_screen() => self.pad_open_keyboard(),
             // Y in an inventory: a shift-click (quick move).
             Button::North if matches!(self.screen, Screen::Inventory | Screen::Creative) => {
                 self.pad_take_pointer(event_loop);
@@ -2098,7 +2112,9 @@ impl Game<'_> {
     fn pad_open_keyboard(&mut self) {
         #[cfg(target_os = "horizon")]
         if gamepad::switch_keyboard(self.settings.controller.keyboard) {
-            self.pad_switch_keyboard();
+            if !self.ui.mod_text_keyboard.borrow().has_pending() {
+                self.pad_switch_keyboard();
+            }
             return;
         }
         // Without xdg-open (macOS, Windows), Horizon's keyboard instead.
@@ -2326,6 +2342,12 @@ impl Game<'_> {
             self.sign_input(key, text);
         } else if self.book.is_some() {
             self.book_input(key, text);
+        } else if self.atlas_pad_screen() {
+            if let Some(text) = text {
+                self.screen_text_each(text, |_, _| {});
+            } else if let Some(key) = key {
+                self.screen_key_pressed(key, false);
+            }
         } else if self.screen == Screen::Creative && self.creative_screen.tab().search {
             if backspace {
                 self.creative_search_backspace(false);

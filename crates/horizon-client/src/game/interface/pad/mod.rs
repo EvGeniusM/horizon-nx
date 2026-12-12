@@ -763,6 +763,13 @@ impl Game<'_> {
         };
         match route {
             #[cfg(feature = "switch-mods")]
+            Route::Atlas(action) => {
+                if down && !self.mod_mappings_screen_open() && self.pad_atlas_action_available(action) {
+                    self.native_input.mappings.click_bound(gamepad::AtlasAction::OWNER, action.mapping(), false);
+                }
+                Ok(())
+            }
+            #[cfg(feature = "switch-mods")]
             Route::CoordsCommand(command) => {
                 if down && self.pad_coords_enabled() {
                     self.client_mod_command(command);
@@ -863,6 +870,12 @@ impl Game<'_> {
         }
     }
 
+    #[cfg(feature = "switch-mods")]
+    fn pad_atlas_action_available(&self, action: gamepad::AtlasAction) -> bool {
+        let owner = gamepad::AtlasAction::OWNER;
+        self.mods.code_owner_enabled(owner) && self.native_input.mappings.contains(owner, action.mapping())
+    }
+
     /// Each poll: a held drop button, as a held Q's key repeats reach the mapping.
     fn pad_drop_frame(&mut self) {
         if self.pad_in_menu() || self.screen_over_playing() || self.pad_radial_captures() {
@@ -912,6 +925,9 @@ impl Game<'_> {
         }
         if self.book.is_some() {
             self.close_book();
+            return Ok(());
+        }
+        if self.switch_mod_pointer_screen() && self.screen_key_pressed(KeyCode::Escape, false) {
             return Ok(());
         }
         self.key_pressed(KeyCode::Escape, KeyCode::Escape)
