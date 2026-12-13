@@ -56,11 +56,19 @@ def verify(nro, packages):
     return digest, release
 
 
+def ensure_client(sd):
+    # Without this marker beside the NRO, switch_launch_arguments selects a dedicated server.
+    marker = sd / "client.txt"
+    if not marker.is_file():
+        marker.touch(exist_ok=False)
+
+
 def stage(profile, nro, packages, resources):
     digest, release = verify(nro, packages)
     sd = profile / "sdcard"
     mods = sd / "Horizon/horizon-mods"
     mods.mkdir(parents=True)
+    ensure_client(sd)
     check(Path(shutil.copyfile(nro, sd / "horizon.nro")), digest)
     for name, sha in MODS.items():
         check(Path(shutil.copyfile(packages / name, mods / name)), sha)
@@ -79,8 +87,10 @@ def game_log(profile):
 
 
 def reports(profile):
-    folder = profile / "sdcard/Horizon/crash-reports"
-    return {path: path.stat().st_mtime_ns for path in folder.glob("*.txt")}
+    # The client logs under its home, the dedicated server under --game-dir.
+    sd = profile / "sdcard"
+    return {path: path.stat().st_mtime_ns for root in (sd, sd / "Horizon")
+            for path in (root / "crash-reports").glob("*.txt")}
 
 
 def check_boot(profile, previous):
@@ -88,9 +98,12 @@ def check_boot(profile, previous):
         if previous.get(path) != timestamp:
             raise SystemExit(f"Horizon crashed. See {path}")
     path = game_log(profile)
-    if not path.exists() or "[Main] init_switch_logging" not in path.read_text(errors="replace"):
+    log = path.read_text(errors="replace") if path.is_file() else ""
+    if "[Main] init_switch_logging" not in log:
         raise SystemExit(f"No Horizon startup log. See {profile / 'ryujinx.log'}")
-    print(f"Horizon reached main. See {path}")
+    if "Horizon renderer: presenting the first frame" not in log:
+        raise SystemExit(f"Horizon did not reach the first frame. See {path}")
+    print(f"Horizon reached the first client frame. See {path}")
 
 
 def windows(path):
@@ -126,6 +139,7 @@ def main():
         if json.loads((profile / "run.json").read_text())["nro"] != digest:
             parser.error("Select the original build with --nro")
         check(profile / "sdcard/horizon.nro", digest)
+        ensure_client(profile / "sdcard")
     else:
         template = root / "Ryujinx"
         firmware = Path("bis/system/Contents/registered")

@@ -44,10 +44,28 @@ class RyujinxTest(unittest.TestCase):
         sd = profile / "sdcard"
         self.assertEqual({p.name for p in (sd / "Horizon/horizon-mods").iterdir()}, set(ryujinx.MODS))
         self.assertTrue((sd / "resources/sample").exists())
+        self.assertTrue((sd / "client.txt").is_file())
         self.assertIn("HORIZON_NX_SKIP_ROMFS=1", (sd / "env.txt").read_text().splitlines())
         self.assertEqual((sd / "horizon.nro").read_bytes(), self.data)
         with self.assertRaises(FileExistsError):
             ryujinx.stage(profile, self.nro, self.root, resources)
+
+    def test_existing_profile_gets_missing_client_marker_only(self):
+        sd = self.root / "sdcard"
+        sd.mkdir()
+        marker = sd / "client.txt"
+        ryujinx.ensure_client(sd)
+        self.assertEqual(marker.read_bytes(), b"")
+        marker.write_text("existing")
+        ryujinx.ensure_client(sd)
+        self.assertEqual(marker.read_text(), "existing")
+
+    def test_main_without_client_frame_is_not_a_successful_boot(self):
+        log = ryujinx.game_log(self.root)
+        log.parent.mkdir(parents=True)
+        log.write_text("[Main] init_switch_logging")
+        with self.assertRaisesRegex(SystemExit, "first frame"):
+            ryujinx.check_boot(self.root, {})
 
     def test_emulator_exit_without_game_start(self):
         with self.assertRaisesRegex(SystemExit, "No Horizon startup"):
@@ -56,7 +74,7 @@ class RyujinxTest(unittest.TestCase):
     def test_only_new_crashes_fail_a_resumed_run(self):
         log = ryujinx.game_log(self.root)
         log.parent.mkdir(parents=True)
-        log.write_text("[Main] init_switch_logging")
+        log.write_text("[Main] init_switch_logging\nHorizon renderer: presenting the first frame")
         reports = self.root / "sdcard/Horizon/crash-reports"
         reports.mkdir(parents=True)
         (reports / "old.txt").touch()
@@ -65,6 +83,13 @@ class RyujinxTest(unittest.TestCase):
         (reports / "new.txt").touch()
         with self.assertRaisesRegex(SystemExit, "new.txt"):
             ryujinx.check_boot(self.root, previous)
+
+    def test_client_crash_in_sd_home(self):
+        folder = self.root / "sdcard/crash-reports"
+        folder.mkdir(parents=True)
+        (folder / "crash-client.txt").touch()
+        with self.assertRaisesRegex(SystemExit, "crash-client.txt"):
+            ryujinx.check_boot(self.root, {})
 
     def test_old_atlas(self):
         (self.root / "world_atlas-0.4.1.hmod").write_bytes(b"old")
