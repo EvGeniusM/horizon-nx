@@ -171,7 +171,9 @@ fn scale_alpha_to_coverage(image: &mut Image, desired: f32, alpha_ref: f32, bias
     }
     for p in &mut image.pixels {
         let alpha = (alpha_float(*p) * best_scale + bias + 0.025).clamp(0.0, 1.0);
-        p[3] = (alpha * 255.0).floor() as u8;
+        // The clamped value is nonnegative, so truncation gives the same byte as floor.
+        // Explicit floor emits vector FCVTMU on Switch, unsupported by Ryujinx 1.4.0.
+        p[3] = (alpha * 255.0) as u8;
     }
 }
 
@@ -410,6 +412,27 @@ fn dither_cutout_levels(levels: &mut [Image]) {
 #[cfg(test)]
 mod dither_tests {
     use super::*;
+    #[test]
+    fn coverage_scaling_preserves_floor_for_all_alpha_bytes() {
+        let mut image = Image {
+            width: 16,
+            height: 16,
+            pixels: (0..=255).map(|a| [0, 0, 0, a]).collect(),
+        };
+        // Matching coverage keeps the scale at one. Exercise both clamp boundaries.
+        for bias in [-0.125, -0.025, 0.0, 0.125] {
+            for (i, p) in image.pixels.iter_mut().enumerate() {
+                p[3] = i as u8;
+            }
+            let coverage = alpha_test_coverage(&image, 0.5, 1.0);
+            scale_alpha_to_coverage(&mut image, coverage, 0.5, bias);
+            for (i, p) in image.pixels.iter().enumerate() {
+                let a = (alpha_float([0, 0, 0, i as u8]) + bias + 0.025).clamp(0.0, 1.0);
+                assert_eq!(p[3], (a * 255.0).floor() as u8);
+            }
+        }
+    }
+
     #[test]
     fn the_dither_only_runs_when_asked_for_and_from_its_size() {
         let cutout = |side: u32| Image {
