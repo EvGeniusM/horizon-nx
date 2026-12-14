@@ -129,3 +129,42 @@ class AtlasBenchTest(unittest.TestCase):
         self.assertIsNone(bench.paired_delta([10, 10, 10], [11, 9, 12]))
         self.assertIsNone(bench.paired_delta([10, 20, 30], [10.01, 20.01, 55]))
         self.assertEqual(bench.paired_delta([20, 20, 20], [18, 17, 16]), -3)
+
+class HookProfileTest(unittest.TestCase):
+    def test_nested_fuel_exhaustion_belongs_to_one_outer_hook(self):
+        rows = ["us,scene,event,values", "10,farm,frame,17,6,3,0.5,0",
+                "15,farm,hook,77,30,940,65536,fuel,1,0,8,88",
+                "18,farm,hook,99,45,370,131072,refused,3,16,24,99", "50,finish,end,0"]
+        scene = bench.analyse(rows)["scenes"]["farm"]
+        self.assertEqual(scene["outcomes"], {"fuel": 1, "refused": 1})
+        self.assertEqual(scene["stops"], 1)
+        self.assertEqual(scene["hooks"]["77"]["failure_hooks"], {"88": 1})
+        self.assertEqual(scene["hooks"]["99"]["traffic"], {"calls": 3, "in_bytes": 16, "out_bytes": 24})
+        self.assertEqual(scene["hooks"]["99"]["peak_bytes"], 131072)
+
+    def test_refusal_is_distinct_from_a_stopped_group_in_legacy_captures(self):
+        errors = set()
+        events = bench.runtime_errors("wasm refusal: libworld_atlas.so hook 27: refused", errors)
+        self.assertEqual(events, {"refused": 1})
+        self.assertFalse(errors)
+        rows = ["us,scene,event,values", "1,city,frame,20,10,5,0.5,0", "2,city,hook,99,15,50,100,refused",
+                "3,finish,end,0"]
+        report = bench.analyse(rows)
+        self.assertEqual(report["scenes"]["city"]["stops"], 0)
+        self.assertNotIn("city hook failure", report["errors"])
+        self.assertNotIn("fault or refused hook", report["errors"])
+
+    def test_distinguishes_continuous_backlog_from_wait_for_a_slot(self):
+        report = bench.analyse([
+            "us,scene,event,values",
+            "1000,city,probe,4,1,2,0,0,0,4,0,1,0,0,0",
+            "1200,city,probe,10,4,125,1,0,0,0,0,0,0,0,0",
+            "51000,city,probe,4,0,2,0,0,0,3,1,1,0,0,0",
+            "52000,city,probe,10,4,0,0,1,0,0,0,0,0,0,0",
+            "53000,finish,end,0"])
+        storage = report["scenes"]["city"]["storage"]
+        self.assertEqual(report["longest_continuous_backlog_ms"], 50)
+        self.assertEqual(storage["slot_wait_ms_peak"], 125)
+        self.assertEqual(storage["slot_wait_ms_end"], 0)
+        self.assertEqual(storage["resident_peak"], 4)
+        self.assertEqual(storage["decoding_peak"], 1)

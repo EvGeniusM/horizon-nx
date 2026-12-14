@@ -12,11 +12,14 @@ import json
 import math
 from pathlib import Path
 import shutil
-import statistics
 import struct
 import tomllib
+import uuid
 import zipfile
 
+import atlas_farm
+from atlas_farm import paired_delta as paired_delta
+import lab
 import ryujinx
 
 WORLD = "AtlasSpruce263"
@@ -26,23 +29,32 @@ PHASES = {1: "scan", 2: "save", 3: "radar.tick", 4: "draw_blips"}
 MARK = "chat /profiler mark "
 
 
-def route(short=False, atlas=True):
+def route(short=False, atlas=True, *, farm=None, capture=None):
     """Client ticks. Use wall time from the CSV for measured scene durations."""
     steps = {}
     tick = 0
 
     def scene(name, seconds, smoke, *actions):
         nonlocal tick
+        if name == "farm" and capture:
+            name += "_" + capture
         lines = [MARK + name]
         for action in actions:
             if action.startswith("chat "):
                 lines.append(action)
             elif atlas:
                 lines.append("chat /atlasbench " + action)
+        start = tick
         steps[str(tick)] = lines
         tick += round(20 * (smoke if short else seconds))
 
+        return start
+
     scene("setup", 3, 2, "start", "chat /gamemode spectator")
+    if farm:
+        atlas_farm.schedule(scene, steps, farm)
+        steps[str(tick)] = ["quit"]
+        return {"name": f"atlas-farm-{farm}-v1" + ("-smoke" if short else ""), "ticks": tick, "steps": steps}
     # At 60 fps the long route could overflow 240k events. Keep the 10s layer
     # windows and 90s drain, reducing time spent stationary on the same view.
     scene("city", 8, 6, "start", "chat /tp @s 1456.5 107 1069.5 180 10")
@@ -73,7 +85,7 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def stage(folder, nro, member, city, variant, smoke, *, runtime=None):
+def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None):
     """Never merge a save or replace a user's game, even on a retry."""
     game = folder / "bench"
     game.mkdir(parents=True, exist_ok=False)
@@ -116,20 +128,22 @@ def stage(folder, nro, member, city, variant, smoke, *, runtime=None):
         f"renderDistance:{distance}\nsimulationDistance:6\nmaxFps:60\nenableVsync:true\nfov:0.625\n")
     home = "" if smoke else f"/switch/{FOLDER}"
     resources = "resources" if smoke else "sdmc:/switch/Horizon/resources"
-    env = {
+    env = lab.game_env({
         "HORIZON_HOME": f"{home}/run-home", "HORIZON_LAUNCHER_HOME": f"{home}/launcher-home",
         "XDG_DATA_HOME": f"{home}/xdg-data", "XDG_CONFIG_HOME": f"{home}/xdg-config",
-        "HORIZON_LAUNCHER_NO_SELF_UPDATE": "1", "HORIZON_NO_AUDIO": "1",
         "HORIZON_STARTUP_TRACE": f"{home}/startup-trace.jsonl", "HORIZON_PROFILE": f"{home}/perf",
         "HORIZON_TICK_SCRIPT": f"{home}/route.json", "HORIZON_ATLAS_BENCH": WORLD,
-    }
+    })
     if smoke:
         env["HORIZON_NX_SKIP_ROMFS"] = "1"
     for key, xyz in POINTS.items():
         env[f"HORIZON_NX_TP_{key}"] = WORLD + " " + " ".join(map(str, xyz))
     args = (f"--game-dir bench --resources {resources} --name AtlasBench --world {WORLD}"
             f" --creative --render-distance {distance} --world-frames 24000 --timeout-seconds 600 --smoke-report {home}/report.json")
-    scenario = route(smoke, variant != "A")
+    # A and B have no radar positions to identify the layout. Tie the CSV
+    # to this particular manifest, including its world, member and settings.
+    capture = f"{farm}_{variant}_{uuid.uuid4().hex}" if farm else None
+    scenario = route(smoke, variant != "A", farm=farm, capture=capture)
     files = {"args.txt": args + "\n", "client.txt": "\n", "route.json": json.dumps(scenario, indent=2),
              "env.txt": "".join(f"{k}={v}\n" for k, v in env.items())}
     for filename, content in files.items():
@@ -149,19 +163,12 @@ def stage(folder, nro, member, city, variant, smoke, *, runtime=None):
                            [folder / "horizon.nro", *mods.glob("*.hmod"), game / "options.txt", game / "horizon-mods.txt",
                             game / "horizon-wasm-std.wasm", *mods.glob(".horizon-mod-data/world_atlas/*"),
                             *(folder / name for name in files)]}}
+    if farm:
+        world = game / "saves" / WORLD
+        files = [(str(p.relative_to(world)), digest(p)) for p in sorted(world.rglob("*")) if p.is_file()]
+        metadata.update(farm=farm, capture=capture, world_sha256=hashlib.sha256(json.dumps(files).encode()).hexdigest())
     with (folder / "bench.json").open("x") as f:
         json.dump(metadata, f, indent=2)
-
-
-def paired_delta(a, b):
-    """Conservative sign check for three paired repetitions, in the input units."""
-    if len(a) != 3 or len(b) != 3:
-        return None
-    differences = [y - x for x, y in zip(a, b)]
-    if min(differences) <= 0 <= max(differences):
-        return None
-    median = statistics.median(differences)
-    return median if max(differences) - min(differences) <= abs(median) else None
 
 
 def stats(samples):
@@ -179,8 +186,12 @@ def f32(word):
 def metrics(rows, errors):
     frames, hooks, phases = [], defaultdict(list), defaultdict(list)
     outcomes, storage, radar = Counter(), Counter(), Counter()
+    traffic, failed_hooks = defaultdict(Counter), defaultdict(Counter)
+    hook_outcomes = defaultdict(Counter)
     starts, uploads, state, queue, view = {}, {}, [], [], []
     last_upload = None
+    callback = None
+    candidates = []
     excluded = 0
     for us, event, data in rows:
         if event == "frame":
@@ -190,7 +201,18 @@ def metrics(rows, errors):
             else:
                 frames.append((wall, cpu, gpu, hud))
         elif event == "hook":
-            hook, duration, fuel, memory, status = data
+            hook, duration, fuel, memory, status, *detail = data
+            if callback:
+                phases[callback].append(int(duration))
+                callback = None
+            if status not in {"ok", "refused", "fault", "fuel"}:
+                errors.add("unknown hook outcome")
+            hook_outcomes[hook][status] += 1
+            if detail:
+                calls, incoming, outgoing, origin = map(int, detail)
+                traffic[hook].update(calls=calls, in_bytes=incoming, out_bytes=outgoing)
+                if status != "ok":
+                    failed_hooks[hook][str(origin)] += 1
             hooks[hook].append((int(duration), int(fuel), int(memory)))
             outcomes[status] += 1
         elif event == "probe":
@@ -220,7 +242,10 @@ def metrics(rows, errors):
                     storage["stale_snapshots"] += p[3] * (1 - p[8])
             elif p[0] == 6:
                 view.append(p)
+                callback = "atlas_frame"
             elif p[0] == 7:
+                callback = "atlas_hud"
+                radar["visible_peak"] = max(radar["visible_peak"], p[1])
                 for key, count in zip(("visible", "fill", "sprite", "icons"), p[1:5]):
                     radar[key] += count
             elif p[0] == 8:
@@ -230,6 +255,11 @@ def metrics(rows, errors):
                     uploads.setdefault(key, (us - rows[0][0]) / 1000)
             elif p[0] == 9:
                 radar["entities_seen"] += p[1]
+                candidates.append(p[1])
+            elif p[0] == 10:
+                for key, value in zip(("resident", "slot_wait_ms", "blocked", "decoding", "encoding"), p[1:6]):
+                    storage[key + "_peak"] = max(storage[key + "_peak"], value)
+                    storage[key + "_end"] = value
         else:
             raise ValueError(f"unknown event {event}")
     if starts:
@@ -242,13 +272,19 @@ def metrics(rows, errors):
               "over_16_pct": 100 * sum(x > 16.67 for x in wall) / max(1, len(wall)),
               "over_33_pct": 100 * sum(x > 33.33 for x in wall) / max(1, len(wall)),
               "duration_ms": (rows[-1][0] - rows[0][0]) / 1000,
+              "stops": outcomes["fault"] + outcomes["fuel"],
               "outcomes": outcomes, "phases_us": {k: stats(v) for k, v in phases.items()},
               "uploads_ms": uploads, "last_upload": last_upload, "storage": storage, "radar": radar,
               "hooks": {key: {"us": stats(t[0] for t in group), "fuel": stats(t[1] for t in group),
-                              "peak_bytes": max(t[2] for t in group)} for key, group in hooks.items()}}
+                              "peak_bytes": max(t[2] for t in group), "outcomes": hook_outcomes[key],
+                              "traffic": traffic.get(key), "failure_hooks": failed_hooks.get(key, {})} for key, group in hooks.items()}}
     for i, key in enumerate(("wall_ms", "cpu_ms", "gpu_ms", "hud_ms")):
         result[key] = stats(f[i] for f in frames)
+    result["active_ms"] = sum(wall)
+    if candidates:
+        result["min_entities"] = min(candidates)
     if state:
+        result["min_blips"] = min(p[11] for _, p in state)
         last = state[-1][1]
         result.update(pos=list(map(f32, last[1:4])), cave=bool(last[4]), auto=bool(last[6]),
                       radar_mask=last[7], band=last[5] - (1 << 32) if last[5] >= 2**31 else last[5],
@@ -285,12 +321,12 @@ def runtime_errors(log, errors):
             events["fuel" if "fuel exhausted" in line else "fault"] += 1
         elif "wasm refusal:" in line:
             events["refused"] += 1
-    if events:
+    if events["fuel"] or events["fault"]:
         errors.add("Atlas runtime error in game log")
     return events
 
 
-def analyse(lines, variant="B", log=None, *, warm=False):
+def analyse(lines, variant="B", log=None, *, warm=False, farm=None, smoke=False, capture=None):
     """The footer and observed positions matter. A script .done file proves neither."""
     reader = csv.reader(lines)
     if next(reader, None) != ["us", "scene", "event", "values"]:
@@ -323,7 +359,8 @@ def analyse(lines, variant="B", log=None, *, warm=False):
         errors.add("missing footer")
     elif end != "finish":
         errors.add("aborted route")
-    expected = [v[0][len(MARK):] for v in route()["steps"].values() if v[0].startswith(MARK)]
+    scenario = route(smoke, variant != "A", farm=farm, capture=capture)
+    expected = [v[0][len(MARK):] for v in scenario["steps"].values() if v[0].startswith(MARK)]
     if list(groups) != expected:
         errors.add("missing or reordered scenes")
     capture_errors = errors
@@ -335,11 +372,15 @@ def analyse(lines, variant="B", log=None, *, warm=False):
         prefix = "[CHAT] Teleported AtlasBench to "
         teleports = [line.partition(prefix)[2].strip() for line in log.splitlines() if prefix in line]
         targets = [(1456.5, 107, 1069.5)] + [POINTS[1], POINTS[2]] * 3 + [POINTS[1]]
+        if farm:
+            targets = [POINTS[1], POINTS[2], targets[0], atlas_farm.POSITION]
         if teleports != [", ".join(f"{n:.6f}" for n in point) for point in targets]:
             capture_errors.add("teleport log mismatch")
     faults = runtime_errors(log or "", errors)
     scenes = {}
     for name, rows in groups.items():
+        if capture and name == "farm_" + capture:
+            name = "farm"
         issues = set()
         s = scenes[name] = metrics(rows, issues)
         capture_errors.update(issues)
@@ -352,7 +393,7 @@ def analyse(lines, variant="B", log=None, *, warm=False):
             if s["hooks"] or "pos" in s:
                 errors.add("unexpected Atlas in A")
             continue
-        if set(s["outcomes"]) - {"ok"}:
+        if s["stops"]:
             errors.add(f"{name} hook failure")
         st = s["storage"]
         if any(st[k] for k in ("broken_peak", "retrying_peak", "read_errors", "write_errors")):
@@ -377,18 +418,22 @@ def analyse(lines, variant="B", log=None, *, warm=False):
                 errors.add(f"{name} wrong layer")
             if cave and s["band"] != -3:
                 errors.add(f"{name} wrong cave band")
-            if not upload.get("nonempty") or upload["kind"] != ("minimap_cave" if cave else "minimap_surface"):
+            if not farm and (not upload.get("nonempty") or upload["kind"] != ("minimap_cave" if cave else "minimap_surface")):
                 errors.add(f"{name} missing nonempty layer upload")
         if name == "city" and math.dist(s["pos"], (1456.5, 107, 1069.5)) > 1:
             errors.add("city teleport missed")
-        full = name in ("map", "reopen", "wide", "near") or name.startswith(("east", "west"))
+        full = name in ("pan", "map", "reopen", "wide", "near") or name.startswith(("east", "west"))
         if s["open"] != full:
             errors.add(f"{name} wrong screen")
         if full:
             zoom = .125 if name.startswith(("wide", "east", "west")) else 1.
             if s["zoom"] != zoom:
                 errors.add(f"{name} wrong zoom")
-            if name.startswith(("east", "west")):
+            if farm:
+                cx = atlas_farm.POSITION[0] + (1024 if name == "pan" else 0)
+                if abs(s["center"][0] - cx) > 1:
+                    errors.add(f"{name} pan missed")
+            elif name.startswith(("east", "west")):
                 cx = 2561.5 if name.startswith("east") else 1537.5
                 if abs(s["center"][0] - cx) > 1:
                     errors.add(f"{name} pan missed")
@@ -396,10 +441,10 @@ def analyse(lines, variant="B", log=None, *, warm=False):
                   or upload["kind"] not in ("preview", "detail") or upload["zoom"] != zoom
                   or upload["cave"] or s["image_cave"]):
                 errors.add(f"{name} incomplete texture")
-    if variant != "A":
-        if any(set(s["outcomes"]) - {"ok"} for s in scenes.values()):
-            errors.add("fault or refused hook")
-        if {p for s in scenes.values() for p in s["phases_us"]} != set(PHASES.values()):
+    if farm:
+        atlas_farm.validate(scenes, variant, farm, log or "", smoke, errors)
+    elif variant != "A":
+        if not set(PHASES.values()) <= {p for s in scenes.values() for p in s["phases_us"]}:
             capture_errors.add("missing phase")
         if not any("minimap_surface" in s["uploads_ms"] for s in scenes.values()):
             errors.add("no nonempty minimap")
@@ -422,6 +467,47 @@ def analyse(lines, variant="B", log=None, *, warm=False):
             "longest_continuous_backlog_ms": busy_max / 1000, "scenes": scenes}
 
 
+def farm_report(args):
+    """Bind the capture to the staged hashes and the measured Lite clock profile."""
+    if args.warm or not args.bench:
+        raise ValueError("farm runs require a fresh profile and its --bench bench.json")
+    meta = json.loads(args.bench.read_text())
+    smoke = meta["smoke"]
+    if (meta["farm"], meta["variant"]) != (args.farm, args.variant):
+        raise ValueError("wrong staged scene or variant")
+    if not smoke and (not args.repeat or not args.clocks or min(args.clocks) <= 0):
+        raise ValueError("supply --repeat 1..3 and --clocks CPU GPU RAM in MHz")
+    hashes = meta["sha256"].copy()
+    capture = meta["capture"]
+    if not capture.startswith(f"{args.farm}_{args.variant}_"):
+        raise ValueError("wrong capture identifier")
+    scenario = route(smoke, args.variant != "A", farm=args.farm, capture=capture)
+    route_hash = hashlib.sha256(json.dumps(scenario, indent=2).encode()).hexdigest()
+    if hashes.pop("route.json") != route_hash:
+        raise ValueError("unexpected route")
+    settings = hashlib.sha256(mod_settings(args.variant).encode()).hexdigest()
+    if hashes.pop("bench/horizon-mods.txt") != settings:
+        raise ValueError("wrong enabled mods")
+    member = None
+    if args.variant != "A":
+        name = next(n for n in ryujinx.MODS if n.startswith("world_atlas-"))
+        member = hashes.pop("bench/horizon-mods/" + name)
+        for key in ("hostile", "passive", "items", "players"):
+            path = "bench/horizon-mods/.horizon-mod-data/world_atlas/radar_" + key
+            if hashes.pop(path) != hashlib.sha256(str(args.variant == "C").lower().encode()).hexdigest():
+                raise ValueError("unexpected radar settings")
+        for key, value in [("layer", "0"), ("minimap_size", "72"), ("show_waypoints", "true"), ("arrow", "true")]:
+            path = "bench/horizon-mods/.horizon-mod-data/world_atlas/" + key
+            if hashes.pop(path) != hashlib.sha256(value.encode()).hexdigest():
+                raise ValueError("unexpected Atlas settings")
+    hashes["world"] = meta["world_sha256"]
+    with args.file.open() as f:
+        result = analyse(f, args.variant, read_log(args.log), farm=args.farm, smoke=smoke, capture=capture)
+    result.update(farm=args.farm, capture=capture, member=member, repeat=args.repeat, clocks=args.clocks,
+                  smoke=smoke, csv=digest(args.file), common=hashes, revision=meta["release"]["revision"])
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -436,14 +522,28 @@ def main():
     report.add_argument("file", type=Path)
     report.add_argument("--log", type=Path, required=True, help="matching latest.log or rotated .log.gz")
     report.add_argument("--warm", action="store_true", help="repeat entry, require region reads in B and C")
+    report.add_argument("--bench", type=Path, help="farm staging manifest")
+    report.add_argument("--repeat", type=int, choices=(1, 2, 3))
+    report.add_argument("--clocks", type=float, nargs=3, metavar=("CPU", "GPU", "RAM"), help="Lite MHz")
+    compare = commands.add_parser("compare", help="compare a matched farm series of 15 JSON reports")
+    compare.add_argument("reports", type=Path, nargs=15)
+    compare.add_argument("--before", required=True, help="ungrouped member SHA256")
+    compare.add_argument("--after", required=True, help="grouped member SHA256")
     for sub in (prepare, report):
+        sub.add_argument("--farm", choices=("dense", "sparse"), help="isolated farm with 100 cows")
         sub.add_argument("--variant", default="B", choices="ABC", help="A no Atlas, B no radar, C radar")
     args = parser.parse_args()
-    if args.action == "stage":
-        stage(args.folder, args.nro, args.member, args.city, args.variant, args.smoke, runtime=args.runtime)
+    if args.action == "compare":
+        runs = [json.loads(p.read_text()) for p in args.reports]
+        print(json.dumps(atlas_farm.compare(runs, args.before, args.after), indent=2, allow_nan=False))
+    elif args.action == "stage":
+        stage(args.folder, args.nro, args.member, args.city, args.variant, args.smoke, runtime=args.runtime, farm=args.farm)
     else:
-        with args.file.open() as f:
-            result = analyse(f, args.variant, read_log(args.log), warm=args.warm)
+        if args.farm:
+            result = farm_report(args)
+        else:
+            with args.file.open() as f:
+                result = analyse(f, args.variant, read_log(args.log), warm=args.warm)
         print(json.dumps(result, indent=2, allow_nan=False))
         if not result["complete"]:
             raise SystemExit(1)

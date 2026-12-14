@@ -18,9 +18,43 @@ pub enum Outcome {
     OutOfFuel,
 }
 
+/// One outer Atlas call, including any reentrant guest calls using its fuel.
+/// Count only payloads crossing the host API, excluding the diagnostic channel.
+#[derive(Default)]
+pub struct HookStats {
+    calls: u32,
+    incoming: u64,
+    outgoing: u64,
+    failure: Option<(u32, Outcome)>,
+}
+
+impl HookStats {
+    pub fn request(&mut self, bytes: u32) {
+        self.calls += 1;
+        self.incoming += u64::from(bytes);
+    }
+
+    pub fn reply(&mut self, bytes: u32) {
+        self.outgoing += u64::from(bytes);
+    }
+
+    pub fn observe(&mut self, id: u32, outcome: Outcome) {
+        // A fault stops the whole group. Only the first fault explains the stop,
+        // even if the outer guest later returns normally or traps while unwinding.
+        if matches!(outcome, Outcome::Ok)
+            || matches!(self.failure, Some((_, Outcome::Fault | Outcome::OutOfFuel)))
+        {
+            return;
+        }
+        if self.failure.is_none() || !matches!(outcome, Outcome::Refused) {
+            self.failure = Some((id, outcome));
+        }
+    }
+}
+
 enum Event {
     Frame([f32; 4], bool),
-    Hook(u32, u64, u64, usize, Outcome),
+    Hook(u32, u64, u64, usize, HookStats),
     Guest([u32; 12]),
 }
 
@@ -73,14 +107,19 @@ impl Run {
                 Event::Frame([wall, cpu, gpu, hud], excluded) => {
                     writeln!(w, "frame,{wall},{cpu},{gpu},{hud},{}", u8::from(*excluded))?
                 }
-                Event::Hook(id, elapsed, fuel, memory, outcome) => {
+                Event::Hook(id, elapsed, fuel, memory, sample) => {
+                    let (origin, outcome) = sample.failure.unwrap_or((0, Outcome::Ok));
                     let status = match outcome {
                         Outcome::Ok => "ok",
                         Outcome::Fault => "fault",
                         Outcome::OutOfFuel => "fuel",
                         Outcome::Refused => "refused",
                     };
-                    writeln!(w, "hook,{id},{elapsed},{fuel},{memory},{status}")?;
+                    writeln!(
+                        w,
+                        "hook,{id},{elapsed},{fuel},{memory},{status},{},{},{},{origin}",
+                        sample.calls, sample.incoming, sample.outgoing
+                    )?;
                 }
                 Event::Guest(values) => {
                     write!(w, "probe")?;
@@ -132,8 +171,8 @@ pub fn frame(ms: [f32; 4], excluded: bool) {
     record(|r| r.push(Event::Frame(ms, excluded)));
 }
 
-pub fn hook(id: u32, us: u64, fuel: u64, bytes: usize, outcome: Outcome) {
-    record(|r| r.push(Event::Hook(id, us, fuel, bytes, outcome)));
+pub fn hook(id: u32, us: u64, fuel: u64, bytes: usize, sample: HookStats) {
+    record(|r| r.push(Event::Hook(id, us, fuel, bytes, sample)));
 }
 
 // Fixed-size little-endian messages from the diagnostic world_atlas build. No guest-provided
@@ -168,14 +207,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nested_stop_survives_outer_success_and_a_refusal_is_not_a_stop() {
+        let mut run = Run::new();
+        let mut sample = HookStats::default();
+        sample.request(12);
+        sample.reply(8);
+        sample.observe(35, Outcome::Refused);
+        sample.request(4);
+        sample.observe(88, Outcome::OutOfFuel);
+        sample.observe(41, Outcome::Fault);
+        sample.observe(77, Outcome::Ok);
+        run.push(Event::Hook(77, 52, 999, 65536, sample));
+        let mut output = Vec::new();
+        run.write(&mut output).unwrap();
+        let csv = String::from_utf8(output).unwrap();
+        assert_eq!(csv.lines().filter(|l| l.contains(",hook,")).count(), 1);
+        assert!(csv.contains(",hook,77,52,999,65536,fuel,2,16,8,88"));
+    }
+
+    #[test]
     fn incomplete_and_overflowing_runs_cannot_look_complete() {
         let mut run = Run::new();
         run.mark("intro");
         run.push(Event::Frame([25., 8., -1., 1.], true));
         run.mark("city");
         run.push(Event::Frame([15., 6., 5., 0.3], false));
-        run.push(Event::Hook(7, 35, 420, 65536, Outcome::Refused));
-        run.push(Event::Hook(7, 43, 500, 65536, Outcome::OutOfFuel));
+        let mut refused = HookStats::default();
+        refused.observe(7, Outcome::Refused);
+        run.push(Event::Hook(7, 35, 420, 65536, refused));
+        let mut exhausted = HookStats::default();
+        exhausted.observe(7, Outcome::OutOfFuel);
+        run.push(Event::Hook(7, 43, 500, 65536, exhausted));
         let mut output = Vec::new();
         run.write(&mut output).unwrap();
         let csv = String::from_utf8(output).unwrap();

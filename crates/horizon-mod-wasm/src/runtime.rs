@@ -189,6 +189,8 @@ pub(crate) struct State {
     path: Vec<(Arc<str>, u32)>,
     refusals: std::collections::HashSet<String>,
     call_budget: u64,
+    #[cfg(target_os = "horizon")]
+    atlas: Option<horizon_mod_runtime::atlas_bench::HookStats>,
     group: usize,
     lending: Arc<AtomicUsize>,
 }
@@ -211,6 +213,8 @@ impl State {
             path: Vec::with_capacity(64),
             refusals: Default::default(),
             call_budget: 0,
+            #[cfg(target_os = "horizon")]
+            atlas: None,
             group: 0,
             lending: Arc::default(),
         }
@@ -909,6 +913,10 @@ fn host(
     );
     #[cfg(feature = "test-copy-probe")]
     crate::copy_probe::record(false, input.len());
+    #[cfg(target_os = "horizon")]
+    if let Some(sample) = &mut caller.data_mut().atlas {
+        sample.request(len);
+    }
     let mut reply = std::mem::take(&mut caller.data_mut().replies[depth]);
     reply.clear();
     let cx = &mut *caller.data_mut().cx as *mut Cx;
@@ -962,6 +970,10 @@ fn host(
     let size = u32::try_from(reply.bytes().len()).map_err(guest_error)?;
     if size != 0 && size <= cap {
         memory.write(&mut caller, out as usize, reply.bytes())?;
+        #[cfg(target_os = "horizon")]
+        if let Some(sample) = &mut caller.data_mut().atlas {
+            sample.reply(size);
+        }
         #[cfg(feature = "test-copy-probe")]
         crate::copy_probe::record(true, reply.bytes().len());
     }
@@ -979,6 +991,13 @@ fn host_reply(mut caller: Caller<'_, State>, ptr: u32) -> WasmResult<()> {
     let result = memory.write(&mut caller, ptr as usize, reply.bytes());
     caller.data_mut().replies[depth] = reply;
     result?;
+    #[cfg(target_os = "horizon")]
+    {
+        let size = caller.data().replies[depth].bytes().len() as u32;
+        if let Some(sample) = &mut caller.data_mut().atlas {
+            sample.reply(size);
+        }
+    }
     #[cfg(feature = "test-copy-probe")]
     crate::copy_probe::record(true, caller.data().replies[depth].bytes().len());
     Ok(())
@@ -1389,6 +1408,10 @@ impl WasmMod {
         let measurement =
             (top && horizon_mod_runtime::atlas_bench::active() && self.id.as_ref() == ATLAS_MEMBER)
                 .then(Instant::now);
+        #[cfg(target_os = "horizon")]
+        if top {
+            store.data_mut().atlas = measurement.map(|_| Default::default());
+        }
         let panic_stop = PoisonOnPanic(&self.running.poisoned);
         let result = (|| -> Result<R, CallError> {
             if top {
@@ -1458,6 +1481,10 @@ impl WasmMod {
         let absent =
             matches!(result, Err(CallError::Refused(_))) && self.missing.binary_search(&id).is_ok();
         if absent {
+            #[cfg(target_os = "horizon")]
+            if top {
+                store.data_mut().atlas = None;
+            }
             drop(panic_stop);
             drop(resources);
             drop(scope);
@@ -1465,7 +1492,7 @@ impl WasmMod {
             return Ok(None);
         }
         #[cfg(target_os = "horizon")]
-        if let Some(start) = measurement {
+        if let Some(sample) = &mut store.data_mut().atlas {
             use horizon_mod_runtime::atlas_bench::{self, Outcome};
             let outcome = match &result {
                 Ok(_) => Outcome::Ok,
@@ -1477,13 +1504,21 @@ impl WasmMod {
                 }
                 Err(CallError::Fault(_)) => Outcome::Fault,
             };
-            atlas_bench::hook(
-                id,
-                start.elapsed().as_micros() as u64,
-                budget.saturating_sub(store.get_fuel().expect("fuel enabled")),
-                store.data().memory.map_or(0, |m| m.data_size(&store)),
-                outcome,
-            );
+            sample.observe(id, outcome);
+            if let Some(start) = measurement {
+                let sample = store
+                    .data_mut()
+                    .atlas
+                    .take()
+                    .expect("active Atlas measurement");
+                atlas_bench::hook(
+                    id,
+                    start.elapsed().as_micros() as u64,
+                    budget.saturating_sub(store.get_fuel().expect("fuel enabled")),
+                    store.data().memory.map_or(0, |m| m.data_size(&store)),
+                    sample,
+                );
+            }
         }
         if result.is_err() {
             horizon_mod_runtime::dispatch_failures::record_dispatch_failure();
