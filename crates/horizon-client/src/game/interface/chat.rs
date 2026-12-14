@@ -3,6 +3,9 @@
 #[cfg(test)]
 #[path = "chat/suggestion_completion_tests.rs"]
 mod suggestion_completion_tests;
+#[cfg(all(feature = "horizon-extras", any(target_os = "horizon", test)))]
+#[path = "chat/teleport_alias.rs"]
+mod teleport_alias;
 
 use super::{Game, Screen};
 use horizon_client::{
@@ -1378,6 +1381,15 @@ impl Game<'_> {
     /// so a control-socket `chat` cannot send what the player's setting hides.
     pub(super) fn handle_chat_input(&mut self, message: &str) {
         let message = normalize_chat_message(message);
+        #[cfg(all(feature = "horizon-extras", any(target_os = "horizon", test)))]
+        let message = self
+            .integrated
+            .as_ref()
+            .filter(|_| !self.is_published())
+            .and_then(|server| {
+                teleport_alias::expand(&message, &server.save_folder, |key| std::env::var(key).ok())
+            })
+            .unwrap_or(message);
         if message.is_empty() || !self.chat_abilities().allows(&message) {
             return;
         }
