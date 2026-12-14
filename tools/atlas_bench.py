@@ -6,6 +6,7 @@ the original city and SD profiles outside the checkout. See --help for usage.
 import argparse
 from collections import Counter, defaultdict
 import csv
+import gzip
 import hashlib
 import json
 import math
@@ -157,7 +158,8 @@ def paired_delta(a, b):
     differences = [y - x for x, y in zip(a, b)]
     if min(differences) <= 0 <= max(differences):
         return None
-    return statistics.median(differences)
+    median = statistics.median(differences)
+    return median if max(differences) - min(differences) <= abs(median) else None
 
 
 def stats(samples):
@@ -176,6 +178,7 @@ def metrics(rows, errors):
     frames, hooks, phases = [], defaultdict(list), defaultdict(list)
     outcomes, storage, radar = Counter(), Counter(), Counter()
     starts, uploads, state, queue, view = {}, {}, [], [], []
+    last_upload = None
     excluded = 0
     for us, event, data in rows:
         if event == "frame":
@@ -218,9 +221,11 @@ def metrics(rows, errors):
             elif p[0] == 7:
                 for key, count in zip(("visible", "fill", "sprite", "icons"), p[1:5]):
                     radar[key] += count
-            elif p[0] == 8 and p[6]:
-                key = ("minimap", "preview", "detail")[p[1]]
-                uploads.setdefault(key, (us - rows[0][0]) / 1000)
+            elif p[0] == 8:
+                key = ("minimap_cave" if p[7] else "minimap_surface", "preview", "detail")[p[1]]
+                last_upload = dict(kind=key, nonempty=bool(p[6]), cave=bool(p[7]), zoom=f32(p[5]))
+                if last_upload["nonempty"]:
+                    uploads.setdefault(key, (us - rows[0][0]) / 1000)
             elif p[0] == 9:
                 radar["entities_seen"] += p[1]
         else:
@@ -236,7 +241,7 @@ def metrics(rows, errors):
               "over_33_pct": 100 * sum(x > 33.33 for x in wall) / max(1, len(wall)),
               "duration_ms": (rows[-1][0] - rows[0][0]) / 1000,
               "outcomes": outcomes, "phases_us": {k: stats(v) for k, v in phases.items()},
-              "uploads_ms": uploads, "storage": storage, "radar": radar,
+              "uploads_ms": uploads, "last_upload": last_upload, "storage": storage, "radar": radar,
               "hooks": {key: {"us": stats(t[0] for t in group), "fuel": stats(t[1] for t in group),
                               "peak_bytes": max(t[2] for t in group)} for key, group in hooks.items()}}
     for i, key in enumerate(("wall_ms", "cpu_ms", "gpu_ms", "hud_ms")):
@@ -252,14 +257,38 @@ def metrics(rows, errors):
         result.update(open=bool(v[1]), zoom=f32(v[2]), center=list(map(f32, v[3:5])),
                       texture=v[5], image_cave=bool(v[7]), covers=bool(v[8]))
     if queue:
-        for i, key in enumerate(("dirty", "waiting", "retrying", "broken", "warning"), 1):
+        for i, key in enumerate(("dirty", "waiting", "retrying", "broken", "warning",
+                                 "surface_loaded", "cave_loaded", "surface_chunks", "cave_chunks",
+                                 "retired", "legend_dirty"), 1):
             storage[key + "_peak"] = max(p[i] for _, p in queue)
             storage[key + "_end"] = queue[-1][1][i]
         storage["chunks_end"] = queue[-1][1][8:10]
     return result
 
 
-def analyse(lines, variant="B"):
+def read_log(path):
+    """Horizon archives latest.log at the next launch, including a warm rerun."""
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", encoding="utf-8", errors="replace") as stream:
+        return stream.read()
+
+
+def runtime_errors(log, errors):
+    """Nested failures can stop the group even if its outer hook returned OK."""
+    events = Counter()
+    for line in log.splitlines():
+        if "libworld_atlas.so" not in line:
+            continue
+        if "stopped its group" in line:
+            events["fuel" if "fuel exhausted" in line else "fault"] += 1
+        elif "wasm refusal:" in line:
+            events["refused"] += 1
+    if events:
+        errors.add("Atlas runtime error in game log")
+    return events
+
+
+def analyse(lines, variant="B", log=None, *, warm=False):
     """The footer and observed positions matter. A script .done file proves neither."""
     reader = csv.reader(lines)
     if next(reader, None) != ["us", "scene", "event", "values"]:
@@ -295,37 +324,59 @@ def analyse(lines, variant="B"):
     expected = [v[0][len(MARK):] for v in route()["steps"].values() if v[0].startswith(MARK)]
     if list(groups) != expected:
         errors.add("missing or reordered scenes")
+    capture_errors = errors
+    errors = set()
+    if not log:
+        capture_errors.add("missing companion game log")
+    else:
+        # A has no guest position samples. Check the same eight destinations in every run.
+        prefix = "[CHAT] Teleported AtlasBench to "
+        teleports = [line.partition(prefix)[2].strip() for line in log.splitlines() if prefix in line]
+        targets = [(1456.5, 107, 1069.5)] + [POINTS[1], POINTS[2]] * 3 + [POINTS[1]]
+        if teleports != [", ".join(f"{n:.6f}" for n in point) for point in targets]:
+            capture_errors.add("teleport log mismatch")
+    faults = runtime_errors(log or "", errors)
     scenes = {}
     for name, rows in groups.items():
         issues = set()
         s = scenes[name] = metrics(rows, issues)
-        errors.update(issues)
-        if name == "finish":
-            continue
-        if not s["hud_ms"] and name != "setup":
-            errors.add("HUD spans unavailable")
+        capture_errors.update(issues)
+        if name not in ("setup", "finish"):
+            if not s["hud_ms"]:
+                capture_errors.add("HUD spans unavailable")
+            if s["excluded"]:
+                capture_errors.add(f"{name} interrupted")
         if variant == "A":
             if s["hooks"] or "pos" in s:
                 errors.add("unexpected Atlas in A")
             continue
         if set(s["outcomes"]) - {"ok"}:
             errors.add(f"{name} hook failure")
-        if not s["hooks"] or "pos" not in s or "open" not in s or "dirty_end" not in s["storage"]:
-            errors.add(f"{name} missing Atlas telemetry")
-            continue
-        if s["radar_mask"] != (15 if variant == "C" else 0) or not s["auto"]:
-            errors.add(f"{name} settings mismatch")
         st = s["storage"]
         if any(st[k] for k in ("broken_peak", "warning_peak", "read_errors", "write_errors")):
             errors.add(f"{name} storage error")
+        if name == "idle" and any(st[k + "_end"] for k in ("dirty", "waiting", "retrying", "retired", "legend_dirty")):
+            errors.add("idle backlog")
+        if name == "finish":
+            continue
+        if not s["hooks"] or "pos" not in s or "open" not in s or "dirty_end" not in st:
+            capture_errors.add(f"{name} missing Atlas telemetry")
+            continue
+        if s["radar_mask"] != (15 if variant == "C" else 0) or not s["auto"]:
+            errors.add(f"{name} settings mismatch")
         if name == "setup":
             continue
+        upload = s["last_upload"] or {}
         if name.startswith(("surface", "cave")) or name in ("return", "idle"):
             cave = name.startswith("cave")
             if math.dist(s["pos"], POINTS[2 if cave else 1]) > 1:
                 errors.add(f"{name} teleport missed")
             if s["cave"] != cave or s["image_cave"] != cave or s["texture"] != 1:
                 errors.add(f"{name} wrong layer")
+            if cave and s["band"] != -3:
+                errors.add(f"{name} wrong cave band")
+            if not upload.get("nonempty") or upload["kind"] != ("minimap_cave" if cave else "minimap_surface"):
+                errors.add(f"{name} missing nonempty layer upload")
         if name == "city" and math.dist(s["pos"], (1456.5, 107, 1069.5)) > 1:
             errors.add("city teleport missed")
         full = name in ("map", "reopen", "wide", "near") or name.startswith(("east", "west"))
@@ -339,22 +390,30 @@ def analyse(lines, variant="B"):
                 cx = 2561.5 if name.startswith("east") else 1537.5
                 if abs(s["center"][0] - cx) > 1:
                     errors.add(f"{name} pan missed")
-            elif s["texture"] != 2 or not s["covers"]:
+            elif (s["texture"] != 2 or not s["covers"] or not upload.get("nonempty")
+                  or upload["kind"] not in ("preview", "detail") or upload["zoom"] != zoom
+                  or upload["cave"] or s["image_cave"]):
                 errors.add(f"{name} incomplete texture")
     if variant != "A":
         if any(set(s["outcomes"]) - {"ok"} for s in scenes.values()):
             errors.add("fault or refused hook")
         if {p for s in scenes.values() for p in s["phases_us"]} != set(PHASES.values()):
-            errors.add("missing phase")
-        if not any("minimap" in s["uploads_ms"] for s in scenes.values()):
+            capture_errors.add("missing phase")
+        if not any("minimap_surface" in s["uploads_ms"] for s in scenes.values()):
             errors.add("no nonempty minimap")
         if not {"preview", "detail"} <= set(scenes.get("map", {}).get("uploads_ms", {})):
             errors.add("missing map preview or detail")
-        if not any(s["storage"]["write_bytes"] or s["storage"]["read_bytes"] for s in scenes.values()):
-            errors.add("no region I/O observed")
+        stores = [s["storage"] for s in scenes.values()]
+        if warm and not any(st["read_bytes"] for st in stores):
+            errors.add("no successful region reads")
+        if not warm or any(st["dirty_peak"] or st["write_attempts"] for st in stores):
+            if not any(st["write_bytes"] for st in stores):
+                errors.add("no successful region writes")
         if not any(s["storage"].get("chunks_end", [0, 0])[1] for s in scenes.values()):
             errors.add("no cave chunks scanned")
-    return {"complete": not errors, "errors": sorted(errors), "variant": variant,
+    return {"captured": not capture_errors, "complete": not (capture_errors or errors),
+            "capture_errors": sorted(capture_errors), "errors": sorted(capture_errors | errors),
+            "runtime_errors": faults, "variant": variant, "warm": warm,
             "longest_continuous_backlog_ms": busy_max / 1000, "scenes": scenes}
 
 
@@ -370,6 +429,8 @@ def main():
     prepare.add_argument("--smoke", action="store_true", help="short route on an isolated emulator SD")
     report = commands.add_parser("report")
     report.add_argument("file", type=Path)
+    report.add_argument("--log", type=Path, required=True, help="matching latest.log or rotated .log.gz")
+    report.add_argument("--warm", action="store_true", help="repeat entry, require region reads in B and C")
     for sub in (prepare, report):
         sub.add_argument("--variant", default="B", choices="ABC", help="A no Atlas, B no radar, C radar")
     args = parser.parse_args()
@@ -377,7 +438,7 @@ def main():
         stage(args.folder, args.nro, args.member, args.city, args.variant, args.smoke, runtime=args.runtime)
     else:
         with args.file.open() as f:
-            result = analyse(f, args.variant)
+            result = analyse(f, args.variant, read_log(args.log), warm=args.warm)
         print(json.dumps(result, indent=2, allow_nan=False))
         if not result["complete"]:
             raise SystemExit(1)

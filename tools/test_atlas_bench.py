@@ -1,3 +1,4 @@
+import gzip
 import tempfile
 import unittest
 from pathlib import Path
@@ -43,6 +44,60 @@ class AtlasBenchTest(unittest.TestCase):
         self.assertIn("missing footer", report["errors"])
         self.assertIn("unpaired phase", report["errors"])
 
+    def test_a_late_blank_cave_upload_invalidates_the_previous_one(self):
+        samples = [(3, "probe", [8, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0]),
+                   (5, "probe", [8, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0])]
+        scene = bench.metrics(samples, set())
+        self.assertEqual(scene["uploads_ms"]["minimap_cave"], 0)
+        self.assertFalse(scene["last_upload"]["nonempty"])
+
+    def test_a_read_does_not_confirm_a_write_and_shutdown_errors_count(self):
+        report = bench.analyse([
+            "us,scene,event,values", "1,idle,probe,5,1,400,1,0,0,0,0,0,0,0,0",
+            "2,idle,probe,4,4,50,1,0,0,3,2,1,0,0,1",
+            "3,finish,probe,5,2,400,0,1,0,0,0,0,0,0,0", "4,finish,end,0"])
+        self.assertIn("no successful region writes", report["errors"])
+        self.assertIn("finish storage error", report["errors"])
+        self.assertIn("idle backlog", report["errors"])
+
+    def test_nested_fault_in_companion_log_invalidates_outer_success(self):
+        errors = set()
+        events = bench.runtime_errors(
+            "wasm mod libworld_atlas.so stopped its group: Hook 15, depth 2, "
+            "active execution budget 5000000: fuel exhausted (budget 5000000)\n"
+            "wasm refusal: libworld_atlas.so hook 27: refused\n"
+            "wasm mod libother.so stopped its group: unrelated", errors)
+        self.assertEqual(events, {"fuel": 1, "refused": 1})
+        self.assertIn("Atlas runtime error in game log", errors)
+
+    def test_second_launch_rotates_the_first_log_to_gzip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            message = "[CHAT] Teleported AtlasBench to 1537.500000, 82.000000, 1027.500000"
+            (root / "latest.log").write_text(message)
+            (root / "first.log.gz").write_bytes(gzip.compress(message.encode()))
+            for name in ("latest.log", "first.log.gz"):
+                with self.subTest(name=name):
+                    self.assertEqual(bench.read_log(root / name), message)
+
+    def test_control_needs_the_actual_teleports_in_order(self):
+        high = "[CHAT] Teleported AtlasBench to 1537.500000, 82.000000, 1027.500000"
+        low = "[CHAT] Teleported AtlasBench to 1529.500000, -37.000000, 1016.500000"
+        first = "[CHAT] Teleported AtlasBench to 1456.500000, 107.000000, 1069.500000"
+        rows = ["us,scene,event,values", "4,finish,end,0"]
+        ok = [first] + [high, low] * 3 + [high]
+        self.assertNotIn("teleport log mismatch", bench.analyse(rows, "A", "\n".join(ok))["errors"])
+        ok[3] = low
+        self.assertIn("teleport log mismatch", bench.analyse(rows, "A", "\n".join(ok))["errors"])
+
+    def test_warm_run_requires_readback_and_clean_regions_need_no_rewrite(self):
+        rows = ["us,scene,event,values", "1,idle,probe,5,1,400,1,0,0,0,0,0,0,0,0",
+                "2,idle,probe,4,0,0,0,0,0,1,1,1,1,0,0", "3,finish,end,0"]
+        warm = bench.analyse(rows, warm=True)
+        self.assertNotIn("no successful region writes", warm["errors"])
+        self.assertNotIn("no successful region reads", warm["errors"])
+        self.assertIn("no successful region reads", bench.analyse(rows[:1] + rows[2:], warm=True)["errors"])
+
     def test_only_fresh_profile_folders_can_be_staged(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "bench"
@@ -52,4 +107,5 @@ class AtlasBenchTest(unittest.TestCase):
 
     def test_three_disagreeing_pairs_are_inconclusive(self):
         self.assertIsNone(bench.paired_delta([10, 10, 10], [11, 9, 12]))
+        self.assertIsNone(bench.paired_delta([10, 20, 30], [10.01, 20.01, 55]))
         self.assertEqual(bench.paired_delta([20, 20, 20], [18, 17, 16]), -3)
