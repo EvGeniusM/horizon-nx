@@ -43,22 +43,24 @@ def route(short=False, atlas=True):
         tick += round(20 * (smoke if short else seconds))
 
     scene("setup", 3, 2, "start", "chat /gamemode spectator")
-    scene("city", 30, 6, "start", "chat /tp @s 1456.5 107 1069.5 180 10")
-    scene("map", 30, 5, "open")
+    # At 60 fps the long route could overflow 240k events. Keep the 10s layer
+    # windows and 90s drain, reducing time spent stationary on the same view.
+    scene("city", 8, 6, "start", "chat /tp @s 1456.5 107 1069.5 180 10")
+    scene("map", 12, 5, "open")
     for i in range(1, 4):
         scene(f"surface{i}", 10, 3, *(["close"] if i == 1 else []), "chat 1")
         scene(f"cave{i}", 10, 3, "chat 2")
     scene("return", 10, 3, "chat 1")
-    scene("reopen", 10, 4, "open")
-    scene("wide", 10, 4, "wide")
+    scene("reopen", 5, 4, "open")
+    scene("wide", 5, 4, "wide")
     for i in range(1, 11):
-        scene(f"east{i}", 1.5, .5, "east")
-        scene(f"west{i}", 1.5, .5, "west")
-    scene("near", 15, 5, "near")
+        scene(f"east{i}", .5, .5, "east")
+        scene(f"west{i}", .5, .5, "west")
+    scene("near", 6, 5, "near")
     scene("idle", 90, 10, "close")
     scene("finish", 1, 1)
     steps[str(tick)] = ["quit"]
-    return {"name": "atlas-sp-v1" + ("-smoke" if short else ""), "ticks": tick, "steps": steps}
+    return {"name": "atlas-sp-v1-smoke" if short else "atlas-sp-v2", "ticks": tick, "steps": steps}
 
 
 def mod_settings(variant):
@@ -353,7 +355,7 @@ def analyse(lines, variant="B", log=None, *, warm=False):
         if set(s["outcomes"]) - {"ok"}:
             errors.add(f"{name} hook failure")
         st = s["storage"]
-        if any(st[k] for k in ("broken_peak", "warning_peak", "read_errors", "write_errors")):
+        if any(st[k] for k in ("broken_peak", "retrying_peak", "read_errors", "write_errors")):
             errors.add(f"{name} storage error")
         if name == "idle" and any(st[k + "_end"] for k in ("dirty", "waiting", "retrying", "retired", "legend_dirty")):
             errors.add("idle backlog")
@@ -411,7 +413,10 @@ def analyse(lines, variant="B", log=None, *, warm=False):
                 errors.add("no successful region writes")
         if not any(s["storage"].get("chunks_end", [0, 0])[1] for s in scenes.values()):
             errors.add("no cave chunks scanned")
-    return {"captured": not capture_errors, "complete": not (capture_errors or errors),
+    warnings = [name for name, s in scenes.items() if s["storage"]["warning_peak"]]
+    if warnings:
+        errors.add("storage warning")
+    return {"storage_warnings": warnings, "captured": not capture_errors, "complete": not (capture_errors or errors),
             "capture_errors": sorted(capture_errors), "errors": sorted(capture_errors | errors),
             "runtime_errors": faults, "variant": variant, "warm": warm,
             "longest_continuous_backlog_ms": busy_max / 1000, "scenes": scenes}

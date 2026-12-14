@@ -25,6 +25,26 @@ class AtlasBenchTest(unittest.TestCase):
         self.assertEqual(bench.route(atlas=False)["ticks"], scenario["ticks"])
         self.assertFalse(any("atlasbench" in s for v in bench.route(atlas=False)["steps"].values() for s in v))
 
+    def test_route_leaves_headroom_at_sixty_fps_and_preserves_storage_windows(self):
+        scenario = bench.route()
+        steps = list(scenario["steps"].items())
+        names = {cmd[0].removeprefix(bench.MARK): int(tick) for tick, cmd in steps}
+        # Ryujinx B: about 12-13 events per frame and 13 per tick. Allow 14 each.
+        self.assertLess(scenario["ticks"] * (14 + 3 * 14), 240_000)
+        self.assertEqual(names["finish"] - names["idle"], 90 * 20)
+        for i in range(1, 4):
+            self.assertEqual(names[f"cave{i}"] - names[f"surface{i}"], 10 * 20)
+            back = "return" if i == 3 else f"surface{i+1}"
+            self.assertEqual(names[back] - names[f"cave{i}"], 10 * 20)
+
+    def test_busy_cache_does_not_count_as_a_failed_sd_write(self):
+        report = bench.analyse([
+            "us,scene,event,values", "1,cave1,probe,4,4,0,0,0,1,4,0,100,0,0,0",
+            "2,cave1,probe,5,2,400,1,0,0,0,0,1,0,0,0", "3,finish,end,0"])
+        self.assertIn("storage warning", report["errors"])
+        self.assertNotIn("cave1 storage error", report["errors"])
+        self.assertEqual(report["storage_warnings"], ["cave1"])
+
     def test_missing_gpu_is_unknown_and_excluded_frames_do_not_skew_fps(self):
         report = bench.analyse([
             "us,scene,event,values", "1,city,frame,400,40,20,30,1", "2,city,frame,16,5,-1,0.4,0",
