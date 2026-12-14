@@ -10,6 +10,9 @@ import struct
 import subprocess
 import tempfile
 
+import lab
+from switch_test_profile import write_test_config
+
 BUILD = Path.home() / "horizon-build"
 PACKAGES = Path(__file__).resolve().parents[2] / "horizon-mods/packages"
 MODS = {
@@ -68,7 +71,7 @@ def stage(profile, nro, packages, resources):
     sd = profile / "sdcard"
     mods = sd / "Horizon/horizon-mods"
     mods.mkdir(parents=True)
-    ensure_client(sd)
+    write_test_config(sd, emulator=True)
     check(Path(shutil.copyfile(nro, sd / "horizon.nro")), digest)
     for name, sha in MODS.items():
         check(Path(shutil.copyfile(packages / name, mods / name)), sha)
@@ -76,8 +79,6 @@ def stage(profile, nro, packages, resources):
         shutil.copytree(resources, sd / "resources")
     else:
         print("No prepared resources. Boot test only.")
-    (sd / "args.txt").write_text("--game-dir Horizon --resources resources --name HorizonTest\n")
-    (sd / "env.txt").write_text("HORIZON_NO_AUDIO=1\nHORIZON_NX_SKIP_ROMFS=1\n")
     (profile / "run.json").write_text(json.dumps(
         dict(release=release, nro=digest, mods=MODS), indent=2) + "\n")
 
@@ -152,10 +153,12 @@ def main():
         shutil.copyfile(template / "Config.json", profile / "Config.json")
         stage(profile, nro, PACKAGES, args.resources)
     print("Ryujinx profile:", windows(profile), flush=True)
-    env = os.environ.copy()
-    for key in ("HORIZON_HOME", "HORIZON_LAUNCHER_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"):
-        env[key] = tempfile.mkdtemp(dir=profile)
-    env.update(HORIZON_LAUNCHER_NO_SELF_UPDATE="1", HORIZON_NO_AUDIO="1")
+    env = lab.game_env(
+        HORIZON_HOME=tempfile.mkdtemp(dir=profile),
+        HORIZON_LAUNCHER_HOME=tempfile.mkdtemp(dir=profile),
+        XDG_DATA_HOME=tempfile.mkdtemp(dir=profile),
+        XDG_CONFIG_HOME=tempfile.mkdtemp(dir=profile),
+    )
     previous = reports(profile)
     path = game_log(profile)
     if path.exists():

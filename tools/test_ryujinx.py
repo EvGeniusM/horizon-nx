@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import ryujinx
+import switch_test_profile
 
 
 class RyujinxTest(unittest.TestCase):
@@ -46,9 +47,25 @@ class RyujinxTest(unittest.TestCase):
         self.assertTrue((sd / "resources/sample").exists())
         self.assertTrue((sd / "client.txt").is_file())
         self.assertIn("HORIZON_NX_SKIP_ROMFS=1", (sd / "env.txt").read_text().splitlines())
+        self.assertIn("HORIZON_PROFILE=/perf", (sd / "env.txt").read_text().splitlines())
+        self.assertTrue((sd / "perf").is_dir())
         self.assertEqual((sd / "horizon.nro").read_bytes(), self.data)
         with self.assertRaises(FileExistsError):
             ryujinx.stage(profile, self.nro, self.root, resources)
+
+    def test_switch_capture_stays_with_the_test_nro(self):
+        folder = self.root / "Horizon-036M-Atlas-SP"
+        folder.mkdir()
+        switch_test_profile.write_test_config(folder)
+        env = (folder / "env.txt").read_text().splitlines()
+        self.assertIn("HORIZON_PROFILE=/switch/Horizon-036M-Atlas-SP/perf", env)
+        self.assertTrue((folder / "perf").is_dir())
+        self.assertIn("--game-dir ../Horizon", (folder / "args.txt").read_text())
+        self.assertTrue((folder / "client.txt").is_file())
+        (folder / "env.txt").write_text("HORIZON_PROFILE=\n")
+        with self.assertRaises(FileExistsError):
+            switch_test_profile.write_test_config(folder)
+        self.assertEqual((folder / "env.txt").read_text(), "HORIZON_PROFILE=\n")
 
     def test_existing_profile_gets_missing_client_marker_only(self):
         sd = self.root / "sdcard"
