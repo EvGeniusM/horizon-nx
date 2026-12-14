@@ -29,7 +29,7 @@ PHASES = {1: "scan", 2: "save", 3: "radar.tick", 4: "draw_blips"}
 MARK = "chat /profiler mark "
 
 
-def route(short=False, atlas=True, *, farm=None, capture=None):
+def route(short=False, atlas=True, *, farm=None, capture=None, route_version=atlas_farm.VERSION):
     """Client ticks. Use wall time from the CSV for measured scene durations."""
     steps = {}
     tick = 0
@@ -48,13 +48,17 @@ def route(short=False, atlas=True, *, farm=None, capture=None):
         steps[str(tick)] = lines
         tick += round(20 * (smoke if short else seconds))
 
-        return start
+        return range(start, tick)
 
-    scene("setup", 3, 2, "start", "chat /gamemode spectator")
+    # Cold Ryujinx can queue teleports for 30 s after the client enters.
+    # Preserve the shorter hardware setup and all archived route hashes.
+    setup_smoke = 32 if farm and route_version >= 2 else 2
+    scene("setup", 3, setup_smoke, "start", "chat /gamemode spectator")
     if farm:
-        atlas_farm.schedule(scene, steps, farm)
+        atlas_farm.schedule(scene, steps, farm, route_version)
         steps[str(tick)] = ["quit"]
-        return {"name": f"atlas-farm-{farm}-v1" + ("-smoke" if short else ""), "ticks": tick, "steps": steps}
+        name = f"atlas-farm-{farm}-v{route_version}" + ("-smoke" if short else "")
+        return {"name": name, "ticks": tick, "steps": steps}
     # At 60 fps the long route could overflow 240k events. Keep the 10s layer
     # windows and 90s drain, reducing time spent stationary on the same view.
     scene("city", 8, 6, "start", "chat /tp @s 1456.5 107 1069.5 180 10")
@@ -166,7 +170,8 @@ def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None)
     if farm:
         world = game / "saves" / WORLD
         files = [(str(p.relative_to(world)), digest(p)) for p in sorted(world.rglob("*")) if p.is_file()]
-        metadata.update(farm=farm, capture=capture, world_sha256=hashlib.sha256(json.dumps(files).encode()).hexdigest())
+        metadata.update(farm=farm, capture=capture, route_version=atlas_farm.VERSION,
+                        world_sha256=hashlib.sha256(json.dumps(files).encode()).hexdigest())
     with (folder / "bench.json").open("x") as f:
         json.dump(metadata, f, indent=2)
 
@@ -326,7 +331,8 @@ def runtime_errors(log, errors):
     return events
 
 
-def analyse(lines, variant="B", log=None, *, warm=False, farm=None, smoke=False, capture=None):
+def analyse(lines, variant="B", log=None, *, warm=False, farm=None, smoke=False, capture=None,
+            route_version=atlas_farm.VERSION):
     """The footer and observed positions matter. A script .done file proves neither."""
     reader = csv.reader(lines)
     if next(reader, None) != ["us", "scene", "event", "values"]:
@@ -359,7 +365,7 @@ def analyse(lines, variant="B", log=None, *, warm=False, farm=None, smoke=False,
         errors.add("missing footer")
     elif end != "finish":
         errors.add("aborted route")
-    scenario = route(smoke, variant != "A", farm=farm, capture=capture)
+    scenario = route(smoke, variant != "A", farm=farm, capture=capture, route_version=route_version)
     expected = [v[0][len(MARK):] for v in scenario["steps"].values() if v[0].startswith(MARK)]
     if list(groups) != expected:
         errors.add("missing or reordered scenes")
@@ -420,8 +426,8 @@ def analyse(lines, variant="B", log=None, *, warm=False, farm=None, smoke=False,
                 errors.add(f"{name} wrong cave band")
             if not farm and (not upload.get("nonempty") or upload["kind"] != ("minimap_cave" if cave else "minimap_surface")):
                 errors.add(f"{name} missing nonempty layer upload")
-        if name == "city" and math.dist(s["pos"], (1456.5, 107, 1069.5)) > 1:
-            errors.add("city teleport missed")
+        if name in ("city", "city_look") and math.dist(s["pos"], (1456.5, 107, 1069.5)) > 1:
+            errors.add(f"{name} teleport missed")
         full = name in ("pan", "map", "reopen", "wide", "near") or name.startswith(("east", "west"))
         if s["open"] != full:
             errors.add(f"{name} wrong screen")
@@ -442,7 +448,7 @@ def analyse(lines, variant="B", log=None, *, warm=False, farm=None, smoke=False,
                   or upload["cave"] or s["image_cave"]):
                 errors.add(f"{name} incomplete texture")
     if farm:
-        atlas_farm.validate(scenes, variant, farm, log or "", smoke, errors)
+        atlas_farm.validate(scenes, variant, farm, log or "", smoke, errors, route_version)
     elif variant != "A":
         if not set(PHASES.values()) <= {p for s in scenes.values() for p in s["phases_us"]}:
             capture_errors.add("missing phase")
@@ -475,13 +481,16 @@ def farm_report(args):
     smoke = meta["smoke"]
     if (meta["farm"], meta["variant"]) != (args.farm, args.variant):
         raise ValueError("wrong staged scene or variant")
-    if not smoke and (not args.repeat or not args.clocks or min(args.clocks) <= 0):
+    if args.pilot and (args.repeat or smoke):
+        raise ValueError("--pilot is for unpaired Lite captures only")
+    if not smoke and not args.pilot and (not args.repeat or not args.clocks or min(args.clocks) <= 0):
         raise ValueError("supply --repeat 1..3 and --clocks CPU GPU RAM in MHz")
     hashes = meta["sha256"].copy()
     capture = meta["capture"]
     if not capture.startswith(f"{args.farm}_{args.variant}_"):
         raise ValueError("wrong capture identifier")
-    scenario = route(smoke, args.variant != "A", farm=args.farm, capture=capture)
+    route_version = meta.get("route_version", 1)
+    scenario = route(smoke, args.variant != "A", farm=args.farm, capture=capture, route_version=route_version)
     route_hash = hashlib.sha256(json.dumps(scenario, indent=2).encode()).hexdigest()
     if hashes.pop("route.json") != route_hash:
         raise ValueError("unexpected route")
@@ -502,9 +511,11 @@ def farm_report(args):
                 raise ValueError("unexpected Atlas settings")
     hashes["world"] = meta["world_sha256"]
     with args.file.open() as f:
-        result = analyse(f, args.variant, read_log(args.log), farm=args.farm, smoke=smoke, capture=capture)
+        result = analyse(f, args.variant, read_log(args.log), farm=args.farm, smoke=smoke,
+                         capture=capture, route_version=route_version)
     result.update(farm=args.farm, capture=capture, member=member, repeat=args.repeat, clocks=args.clocks,
-                  smoke=smoke, csv=digest(args.file), common=hashes, revision=meta["release"]["revision"])
+                  route_version=route_version, smoke=smoke, pilot=args.pilot, csv=digest(args.file),
+                  common=hashes, revision=meta["release"]["revision"])
     return result
 
 
@@ -523,6 +534,7 @@ def main():
     report.add_argument("--log", type=Path, required=True, help="matching latest.log or rotated .log.gz")
     report.add_argument("--warm", action="store_true", help="repeat entry, require region reads in B and C")
     report.add_argument("--bench", type=Path, help="farm staging manifest")
+    report.add_argument("--pilot", action="store_true", help="unpaired Lite farm report, clocks optional")
     report.add_argument("--repeat", type=int, choices=(1, 2, 3))
     report.add_argument("--clocks", type=float, nargs=3, metavar=("CPU", "GPU", "RAM"), help="Lite MHz")
     compare = commands.add_parser("compare", help="compare a matched farm series of 15 JSON reports")
@@ -533,6 +545,8 @@ def main():
         sub.add_argument("--farm", choices=("dense", "sparse"), help="isolated farm with 100 cows")
         sub.add_argument("--variant", default="B", choices="ABC", help="A no Atlas, B no radar, C radar")
     args = parser.parse_args()
+    if args.action == "report" and args.pilot and not args.farm:
+        report.error("--pilot requires --farm")
     if args.action == "compare":
         runs = [json.loads(p.read_text()) for p in args.reports]
         print(json.dumps(atlas_farm.compare(runs, args.before, args.after), indent=2, allow_nan=False))
