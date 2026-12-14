@@ -813,6 +813,11 @@ impl Drop for Resumed {
     }
 }
 
+// WasmMod::id and State::path hold the linked member name, including its
+// shared-object prefix and suffix. The manifest ID alone never reaches control.
+#[cfg(target_os = "horizon")]
+const ATLAS_MEMBER: &str = "libworld_atlas.so";
+
 /// `horizon::host`: the transport's own calls, by their reserved ids. Every API call has its
 /// own import, linked by name.
 fn control(
@@ -833,7 +838,7 @@ fn control(
             .data()
             .path
             .last()
-            .is_some_and(|(name, _)| name.as_ref() == "world_atlas")
+            .is_some_and(|(name, _)| name.as_ref() == ATLAS_MEMBER)
         && let Some(memory) = caller.data().memory
         && let Some(bytes) = memory
             .data(&caller)
@@ -1381,10 +1386,9 @@ impl WasmMod {
         // This guard unwinds before the resource scope, whose native destructors
         // must already see the group stopped.
         #[cfg(target_os = "horizon")]
-        let measurement = (top
-            && horizon_mod_runtime::atlas_bench::active()
-            && self.id.as_ref() == "world_atlas")
-            .then(Instant::now);
+        let measurement =
+            (top && horizon_mod_runtime::atlas_bench::active() && self.id.as_ref() == ATLAS_MEMBER)
+                .then(Instant::now);
         let panic_stop = PoisonOnPanic(&self.running.poisoned);
         let result = (|| -> Result<R, CallError> {
             if top {
