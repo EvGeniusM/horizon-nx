@@ -15,6 +15,8 @@ pub(super) struct TickScript {
     /// PATH, when the variable is set.
     path: Option<PathBuf>,
     running: Option<Running>,
+    /// Optional local test save. No wire marker or external trigger in this mode.
+    bench: Option<String>,
 }
 
 struct Running {
@@ -29,6 +31,9 @@ impl TickScript {
         Self {
             path: std::env::var_os("HORIZON_TICK_SCRIPT").map(PathBuf::from),
             running: None,
+            bench: std::env::var("HORIZON_ATLAS_BENCH")
+                .ok()
+                .filter(|s| !s.is_empty()),
         }
     }
     /// Whether a scenario is playing.
@@ -67,18 +72,38 @@ impl Game<'_> {
         let Some(path) = self.tick_script.path.clone() else {
             return;
         };
+        let bench = self.tick_script.bench.is_some();
+        if let Some(save) = &self.tick_script.bench
+            && (self.is_published()
+                || self.remote_loading()
+                || !self
+                    .integrated
+                    .as_ref()
+                    .is_some_and(|s| &s.save_folder == save))
+        {
+            return;
+        }
         if self.tick_script.running.is_none() {
             let go = path.with_extension("go");
-            if self.remote.is_none() || !go.exists() {
+            if self.remote.is_none() || (!bench && !go.exists()) {
                 return;
             }
-            let _ = std::fs::remove_file(&go);
+            if !bench {
+                let _ = std::fs::remove_file(&go);
+            }
             let Some(script) = std::fs::read_to_string(&path).ok().and_then(|t| parse(&t)) else {
+                if bench {
+                    self.tick_script.path = None;
+                }
                 log::warn!("Horizon: tick script {} is not a scenario", path.display());
                 return;
             };
             self.tick_script.running = Some(script);
-            self.send_signed_chat_input("/wire-mark");
+            if bench {
+                horizon_mod_runtime::atlas_bench::start(&path);
+            } else {
+                self.send_signed_chat_input("/wire-mark");
+            }
         }
         let Some(running) = self.tick_script.running.as_mut() else {
             return;
@@ -88,12 +113,18 @@ impl Game<'_> {
         let lines = running.steps.remove(&tick).unwrap_or_default();
         let finished = (running.tick > running.ticks).then(|| running.name.clone());
         for line in lines {
+            if bench && let Some(scene) = line.strip_prefix("chat /profiler mark ") {
+                horizon_mod_runtime::atlas_bench::mark(scene);
+            }
             if !self.tick_script_click(&line) {
                 self.replay_line(&line, event_loop);
             }
         }
         if let Some(name) = finished {
             self.tick_script.running = None;
+            if bench {
+                self.tick_script.path = None;
+            }
             let _ = std::fs::write(path.with_extension("done"), name);
         }
     }

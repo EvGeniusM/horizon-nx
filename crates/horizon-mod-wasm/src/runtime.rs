@@ -823,6 +823,25 @@ fn control(
     out: u32,
     cap: u32,
 ) -> WasmResult<u32> {
+    // The local diagnostic member sends fixed-size counters through the existing
+    // control import. Never extend the control surface of other mods.
+    #[cfg(target_os = "horizon")]
+    if id == 0xffff_ff70
+        && len == 48
+        && horizon_mod_runtime::atlas_bench::active()
+        && caller
+            .data()
+            .path
+            .last()
+            .is_some_and(|(name, _)| name.as_ref() == "world_atlas")
+        && let Some(memory) = caller.data().memory
+        && let Some(bytes) = memory
+            .data(&caller)
+            .get(ptr as usize..(ptr as usize).saturating_add(48))
+        && horizon_mod_runtime::atlas_bench::probe(bytes)
+    {
+        return Ok(0);
+    }
     if id != mod_api::wire::HOST_RELEASE && id != mod_api::wire::HOST_LOG {
         return Err(guest_error(format!(
             "horizon.host carries the reserved ids only, not {id}"
@@ -1361,6 +1380,11 @@ impl WasmMod {
         let mut output = std::mem::take(&mut store.data_mut().outputs[depth]);
         // This guard unwinds before the resource scope, whose native destructors
         // must already see the group stopped.
+        #[cfg(target_os = "horizon")]
+        let measurement = (top
+            && horizon_mod_runtime::atlas_bench::active()
+            && self.id.as_ref() == "world_atlas")
+            .then(Instant::now);
         let panic_stop = PoisonOnPanic(&self.running.poisoned);
         let result = (|| -> Result<R, CallError> {
             if top {
@@ -1435,6 +1459,27 @@ impl WasmMod {
             drop(scope);
             note(format!("{} was built before export {id}", self.id));
             return Ok(None);
+        }
+        #[cfg(target_os = "horizon")]
+        if let Some(start) = measurement {
+            use horizon_mod_runtime::atlas_bench::{self, Outcome};
+            let outcome = match &result {
+                Ok(_) => Outcome::Ok,
+                Err(CallError::Refused(_)) => Outcome::Refused,
+                Err(CallError::Fault(e))
+                    if e.as_trap_code() == Some(wasmi::TrapCode::OutOfFuel) =>
+                {
+                    Outcome::OutOfFuel
+                }
+                Err(CallError::Fault(_)) => Outcome::Fault,
+            };
+            atlas_bench::hook(
+                id,
+                start.elapsed().as_micros() as u64,
+                budget.saturating_sub(store.get_fuel().expect("fuel enabled")),
+                store.data().memory.map_or(0, |m| m.data_size(&store)),
+                outcome,
+            );
         }
         if result.is_err() {
             horizon_mod_runtime::dispatch_failures::record_dispatch_failure();

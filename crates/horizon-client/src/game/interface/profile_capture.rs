@@ -976,6 +976,20 @@ impl Game<'_> {
         gpu_ms: Option<f32>,
         frame_spans: &[Span],
     ) {
+        if horizon_mod_runtime::atlas_bench::active() {
+            let hud = frame_spans
+                .iter()
+                .find(|s| s.name == "hud")
+                .map_or(-1., |s| s.ms);
+            horizon_mod_runtime::atlas_bench::frame(
+                [wall_ms, cpu_ms, gpu_ms.unwrap_or(-1.), hud],
+                self.pause
+                    || self.title.is_some()
+                    || self.remote.is_none()
+                    || self.remote_loading()
+                    || self.integrated_starting.is_some(),
+            );
+        }
         // Spans exist only during a capture, which keeps the worst frames whatever the slow threshold is.
         let detail = (!frame_spans.is_empty()).then(|| TickDetail {
             cpu_ms: Some(cpu_ms),

@@ -4,6 +4,7 @@
 /// Payload ingress deadlines must exceed this so a load call cannot exhaust a queued payload.
 pub const MAX_GUEST_CALL_BUDGET_MILLIS: u64 = 30_000;
 
+pub mod atlas_bench;
 pub mod attachments;
 pub mod byte_channel;
 /// A level's capability generations, which kept capabilities compare (arismoko/horizon#3446).

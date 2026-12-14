@@ -283,6 +283,9 @@ impl Game<'_> {
         // it, as `client_setup` does.
         if self.options.is_client_start() {
             self.native_client_stopping();
+            if let Err(e) = horizon_mod_runtime::atlas_bench::finish() {
+                log::warn!("Horizon: failed to save Atlas capture: {e}");
+            }
         }
     }
 
