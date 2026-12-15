@@ -79,14 +79,14 @@
 .local/horizon atlas check --locked --target wasm32-unknown-unknown -p mod-atlas --features atlas-detail-128
 ```
 
-Для AppleSkin, Coordinates HUD и Zoom используй соответствующие задачи рабочего пространства или
-`.local/horizon apple test --locked --lib -j 3`, `.local/horizon coords test --lib -j 3`, `.local/horizon zoom test --lib -j 3`.
+Для AppleSkin и Zoom используй соответствующие задачи рабочего пространства или
+`.local/horizon apple test --locked --lib -j 3` и `.local/horizon zoom test --lib -j 3`.
 Проверяй только затронутые компоненты. Изменение исходников мода само по себе не обновляет пакет.
 
 - `.local/horizon prepare` проверяет входы Switch. `.local/horizon switch` собирает чистый коммит в Docker
   с lock-файлом и патчами Switch. Для обоих нужен чистый `git status --porcelain`. Не скрывай незавершённые правки.
 - Выбери конкретный `NRO` в `~/horizon-build/output`. Выполни `python3 tools/ryujinx.py --verify --nro "$NRO"`.
-  Проверяются версия, NACP, манифест, контрольная сумма и четыре штатных пакета. Для запуска убери `--verify`.
+  Проверяются версия, NACP, манифест, контрольная сумма и три штатных пакета. Для запуска убери `--verify`.
   Без `--nro` скрипт выбирает последний файл. Диагностический Atlas проверяется [отдельно](BENCHMARKS.md).
 - Сохрани `run.json`, `ryujinx.log` и лог игры из виртуальной SD. Для повторного входа в тот же мир есть
   `--resume` с каталогом профиля и тем же `--nro`. Личные ключи не копируй в Git и не меняй через жёсткие ссылки.

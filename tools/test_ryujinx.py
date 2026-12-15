@@ -40,10 +40,11 @@ class RyujinxTest(unittest.TestCase):
         resources = self.root / "resources"
         resources.mkdir()
         (resources / "sample").touch()
-        (self.root / "old.hmod").touch()
+        (self.root / "coords_hud-3.0.0.hmod").touch()
         ryujinx.stage(profile, self.nro, self.root, resources)
         sd = profile / "sdcard"
-        self.assertEqual({p.name for p in (sd / "Horizon/horizon-mods").iterdir()}, set(ryujinx.MODS))
+        self.assertEqual({p.name for p in (sd / "Horizon/horizon-mods").iterdir()},
+                         {"appleskin_hzn-0.2.3.hmod", "world_atlas-0.4.1.hmod", "zoom-3.0.3.hmod"})
         self.assertTrue((sd / "resources/sample").exists())
         self.assertTrue((sd / "client.txt").is_file())
         self.assertIn("HORIZON_NX_SKIP_ROMFS=1", (sd / "env.txt").read_text().splitlines())

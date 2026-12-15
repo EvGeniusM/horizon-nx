@@ -27,6 +27,10 @@ FOLDER = "Horizon-036M-Atlas-Bench"
 POINTS = {1: (1537.5, 82, 1027.5), 2: (1529.5, -37, 1016.5)}
 PHASES = {1: "scan", 2: "save", 3: "radar.tick", 4: "draw_blips"}
 MARK = "chat /profiler mark "
+# Only archived profiles included Coordinates HUD. Keep its hash in "common"
+# so compare() rejects attempts to mix those captures with the current set.
+LEGACY_COORDS = "bench/horizon-mods/coords_hud-3.0.0.hmod"
+LEGACY_COORDS_SHA256 = "9ea6c123f2cbb1f461c884d8dcc50dc9efd50bb885844b7ea3bd19a705384055"
 
 
 def route(short=False, atlas=True, *, farm=None, capture=None, route_version=atlas_farm.VERSION):
@@ -79,9 +83,13 @@ def route(short=False, atlas=True, *, farm=None, capture=None, route_version=atl
     return {"name": "atlas-sp-v1-smoke" if short else "atlas-sp-v2", "ticks": tick, "steps": steps}
 
 
-def mod_settings(variant):
-    ids = sorted(name.rsplit("-", 1)[0] for name in ryujinx.MODS)
-    return "".join(f"mod.{key}:true\n" for key in ids if key != "world_atlas" or variant != "A")
+def mod_settings(variant, *, legacy_coords=False):
+    ids = {name.rsplit("-", 1)[0] for name in ryujinx.MODS}
+    if legacy_coords:
+        ids.add("coords_hud")
+    if variant == "A":
+        ids.remove("world_atlas")
+    return "".join(f"mod.{key}:true\n" for key in sorted(ids))
 
 
 def digest(path):
@@ -494,7 +502,11 @@ def farm_report(args):
     route_hash = hashlib.sha256(json.dumps(scenario, indent=2).encode()).hexdigest()
     if hashes.pop("route.json") != route_hash:
         raise ValueError("unexpected route")
-    settings = hashlib.sha256(mod_settings(args.variant).encode()).hexdigest()
+    legacy_coords = LEGACY_COORDS in hashes
+    if legacy_coords and hashes[LEGACY_COORDS] != LEGACY_COORDS_SHA256:
+        raise ValueError("unexpected Coordinates HUD package")
+    enabled = mod_settings(args.variant, legacy_coords=legacy_coords)
+    settings = hashlib.sha256(enabled.encode()).hexdigest()
     if hashes.pop("bench/horizon-mods.txt") != settings:
         raise ValueError("wrong enabled mods")
     member = None

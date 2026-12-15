@@ -21,7 +21,7 @@
 
 | Назначение | Исходник | SHA-256 начинается с | Где сверить |
 |---|---|---|---|
-| Штатная проверка четырёх модов | Комплект 0.3.6M | `a7972e25` | [ryujinx.py](../../tools/ryujinx.py) |
+| Штатный пакет World Atlas | Комплект 0.3.6M | `a7972e25` | [ryujinx.py](../../tools/ryujinx.py) |
 | До группировки | `8afbe00` плюс `04-metrics/pressure.patch` | `e9acd1e0` | `04-metrics/8afbe00-pressure.sha256` |
 | После группировки | `c82292d` | `ca452055` | `04-metrics/c82292d.sha256` |
 

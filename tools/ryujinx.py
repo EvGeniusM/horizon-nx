@@ -17,7 +17,6 @@ BUILD = Path.home() / "horizon-build"
 PACKAGES = Path(__file__).resolve().parents[2] / "horizon-mods/packages"
 MODS = {
     "appleskin_hzn-0.2.3.hmod": "afcdd7a6ff98f3e1118775299e9391512ffe28bfcbbe322ea458fe2ea36d099e",
-    "coords_hud-3.0.0.hmod": "9ea6c123f2cbb1f461c884d8dcc50dc9efd50bb885844b7ea3bd19a705384055",
     "world_atlas-0.4.1.hmod": "a7972e25096906b3a10bbb2813259f60ca6358a80f4be68522a5b81a0bea2a1e",
     "zoom-3.0.3.hmod": "53935d0af3307bbe8fa5057103a62b13a8cb6a69431b3058f3981b9c1313d348",
 }
@@ -124,7 +123,7 @@ def main():
     if not nro:
         parser.error("Build 0.3.6M first")
     digest, release = verify(nro, PACKAGES)
-    print(nro, digest, release["revision"], "NACP 0.3.6M + 4 packages OK", flush=True)
+    print(nro, digest, release["revision"], f"NACP 0.3.6M + {len(MODS)} packages OK", flush=True)
     if args.verify:
         return
     if not args.exe.is_file():

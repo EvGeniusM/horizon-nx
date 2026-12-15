@@ -11,7 +11,8 @@ class AtlasBenchTest(unittest.TestCase):
         self.assertIn("mod.world_atlas:true", bench.mod_settings("B").splitlines())
         self.assertEqual(bench.mod_settings("B"), bench.mod_settings("C"))
         self.assertNotIn("mod.world_atlas:true", bench.mod_settings("A").splitlines())
-        self.assertIn("mod.coords_hud:true", bench.mod_settings("A").splitlines())
+        self.assertEqual(bench.mod_settings("A").splitlines(), ["mod.appleskin_hzn:true", "mod.zoom:true"])
+        self.assertNotIn("mod.coords_hud:true", bench.mod_settings("C").splitlines())
 
     def test_three_round_trips_and_ten_pans_finish_in_the_hud(self):
         scenario = bench.route()

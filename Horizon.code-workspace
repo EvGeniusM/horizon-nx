@@ -10,15 +10,11 @@
     },
     {
       "name": "AppleSkin",
-      "path": "../horizon-mods/sdk/transfer/appleskin_hzn-0.2.3"
-    },
-    {
-      "name": "Coordinates HUD",
-      "path": "../horizon-mods/sources/coords_hud-3.0.0"
+      "path": "../horizon-mods/appleskin"
     },
     {
       "name": "Zoom",
-      "path": "../horizon-mods/sources/zoom-3.0.3"
+      "path": "../horizon-mods/zoom"
     },
     {
       "name": "Packages",
@@ -118,19 +114,6 @@
         "problemMatcher": []
       },
       {
-        "label": "Horizon / Coordinates HUD",
-        "type": "process",
-        "command": "./.local/horizon",
-        "args": [
-          "coords",
-          "test",
-          "--lib",
-          "-j",
-          "3"
-        ],
-        "problemMatcher": []
-      },
-      {
         "label": "Horizon / Zoom",
         "type": "process",
         "command": "./.local/horizon",
@@ -190,7 +173,6 @@
         "dependsOn": [
           "Horizon / World Atlas 128",
           "Horizon / AppleSkin",
-          "Horizon / Coordinates HUD",
           "Horizon / Zoom"
         ],
         "group": {

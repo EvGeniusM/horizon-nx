@@ -16,12 +16,16 @@
 
 ### Исходники внешних модов
 
-| Мод | Путь относительно `../horizon-mods/` | Задача в обёртке |
+| Мод и форк | Исходники относительно `../horizon-mods/` | Задача в обёртке |
 |---|---|---|
-| World Atlas | `sdk/atlas-probe` | `atlas` |
-| AppleSkin | `sdk/transfer/appleskin_hzn-0.2.3` | `apple` |
-| Coordinates HUD | `sources/coords_hud-3.0.0` | `coords` |
-| Zoom | `sources/zoom-3.0.3` | `zoom` |
+| [World Atlas](https://github.com/EvGeniusM/world-atlas-nx) | `sdk/atlas-probe` (ссылка `world-atlas`) | `atlas` |
+| [AppleSkin](https://github.com/EvGeniusM/appleskin-nx) | `appleskin/native/appleskin` | `apple` |
+| [Zoom](https://github.com/EvGeniusM/zoom-nx) | `zoom/native/zoom` | `zoom` |
+
+В каждом репозитории `origin` указывает на форк, `upstream` — на исходный проект. Для Zoom достаточно
+выборочной выгрузки `native/zoom` из общего репозитория. Сверяй версии и хеши по
+[реестру Horizon](https://github.com/horizon-rust/horizon-mods/tree/main/mods). У AppleSkin на Switch
+используется порт Wasm 0.2.3. Ветка автора с нативным кодом для этого комплекта не подходит.
 
 По пути из таблицы проверь ветку, HEAD и локальные изменения. После пересборки сверь источник упаковки
 и хеш результата. В случае Atlas проверяй также набор функций, включая `atlas-detail-128` и `benchmark`.
