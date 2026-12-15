@@ -58,8 +58,20 @@ def repository(name, folder):
         return {"error": f"check Git root, origin and HEAD in {folder}"}
 
 
+def budget_gib():
+    path = ROOT / ".local/nx-budget-gib"
+    try:
+        text = path.read_text().strip()
+    except FileNotFoundError:
+        return 60
+    if not re.fullmatch(r"[1-9][0-9]*", text):
+        raise ValueError(f"Expected a positive whole number of GiB in {path}")
+    return int(text)
+
+
 def usage():
-    # Keep the WSL wrapper's existing budget. Count nested paths and hard links once.
+    # Count nested paths and hard links once.
+    limit = budget_gib()
     candidates = [*ROOT.parent.glob("horizon-*"), *HOME.glob("horizon-*"), ROOT, MODS, CACHE,
                   BENCH, BUILD, DEKO, HOME / ".cargo", HOME / ".rustup"]
     paths = {p.resolve() for p in candidates if p.exists()}
@@ -71,13 +83,18 @@ def usage():
             size, path = row.split("\t", 1)
             sizes[path] = int(size)
     volume = setting("HORIZON_NX_VOLUME", "/mnt/g" if Path("/mnt/g").is_dir() else ROOT)
-    return dict(bytes=sizes, used_gib=sum(sizes.values()) / GIB, volume=str(volume),
+    return dict(bytes=sizes, budget_gib=limit, warning_gib=limit * 3 / 4,
+                used_gib=sum(sizes.values()) / GIB, volume=str(volume),
                 free_gib=shutil.disk_usage(volume).free / GIB)
 
 
 def disk_errors(disk):
-    return (["60 GiB Horizon budget reached"] if disk["used_gib"] >= 60 else []) + (
-        ["less than 50 GiB free on " + disk["volume"]] if disk["free_gib"] < 50 else [])
+    errors = []
+    if disk["used_gib"] >= disk["budget_gib"]:
+        errors.append(f"{disk['budget_gib']} GiB Horizon budget reached")
+    if disk["free_gib"] < 50:
+        errors.append("less than 50 GiB free on " + disk["volume"])
+    return errors
 
 
 def status():
@@ -163,9 +180,10 @@ def show(report):
     if disk := report.get("storage"):
         for path, size in disk["bytes"].items():
             print(f"{size/GIB:7.2f} GiB  {path}")
-        print(f"Budget {disk['used_gib']:.2f}/60 GiB, free on {disk['volume']} {disk['free_gib']:.2f} GiB")
-        if disk["used_gib"] >= 45:
-            print("Warning: 45 GiB budget reached")
+        print(f"Budget {disk['used_gib']:.2f}/{disk['budget_gib']} GiB, "
+              f"free on {disk['volume']} {disk['free_gib']:.2f} GiB")
+        if disk["used_gib"] >= disk["warning_gib"]:
+            print(f"Warning: {disk['warning_gib']:g} GiB budget reached")
     for problem in report.get("errors", []):
         print("ERROR", problem)
     if "tools" in report and not report["errors"]:
@@ -183,8 +201,8 @@ def locked():
         disk = usage()
         if errors := disk_errors(disk):
             raise ValueError(", ".join(errors))
-        if disk["used_gib"] >= 45:
-            print(f"Warning: {disk['used_gib']:.2f}/60 GiB in use", file=sys.stderr)
+        if disk["used_gib"] >= disk["warning_gib"]:
+            print(f"Warning: {disk['used_gib']:.2f}/{disk['budget_gib']} GiB in use", file=sys.stderr)
         yield
 
 

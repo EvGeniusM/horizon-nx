@@ -58,6 +58,22 @@ class NxTools(unittest.TestCase):
         self.assertIn("HORIZON_BENCH_ROOT", result.stderr)
         self.assertFalse((ROOT / ".local/forbidden").exists())
 
+    def test_storage_and_build_gate_share_the_project_budget_and_keep_free_space(self):
+        with mock.patch.object(nx, "ROOT", self.root):
+            (self.root / ".local").mkdir()
+            limit = self.root / ".local/nx-budget-gib"
+            self.assertEqual(nx.budget_gib(), 60)
+            limit.write_text("100\n")
+            self.assertEqual(nx.budget_gib(), 100)
+            disk = dict(used_gib=99.99, budget_gib=nx.budget_gib(), free_gib=50, volume="test")
+            self.assertFalse(nx.disk_errors(disk))
+            self.assertIn("100 GiB", nx.disk_errors(dict(disk, used_gib=100))[0])
+            self.assertIn("50 GiB", nx.disk_errors(dict(disk, free_gib=49.99))[0])
+            for bad in ("", "0", "-1", "100.5"):
+                limit.write_text(bad)
+                with self.assertRaises(ValueError):
+                    nx.budget_gib()
+
     def test_archive_uses_only_the_selected_commit(self):
         repo = self.root / "repo"
         repo.mkdir()
