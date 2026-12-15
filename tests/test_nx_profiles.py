@@ -47,21 +47,114 @@ class Profiles(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         return json.loads(result.stdout) if result.stdout else None
 
-    def stage(self, variant="A"):
+    def stage(self, variant="A", *, farm="dense", smoke=False):
         world = self.source / "bench" / "saves" / atlas_bench.WORLD
         (world / "dimensions").mkdir(parents=True)
         (world / "level.dat").write_bytes(b"zero")
         (world / "dimensions" / "area").write_bytes(b"map")
         files = [("dimensions/area", sha(b"map")), ("level.dat", sha(b"zero"))]
-        capture = f"dense_{variant}_original"
-        route = atlas_bench.route(False, variant in ("B", "C"), farm="dense", capture=capture)
+        capture = f"{farm}_{variant}_original"
+        route = atlas_bench.route(smoke, variant in ("B", "C"), farm=farm, capture=capture)
         (self.source / "route.json").write_text(json.dumps(route, indent=2))
-        meta = dict(variant=variant, farm="dense", smoke=False, capture=capture, route_version=2,
+        meta = dict(variant=variant, farm=farm, smoke=smoke, capture=capture, route_version=2,
                     world_sha256=sha(json.dumps(files).encode()),
-                    sha256={name: sha((self.source / name).read_bytes())
-                            for name in (".hidden/option", "horizon.nro", "z", "route.json")})
+                    sha256={str(p.relative_to(self.source)): sha(p.read_bytes())
+                            for p in self.source.rglob("*") if p.is_file() and world not in p.parents})
         (self.source / "bench.json").write_text(json.dumps(meta))
         return meta
+
+    def switch_run(self, *, smoke=False):
+        self.source = self.root / "template"
+        (self.source / "bench/horizon-mods").mkdir(parents=True)
+        (self.source / "perf").mkdir()
+        for name in ("args.txt", "client.txt", "env.txt", "horizon.nro", "bench/options.txt",
+                     "bench/horizon-mods.txt", "bench/horizon-wasm-std.wasm"):
+            (self.source / name).write_bytes(name.encode())
+        self.stage("BASE", farm="sparse", smoke=smoke)
+        self.cli("new", "template", "run")
+        return self.root / "run" / atlas_bench.FOLDER
+
+    def test_seed_and_request_split_a_fresh_run_without_packing_the_executable(self):
+        profile = self.switch_run()
+        meta = json.loads((profile / "bench.json").read_text())
+        previous = self.cli("new", "template", "old")["capture"]
+        (self.root / "old" / atlas_bench.FOLDER / "route.started").touch()
+        self.cli("seed", "run", "world.hzb")
+        self.cli("request", "run", "old", "next.hzb")
+
+        def check_archive(name, original, files, dirs):
+            raw = (self.root / name).read_bytes()
+            self.assertEqual(raw[:8], b"NXBENCH1")
+            end = 44 + int.from_bytes(raw[8:12], "little")
+            header = raw[44:end]
+            self.assertEqual(raw[12:44], hashlib.sha256(header).digest())
+            contents = {p: (profile / p).read_bytes() for p in files}
+            entries = {p: {"size": len(v), "sha256": sha(v)} for p, v in contents.items()}
+            self.assertEqual(json.loads(header.decode("ascii")), {
+                "world_sha256": meta["world_sha256"], "previous": original, "files": entries, "dirs": dirs,
+            })
+            self.assertEqual(raw[end:], b"".join(contents[p] for p in sorted(contents)))
+
+        world = "bench/saves/AtlasSpruce263/"
+        check_archive("world.hzb", None, [world + "level.dat", world + "dimensions/area"],
+                      [world, world + "dimensions/"])
+        check_archive("next.hzb", previous, ["bench.json", "route.json", "args.txt", "client.txt", "env.txt",
+                                             "bench/options.txt", "bench/horizon-mods.txt", "bench/horizon-wasm-std.wasm"],
+                      ["bench/", "bench/horizon-mods/", "bench/saves/", "perf/"])
+
+    def test_request_requires_a_distinct_previous_capture_for_the_same_world(self):
+        self.switch_run()
+        old = self.root / "old"
+        old.mkdir()
+        meta = json.loads((self.root / "run/bench.json").read_text())
+        for fields in ({}, {"capture": "not-an-id"},
+                       {"capture": "sparse_BASE_" + "0" * 31, "route_version": 1},
+                       {"capture": "sparse_BASE_" + "0" * 31, "smoke": True},
+                       {"capture": "sparse_BASE_" + "0" * 31, "world_sha256": "0" * 64}):
+            (old / "bench.json").write_text(json.dumps(meta | fields))
+            self.cli("request", "run", "old", "next.hzb", status=2)
+            self.assertFalse((self.root / "next.hzb").exists())
+
+    def test_archives_recheck_the_profile_against_manifest_and_staged_hashes(self):
+        profile = self.switch_run()
+        (profile / "perf/result").touch()
+        self.cli("seed", "run", "world.hzb", status=2)
+        (profile / "perf/result").unlink()
+        for name in ("bench/saves/AtlasSpruce263/level.dat", "horizon.nro", "route.json"):
+            path = profile / name
+            before = path.read_bytes()
+            path.write_bytes(b"edited")
+            manifest = self.root / "run/manifest.json"
+            manifest.unlink()
+            self.cli("manifest", f"run/{atlas_bench.FOLDER}", "run/manifest.json")
+            self.cli("seed", "run", "world.hzb", status=2)
+            self.assertFalse((self.root / "world.hzb").exists())
+            path.write_bytes(before)
+
+    def test_world_paths_must_be_unambiguous_on_switch(self):
+        self.switch_run()
+        world = self.source / "bench/saves" / atlas_bench.WORLD
+        for i, name in enumerate(("folder with spaces", "trailing.", "LEVEL.DAT", "Dimensions")):
+            with self.subTest(name=name):
+                (world / name).mkdir()
+                self.cli("new", "template", f"other{i}")
+                self.cli("seed", f"other{i}", f"{i}.hzb", status=2)
+                self.assertFalse((self.root / f"{i}.hzb").exists())
+                (world / name).rmdir()
+
+    def test_no_smoke_archive(self):
+        self.switch_run(smoke=True)
+        self.cli("seed", "run", "world.hzb", status=2)
+        self.assertFalse((self.root / "world.hzb").exists())
+
+    def test_archive_outputs_are_exclusive_and_separate_from_inputs(self):
+        self.switch_run()
+        (self.root / "link").symlink_to(self.root / "run")
+        (self.root / "world.hzb").write_bytes(b"keep")
+        for output in ("run/nested.hzb", "link/nested.hzb", "world.hzb"):
+            self.cli("seed", "run", output, status=2)
+        self.assertFalse((self.root / "run/nested.hzb").exists())
+        self.assertEqual((self.root / "world.hzb").read_bytes(), b"keep")
 
     def test_new_rekeys_farm_keeps_pristine_world_and_archives_inputs_outside_profile(self):
         original = self.stage("M0")

@@ -6,11 +6,16 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 
 import atlas_bench
 import atlas_farm
+
+
+WORLD = f"bench/saves/{atlas_bench.WORLD}/"
+VARIANTS = (*atlas_farm.EMPTY, "A", *atlas_farm.ATLAS)
 
 
 # Resolve every component via a directory descriptor, including on writes after
@@ -126,37 +131,50 @@ def check(manifest, copy, source=None):
     return int(any(diff.values())), {**diff, "copied": copied}
 
 
-def new(template, run):
-    expected = inventory(template)
-    files = expected["files"]
-    with local_file(template / "bench.json") as stream:
-        meta = json.load(stream)
-    prefix = f"bench/saves/{atlas_bench.WORLD}/"
+def scenario(meta):
+    return encode(atlas_bench.route(meta["smoke"], meta["variant"] in atlas_farm.ATLAS,
+                                    farm=meta.get("farm"), capture=meta.get("capture"),
+                                    route_version=meta.get("route_version", 1)))
+
+
+def verified_inputs(source, files):
+    """Match staged inputs or the archived bench and route against a profile inventory."""
+    with local_file(source / "bench.json") as stream:
+        data = stream.read()
+    if hashlib.sha256(data).hexdigest() != files["bench.json"]["sha256"]:
+        raise ValueError("Archived bench.json differs from the profile")
+    meta = json.loads(data)
     # Match the Path ordering and JSON encoding used by atlas_bench.stage.
-    world = [(p.removeprefix(prefix), files[p]["sha256"])
-             for p in sorted(files, key=Path) if p.startswith(prefix)]
+    world = [(p.removeprefix(WORLD), files[p]["sha256"])
+             for p in sorted(files, key=Path) if p.startswith(WORLD)]
     actual = {p: item["sha256"] for p, item in files.items()
-              if not p.startswith(prefix) and p != "bench.json"}
-    if actual != meta["sha256"] or "horizon.nro" not in actual or prefix + "level.dat" not in files:
+              if not p.startswith(WORLD) and p != "bench.json"}
+    if actual != meta["sha256"] or "horizon.nro" not in actual or WORLD + "level.dat" not in files:
         raise ValueError("Template does not match the staged files in bench.json")
     variant, farm = meta["variant"], meta.get("farm")
-    if variant not in (*atlas_farm.EMPTY, "A", *atlas_farm.ATLAS) or not isinstance(meta["smoke"], bool):
+    if variant not in VARIANTS or not isinstance(meta["smoke"], bool):
         raise ValueError("Invalid staged variant or smoke flag")
 
-    def scenario():
-        return encode(atlas_bench.route(meta["smoke"], variant in atlas_farm.ATLAS, farm=farm,
-                                        capture=meta.get("capture"), route_version=meta.get("route_version", 1)))
-
-    route = scenario()
-    if hashlib.sha256(route).hexdigest() != actual["route.json"]:
-        raise ValueError("Staged route does not match bench.json")
+    route = scenario(meta)
+    with local_file(source / "route.json") as stream:
+        if stream.read(len(route) + 1) != route or hashlib.sha256(route).hexdigest() != actual["route.json"]:
+            raise ValueError("Staged route does not match bench.json")
     if farm:
         if not str(meta["capture"]).startswith(f"{farm}_{variant}_"):
             raise ValueError("Staged capture does not match farm and variant")
         if hashlib.sha256(json.dumps(world).encode()).hexdigest() != meta["world_sha256"]:
             raise ValueError("Template save does not match world_sha256")
+    return meta, route
+
+
+def new(template, run):
+    expected = inventory(template)
+    files = expected["files"]
+    meta, route = verified_inputs(template, files)
+    variant, farm = meta["variant"], meta.get("farm")
+    if farm:
         meta["capture"] = atlas_bench.capture_id(farm, variant)
-        route = scenario()
+        route = scenario(meta)
         meta["sha256"]["route.json"] = hashlib.sha256(route).hexdigest()
 
     with directory(run.parent, create=True) as parent:
@@ -171,6 +189,82 @@ def new(template, run):
         raise ValueError("Fresh profile differs from the verified inputs")
     write(run / "manifest.json", encode(expected))
     return 0, {"profile": str(profile), "variant": variant, "capture": meta.get("capture")}
+
+
+def farm_capture(meta):
+    farm, variant, capture = meta["farm"], meta["variant"], meta["capture"]
+    if (farm not in ("dense", "sparse") or variant not in VARIANTS
+            or meta.get("smoke") is not False or meta.get("route_version") != 2):
+        raise ValueError("Expected a non-smoke dense or sparse farm v2 run")
+    # capture_id truncates the UUID for sparse_BASE to fit the recorder.
+    prefix = f"{farm}_{variant}_"
+    length = min(32, 43 - len(prefix))
+    if not isinstance(capture, str) or not re.fullmatch(prefix + f"[0-9a-f]{{{length}}}", capture):
+        raise ValueError("Invalid farm capture identifier")
+    return capture
+
+
+def verify_switch_paths(files, dirs):
+    required = {"bench.json", "route.json", "args.txt", "env.txt", "client.txt", "horizon.nro",
+                "bench/options.txt", "bench/horizon-mods.txt", "bench/horizon-wasm-std.wasm"}
+    folders = {"bench/", "bench/saves/", "bench/horizon-mods/", "perf/"}
+    if not required.issubset(files) or not folders.issubset(dirs):
+        raise ValueError("Incomplete Switch benchmark profile")
+    seen = set()
+    for name in [*files, *dirs]:
+        if name not in required and name not in folders and not name.startswith((WORLD, "bench/horizon-mods/")):
+            raise ValueError(f"Unexpected benchmark entry: {name}")
+        # A file and a directory with names differing only in case collide on the SD card.
+        path = name.removesuffix("/")
+        if len(path) > 512 or path.lower() in seen or any(
+                part.endswith(".") or not re.fullmatch(r"[a-zA-Z0-9._+-]+", part)
+                for part in path.split("/")):
+            raise ValueError(f"Ambiguous or unsupported Switch path: {name}")
+        seen.add(path.lower())
+
+
+def archive(run, output, previous=None):
+    profile = run / atlas_bench.FOLDER
+    with local_file(run / "manifest.json") as stream:
+        expected = json.load(stream)
+    actual = inventory(profile)
+    if actual != expected:
+        raise ValueError("Profile differs from its original manifest.json")
+    files, dirs = actual["files"], actual["dirs"]
+    meta, _ = verified_inputs(run, files)
+    capture = farm_capture(meta)
+    verify_switch_paths(files, dirs)
+
+    prior = None
+    if previous is not None:
+        with local_file(previous / "bench.json") as stream:
+            old = json.load(stream)
+        prior = farm_capture(old)
+        if prior == capture or old["world_sha256"] != meta["world_sha256"]:
+            raise ValueError("Expected a different previous capture of the same world")
+
+    def include(name):
+        return name != "horizon.nro" and name.startswith(WORLD) == (prior is None)
+
+    entries = {name: item for name, item in files.items() if include(name)}
+    index = {"world_sha256": meta["world_sha256"], "previous": prior,
+             "files": entries, "dirs": [name for name in dirs if include(name)]}
+    header = json.dumps(index, separators=(",", ":")).encode("ascii")
+    if len(header) > 1024 * 1024:
+        raise ValueError("Benchmark archive header exceeds 1 MiB")
+    with local_file(output, "xb") as target:
+        target.write(b"NXBENCH1" + len(header).to_bytes(4, "little") + hashlib.sha256(header).digest())
+        target.write(header)
+        for name in sorted(entries):
+            digest = hashlib.sha256()
+            with local_file(profile / name) as source:
+                while block := source.read(1024 * 1024):
+                    digest.update(block)
+                    target.write(block)
+            if digest.hexdigest() != entries[name]["sha256"]:
+                raise ValueError(f"File changed while packing: {name}")
+    return 0, {"archive": str(output), "files": len(entries), "world_sha256": meta["world_sha256"],
+               "capture": capture, "previous": prior}
 
 
 def execute(action, **paths):
@@ -188,6 +282,8 @@ def execute(action, **paths):
             raise ValueError("Inputs and outputs must not overlap")
     if action == "new":
         return new(**paths)
+    if action in ("seed", "request"):
+        return archive(**paths)
     if action == "manifest":
         return manifest(**paths)
     return check(**paths)
@@ -199,6 +295,8 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     for action, paths, help_text in (
         ("new", "template run", "clone a staged profile into a fresh run directory"),
+        ("seed", "run output", "pack a pristine farm world for Switch"),
+        ("request", "run previous output", "pack the next farm profile for Switch"),
         ("manifest", "source output", "save a complete inventory outside the source"),
         ("verify", "manifest copy", "compare a local copy with a saved inventory"),
         ("resume", "manifest source copy", "fill missing files in a partial local copy"),

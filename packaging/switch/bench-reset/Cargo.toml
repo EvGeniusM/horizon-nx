@@ -1,0 +1,20 @@
+[package]
+name = "bench-reset"
+version = "0.1.0"
+license = "LGPL-3.0-or-later"
+edition = "2024"
+publish = false
+
+# Keep the maintenance NRO independent from the game's host and Switch locks.
+[workspace]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[target.'cfg(target_os = "horizon")'.dependencies]
+horizon-nx = { path = "../../../crates/horizon-nx" }
+
+[profile.release]
+panic = "abort"

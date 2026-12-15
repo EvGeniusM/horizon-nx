@@ -206,11 +206,51 @@ def locked():
         yield
 
 
+def build_reset():
+    """Compile the standalone helper without rebuilding or patching the measured game."""
+    kit = BUILD / "switch-toolchain/bevy-horizon"
+    image = nx_build.image_id(IMAGE)
+    out = BUILD / "output"
+    out.mkdir(exist_ok=True, parents=True)
+    out = Path(tempfile.mkdtemp(prefix="bench-reset-", dir=out))
+    target = CACHE / "bench-reset-switch"
+    target.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
+        tree = Path(tmp)
+        for folder in ("crates/horizon-nx", "packaging/switch/bench-reset"):
+            shutil.copytree(ROOT / folder, tree / folder, ignore=shutil.ignore_patterns("target"))
+        for path in ("Cargo.toml", "packaging/switch/icon.jpg"):
+            shutil.copyfile(ROOT / path, tree / path)
+        print(f"Build log: {out / 'build.log'}", flush=True)
+        with (out / "build.log").open("x") as log:
+            subprocess.run(["docker", "run", "--rm", "--ulimit", "core=0",
+                            "-v", f"{tree}:/src/horizon", "-v", f"{kit}:/src/bevy-horizon:ro",
+                            "-v", "bh-cargo-registry:/usr/local/cargo/registry", "-v", f"{out}:/out",
+                            "-v", f"{target}:/target", "-e", "CARGO_TARGET_DIR=/target",
+                            "-w", "/src/horizon/packaging/switch/bench-reset", image, "sh", "build.sh"],
+                           stdout=log, stderr=subprocess.STDOUT, check=True)
+    nro = out / "bench-reset.nro"
+    (out / "SHA256SUMS").write_text(f"{nx_build.digest(nro)}  {nro.name}\n")
+    print(nro)
+    return 0
+
+
+def check_reset():
+    project = ROOT / "packaging/switch/bench-reset"
+    target = CACHE / "bench-reset"
+    subprocess.run(["cargo", "build", "--locked", "--target-dir", target], cwd=project, check=True)
+    subprocess.run([sys.executable, ROOT / "tools/test_nx_reset.py", target / "debug/bench-reset"],
+                   cwd=ROOT, check=True)
+
+
 def bench(args):
+    if args == ["build-reset"]:
+        with locked():
+            return build_reset()
     os.environ["HORIZON_BENCH_ROOT"] = str(BENCH)
     os.environ["HORIZON_NX_MODS"] = str(MODS)
     tool = "atlas_bench.py"
-    if args and args[0] in ("new", "manifest", "verify", "resume"):
+    if args and args[0] in ("new", "manifest", "verify", "resume", "seed", "request"):
         tool = "nx_profiles.py"
     return subprocess.call([sys.executable, ROOT / "tools" / tool, *args])
 
@@ -355,6 +395,7 @@ def main():
         os.environ.setdefault("CARGO_TARGET_DIR", str(CACHE / "host"))
         os.environ.setdefault("CARGO_INCREMENTAL", "0")
         os.environ.setdefault("CARGO_BUILD_JOBS", "3")
+        check_reset()
         if action == "verify":
             with verify_target(args.temporary):
                 return verify(args.base, args.baseline)
