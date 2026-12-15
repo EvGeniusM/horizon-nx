@@ -2,6 +2,10 @@
 //! SD's switch directory. The NRO never takes paths from its arguments.
 mod pack;
 
+#[cfg(not(target_os = "horizon"))]
+#[path = "../../../../crates/horizon-client/src/atlas_session.rs"]
+mod atlas_session;
+
 use pack::{Pack, WORLD};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -433,6 +437,20 @@ fn main() -> io::Result<()> {
     let root = std::env::args_os()
         .nth(1)
         .ok_or_else(|| io::Error::other("expected a simulated switch directory"))?;
+    if root == "--launch" {
+        let dir = PathBuf::from(std::env::args_os().nth(2).expect("profile"));
+        let session = atlas_session::begin(&dir, &dir.join("world.hzb"))?;
+        for path in std::env::args_os().skip(3) {
+            let path = session.game.join(path);
+            atlas_session::ensure_region(&path);
+        }
+        assert_eq!(
+            atlas_session::script(),
+            Some(session.result.join("route.json"))
+        );
+        println!("{}", session.result.display());
+        return Ok(());
+    }
     restore(Path::new(&root))
 }
 

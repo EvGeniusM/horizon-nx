@@ -33,7 +33,10 @@ pub(super) fn switch_launch_arguments() -> crate::Result<LaunchArguments> {
     if !file_args.is_empty() {
         // The game logger is initialized after validation. libnx redirects stderr
         // to the Switch log already, including for an invalid command line.
-        eprintln!("Horizon: args.txt next to the NRO supplied: {}", file_args.join(" "));
+        eprintln!(
+            "Horizon: args.txt next to the NRO supplied: {}",
+            file_args.join(" ")
+        );
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| dir.clone());
     let mut launch = LaunchArguments::parse(
@@ -44,6 +47,41 @@ pub(super) fn switch_launch_arguments() -> crate::Result<LaunchArguments> {
         std::path::Path::new("."),
         std::env::var_os("HORIZON_HOME").as_deref(),
     )?;
+    // Only the dedicated Lite installation opts into per-launch sessions.
+    // Leave ordinary saves, emulator smoke runs and one-shot profiles alone.
+    if dir == std::path::Path::new("sdmc:/switch/Horizon-036M-Atlas-Bench") {
+        let root = std::path::Path::new("/switch/Horizon-036M-Atlas-Bench");
+        if root.join("profile.hzb").try_exists()? {
+            if std::env::var("HORIZON_ATLAS_BENCH").as_deref() != Ok("AtlasSpruce263")
+                || launch.context.game_dir != cwd.join("bench")
+                || !launch.rest.iter().any(|arg| {
+                    matches!(arg, Argument::Value(key, value)
+                    if key == "--world" && value == "AtlasSpruce263")
+                })
+            {
+                return Err("invalid Atlas benchmark launch arguments".into());
+            }
+            // Existing installations already hold a verified seed alongside
+            // the old helper. Only open that archive for reading.
+            let mut world = root.join("world.hzb");
+            if !world.try_exists()? {
+                world = "/switch/bench-reset/world.hzb".into();
+            }
+            let session = crate::atlas_session::begin(root, &world)?;
+            launch.context.game_dir = session.game.clone();
+            launch.context.home = session.result.clone();
+            for arg in &mut launch.rest {
+                if let Argument::Value(key, value) = arg
+                    && key == "--smoke-report"
+                {
+                    *value = session.result.join("report.json").display().to_string();
+                }
+            }
+            eprintln!("Atlas benchmark results: {}", session.result.display());
+        } else if root.join("play/.atlas-play-v1").try_exists()? {
+            return Err("missing Atlas profile.hzb".into());
+        }
+    }
     // Use the same parsed argument as explicit --dedicated so installation and
     // hook dispatch see the server role before the game options are validated.
     if !dir.join("client.txt").exists()

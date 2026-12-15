@@ -1,0 +1,281 @@
+//! An opt-in Atlas benchmark installation. Only the private play directory ever
+//! receives saves. Results are per launch, including interrupted launches.
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(target_os = "horizon")]
+#[path = "../../../packaging/switch/bench-reset/src/pack.rs"]
+mod pack;
+#[cfg(not(target_os = "horizon"))]
+use crate::pack;
+use pack::Pack;
+
+const MARK: &str = ".atlas-play-v1";
+const SAVE: &str = "saves/AtlasSpruce263";
+static ACTIVE: OnceLock<Session> = OnceLock::new();
+
+pub struct Session {
+    pub game: PathBuf,
+    pub result: PathBuf,
+    regions: Mutex<Pack>,
+}
+
+fn check(ok: bool, message: &str) -> io::Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(io::Error::other(message))
+    }
+}
+
+fn tick() -> io::Result<()> {
+    // During startup this runs on the main thread. A later region read may
+    // be on a world worker, which must not consume applet events.
+    #[cfg(target_os = "horizon")]
+    if ACTIVE.get().is_none() && !horizon_nx::process_applet_messages() {
+        return Err(io::Error::other("exit requested"));
+    }
+    Ok(())
+}
+
+fn kind(path: &Path) -> io::Result<Option<fs::FileType>> {
+    #[cfg(target_os = "horizon")]
+    let result = fs::metadata(path);
+    #[cfg(not(target_os = "horizon"))]
+    let result = fs::symlink_metadata(path);
+    match result {
+        Ok(m) if m.is_file() || m.is_dir() => Ok(Some(m.file_type())),
+        Ok(_) => Err(io::Error::other("link or special file in Atlas profile")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn directory(path: &Path) -> io::Result<()> {
+    match kind(path)? {
+        None => fs::create_dir(path),
+        Some(t) => check(t.is_dir(), "expected Atlas directory"),
+    }
+}
+
+// On SD, remove only the disposable contents owned by this installation.
+// Do not use remove_dir_all: the Switch lacks the Unix *at calls it needs.
+fn discard(path: &Path, depth: usize) -> io::Result<()> {
+    let Some(ty) = kind(path)? else { return Ok(()) };
+    if ty.is_file() {
+        return fs::remove_file(path);
+    }
+    check(depth < 48, "unexpectedly deep scratch directory")?;
+    for child in fs::read_dir(path)? {
+        tick()?;
+        discard(&child?.path(), depth + 1)?;
+    }
+    fs::remove_dir(path)
+}
+
+fn scratch(game: &Path) -> io::Result<()> {
+    let marker = game.join(MARK);
+    if kind(game)?.is_none() {
+        fs::create_dir(game)?;
+        File::create_new(marker)?.write_all(b"AtlasSpruce263\n")?;
+    } else {
+        check(
+            kind(game)?.is_some_and(|t| t.is_dir())
+                && kind(&marker)?.is_some_and(|t| t.is_file())
+                && fs::read(marker)? == b"AtlasSpruce263\n",
+            "unowned play directory",
+        )?;
+        // Keep the expensive engine cache warm. Never descend into other saves.
+        directory(&game.join("saves"))?;
+        for name in [
+            SAVE,
+            "horizon-mods",
+            "horizon-mod-data",
+            "config",
+            "command_history.txt",
+            "horizon-graphics.txt",
+        ] {
+            discard(&game.join(name), 0)?;
+        }
+    }
+    directory(&game.join("saves"))
+}
+
+fn reserve(root: &Path, prefix: &str) -> io::Result<(String, PathBuf)> {
+    let results = root.join("results");
+    directory(&results)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    for attempt in 0..1024 {
+        let hash = Sha256::digest(format!("{prefix}-{now}-{attempt}"));
+        let mut id = format!("{prefix}{hash:x}");
+        id.truncate((prefix.len() + 32).min(43));
+        let dir = results.join(&id);
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok((id, dir)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("no free Atlas result ID"))
+}
+
+fn write_entry(pack: &mut Pack, key: &str, path: &Path) -> io::Result<()> {
+    let mut dst = File::create_new(path)?;
+    pack.extract(key, &mut dst)?;
+    dst.flush()
+}
+
+impl Session {
+    fn prepare(root: &Path, world: &Path) -> io::Result<Self> {
+        let mut profile = Pack::open(&root.join("profile.hzb"), false)?;
+        check(
+            profile.index.previous.as_deref() == Some("reusable"),
+            "expected a reusable profile",
+        )?;
+        let mut seed = Pack::indexed(world, true)?;
+        let mut meta: Value = serde_json::from_str(&profile.text("bench.json")?)?;
+        let variant = meta["variant"].as_str().unwrap_or_default();
+        let farm = meta["farm"].as_str().unwrap_or_default();
+        let prefix = format!("{farm}_{variant}_");
+        let old = meta["capture"].as_str().unwrap_or_default();
+        check(
+            matches!(farm, "dense" | "sparse")
+                && matches!(variant, "BASE" | "M0" | "A" | "B" | "C")
+                && meta["route_version"] == 2
+                && meta["smoke"] == false
+                && old.strip_prefix(&prefix).is_some_and(|id| {
+                    id.len() == 32.min(43 - prefix.len())
+                        && id.bytes().all(|c| c.is_ascii_hexdigit())
+                })
+                && meta["world_sha256"] == seed.index.world_sha256
+                && seed.index.world_sha256 == profile.index.world_sha256,
+            "incompatible farm, capture or world",
+        )?;
+        for name in ["horizon.nro", "args.txt", "client.txt", "env.txt"] {
+            let hash = pack::stream(File::open(root.join(name))?, io::sink())?;
+            check(
+                meta["sha256"][name] == hash,
+                "installed files differ from profile",
+            )?;
+        }
+        check(
+            profile
+                .index
+                .files
+                .iter()
+                .all(|(name, item)| name == "bench.json" || meta["sha256"][name] == item.sha256),
+            "profile differs from passport",
+        )?;
+        let route = profile.text("route.json")?;
+        let mark = format!("chat /profiler mark farm_{old}");
+        check(route.matches(&mark).count() == 1, "missing capture marker")?;
+        let game = root.join("play");
+        scratch(&game)?;
+        for dir in profile.index.dirs.iter().chain(&seed.index.dirs) {
+            if let Some(sub) = dir.strip_prefix("bench/") {
+                directory(&game.join(sub.trim_end_matches('/')))?;
+            }
+        }
+        for name in profile.index.files.keys().cloned().collect::<Vec<_>>() {
+            if let Some(sub) = name.strip_prefix("bench/") {
+                let path = game.join(sub);
+                if kind(&path)?.is_some_and(|ty| ty.is_file()) {
+                    fs::remove_file(&path)?;
+                }
+                write_entry(&mut profile, &name, &path)?;
+            }
+        }
+        // All farm v2 viewpoints are within eight chunks of the boundary
+        // at (1536, 1024). Materialize the four adjacent regions (including
+        // POI and entities) before timing, leaving distant regions lazy.
+        for name in seed
+            .index
+            .files
+            .keys()
+            .filter(|n| {
+                !n.ends_with(".mca")
+                    || (n.contains("/minecraft/overworld/")
+                        && matches!(
+                            n.rsplit('/').next(),
+                            Some("r.2.1.mca" | "r.2.2.mca" | "r.3.1.mca" | "r.3.2.mca")
+                        ))
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            if seed.index.files[&name].size != 0 || !name.ends_with(".mca") {
+                write_entry(&mut seed, &name, &game.join(&name["bench/".len()..]))?;
+            }
+            seed.index.files.remove(&name);
+        }
+        let (id, result) = reserve(root, &prefix)?;
+        let route = route.replace(&mark, &format!("chat /profiler mark farm_{id}"));
+        meta["capture"] = Value::String(id);
+        meta["sha256"]["route.json"] =
+            Value::String(format!("{:x}", Sha256::digest(route.as_bytes())));
+        fs::write(result.join("route.json"), route)?;
+        fs::write(result.join("bench.json"), serde_json::to_vec_pretty(&meta)?)?;
+        Ok(Self {
+            game,
+            result,
+            regions: Mutex::new(seed),
+        })
+    }
+
+    fn fetch(&self, path: &Path) -> io::Result<()> {
+        let mut seed = self
+            .regions
+            .lock()
+            .map_err(|_| io::Error::other("Atlas region lock"))?;
+        let Some(path_str) = path.to_str() else {
+            return Ok(());
+        };
+        let path_str = path_str.strip_prefix("sdmc:").unwrap_or(path_str);
+        let relative = Path::new(path_str)
+            .strip_prefix(&self.game)
+            .unwrap_or_else(|_| Path::new(path_str));
+        if !relative.starts_with(SAVE) {
+            return Ok(());
+        }
+        let relative = relative.to_str().unwrap();
+        let name = format!("bench/{relative}");
+        let Some(entry) = seed.index.files.get(&name) else {
+            return Ok(());
+        };
+        if entry.size != 0 && kind(path)?.is_none() {
+            write_entry(&mut seed, &name, path)?;
+        }
+        seed.index.files.remove(&name);
+        Ok(())
+    }
+}
+
+pub fn begin(root: &Path, world: &Path) -> io::Result<&'static Session> {
+    check(ACTIVE.get().is_none(), "Atlas launch already initialized")?;
+    let session = Session::prepare(root, world)?;
+    ACTIVE
+        .set(session)
+        .map_err(|_| io::Error::other("duplicate Atlas launch"))?;
+    Ok(ACTIVE.get().unwrap())
+}
+
+pub fn script() -> Option<PathBuf> {
+    ACTIVE.get().map(|s| s.result.join("route.json"))
+}
+
+pub fn ensure_region(path: &Path) {
+    if let Some(session) = ACTIVE.get() {
+        // A corrupt seed must not look like missing terrain to the generator.
+        if let Err(e) = session.fetch(path) {
+            panic!("Atlas region {}: {e}", path.display());
+        }
+    }
+}

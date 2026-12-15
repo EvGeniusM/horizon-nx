@@ -250,7 +250,7 @@ def bench(args):
     os.environ["HORIZON_BENCH_ROOT"] = str(BENCH)
     os.environ["HORIZON_NX_MODS"] = str(MODS)
     tool = "atlas_bench.py"
-    if args and args[0] in ("new", "manifest", "verify", "resume", "seed", "request"):
+    if args and args[0] in ("new", "manifest", "verify", "resume", "seed", "request", "reusable"):
         tool = "nx_profiles.py"
     return subprocess.call([sys.executable, ROOT / "tools" / tool, *args])
 

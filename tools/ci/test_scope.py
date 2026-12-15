@@ -31,6 +31,7 @@ HORIZON_CLIENT = [
     "crates/horizon-guest-stack/src/guest_stack_constants.rs", "crates/horizon-mod-wasm/tests/fixture/src",
     "docs/api/launch-reference.md", "docs/horizon-ctl-commands.md", "docs/modding/examples/src/worldgen.rs",
     "docs/parity/random-chance-seeded.jsonl", "packaging/executable_link.rs", "packaging/windows/exe.rs",
+    "packaging/switch/bench-reset/src/pack.rs",
     "research-lock.json", "tests/fixture_support/item_resource_properties.rs", "tests/fixtures",
     # Shader pack tests embed the Golden Hour manifest and load both sample packs.
     "crates/horizon-shader-api/packs/golden_hour", "crates/horizon-shader-api/packs/traced_shadows",

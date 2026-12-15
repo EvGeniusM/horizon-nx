@@ -37,9 +37,11 @@ class Profiles(unittest.TestCase):
         (self.source / "horizon.nro").write_bytes(b"binary")
         (self.source / "z").write_bytes(b"last")
 
-    def cli(self, *args, status=0, root=None):
+    def cli(self, *args, status=0, root=None, via_horizon=False):
+        command = ([TOOLS.parent / "horizon", "bench"] if via_horizon else
+                   [sys.executable, "-B", TOOLS / "nx_profiles.py"])
         result = subprocess.run(
-            [sys.executable, "-B", TOOLS / "nx_profiles.py", *args],
+            [*command, *args],
             env=dict(os.environ, HORIZON_BENCH_ROOT=str(root or self.root)),
             capture_output=True, text=True,
         )
@@ -101,6 +103,30 @@ class Profiles(unittest.TestCase):
         check_archive("next.hzb", previous, ["bench.json", "route.json", "args.txt", "client.txt", "env.txt",
                                              "bench/options.txt", "bench/horizon-mods.txt", "bench/horizon-wasm-std.wasm"],
                       ["bench/", "bench/horizon-mods/", "bench/saves/", "perf/"])
+
+    def test_reusable_launcher_carries_only_boot_files_and_the_profile_template(self):
+        profile = self.switch_run()
+        self.cli("reusable", "run", "out", via_horizon=True)
+        folder = self.root / "out"
+        boot = {"horizon.nro", "args.txt", "env.txt", "client.txt"}
+        self.assertEqual({p.name for p in folder.iterdir()}, boot | {"profile.hzb"})
+        for name in boot:
+            self.assertEqual((folder / name).read_bytes(), (profile / name).read_bytes())
+        raw = (folder / "profile.hzb").read_bytes()
+        self.assertEqual(raw[:8], b"NXBENCH1")
+        end = 44 + int.from_bytes(raw[8:12], "little")
+        self.assertEqual(raw[12:44], hashlib.sha256(raw[44:end]).digest())
+        header = json.loads(raw[44:end])
+        self.assertEqual(header["previous"], "reusable")
+        self.assertEqual(header["world_sha256"], json.loads((profile / "bench.json").read_text())["world_sha256"])
+        files = {"bench.json", "route.json", "args.txt", "client.txt", "env.txt", "bench/options.txt",
+                 "bench/horizon-mods.txt", "bench/horizon-wasm-std.wasm"}
+        self.assertEqual(set(header["files"]), files)
+        self.assertEqual(raw[end:], b"".join((profile / name).read_bytes() for name in sorted(files)))
+        self.cli("reusable", "run", "out", status=2)
+        (profile / "route.started").touch()
+        self.cli("reusable", "run", "dirty", status=2)
+        self.assertFalse((self.root / "dirty").exists())
 
     def test_request_requires_a_distinct_previous_capture_for_the_same_world(self):
         self.switch_run()

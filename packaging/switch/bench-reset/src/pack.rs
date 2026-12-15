@@ -148,6 +148,19 @@ pub fn stream(mut src: impl Read, mut dst: impl Write) -> io::Result<String> {
 
 impl Pack {
     pub fn open(path: &Path, seed: bool) -> io::Result<Self> {
+        let mut pack = Self::indexed(path, seed)?;
+        for entry in pack.index.files.values() {
+            check(
+                stream(pack.data.by_ref().take(entry.size), io::sink())? == entry.sha256,
+                "damaged payload",
+            )?;
+        }
+        Ok(pack)
+    }
+
+    /// The game verifies only the entries it consumes in extract(). A complete
+    /// preflight via open() remains mandatory for in-place maintenance.
+    pub fn indexed(path: &Path, seed: bool) -> io::Result<Self> {
         let mut data = BufReader::new(File::open(path)?);
         let mut prefix = [0; 44];
         data.read_exact(&mut prefix)?;
@@ -171,12 +184,6 @@ impl Pack {
             data.get_ref().metadata()?.len() == offset,
             "truncated or oversized archive",
         )?;
-        for entry in index.files.values() {
-            check(
-                stream(data.by_ref().take(entry.size), io::sink())? == entry.sha256,
-                "damaged payload",
-            )?;
-        }
         Ok(Self {
             index,
             data,

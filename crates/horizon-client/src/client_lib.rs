@@ -11,6 +11,8 @@ pub mod ambience;
 pub mod animate_tick;
 pub mod api_text;
 pub mod arrows;
+#[cfg(target_os = "horizon")]
+pub mod atlas_session;
 pub mod bed_geometry;
 pub mod block_contact;
 pub mod block_sounds;

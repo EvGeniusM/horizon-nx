@@ -28,8 +28,11 @@ struct Running {
 
 impl TickScript {
     pub(super) fn from_env() -> Self {
+        let path = std::env::var_os("HORIZON_TICK_SCRIPT").map(PathBuf::from);
+        #[cfg(target_os = "horizon")]
+        let path = crate::atlas_session::script().or(path);
         Self {
-            path: std::env::var_os("HORIZON_TICK_SCRIPT").map(PathBuf::from),
+            path,
             running: None,
             bench: std::env::var("HORIZON_ATLAS_BENCH")
                 .ok()

@@ -2066,7 +2066,10 @@ fn share_out<R: Send>(
 }
 
 fn region_path(root: &Path, folder: &str, rx: i32, rz: i32) -> PathBuf {
-    root.join(format!("{folder}/r.{rx}.{rz}.mca"))
+    let path = root.join(format!("{folder}/r.{rx}.{rz}.mca"));
+    #[cfg(target_os = "horizon")]
+    crate::atlas_session::ensure_region(&path);
+    path
 }
 
 /// A record waiting for the writer thread.

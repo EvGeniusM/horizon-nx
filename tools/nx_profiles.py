@@ -223,7 +223,17 @@ def verify_switch_paths(files, dirs):
         seen.add(path.lower())
 
 
-def archive(run, output, previous=None):
+def write_verified_file(profile, name, entry, target):
+    digest = hashlib.sha256()
+    with local_file(profile / name) as source:
+        while block := source.read(1024 * 1024):
+            digest.update(block)
+            target.write(block)
+    if digest.hexdigest() != entry["sha256"]:
+        raise ValueError(f"File changed while packing: {name}")
+
+
+def archive(run, output, previous=None, *, reusable=False):
     profile = run / atlas_bench.FOLDER
     with local_file(run / "manifest.json") as stream:
         expected = json.load(stream)
@@ -235,7 +245,7 @@ def archive(run, output, previous=None):
     capture = farm_capture(meta)
     verify_switch_paths(files, dirs)
 
-    prior = None
+    prior = "reusable" if reusable else None
     if previous is not None:
         with local_file(previous / "bench.json") as stream:
             old = json.load(stream)
@@ -252,18 +262,21 @@ def archive(run, output, previous=None):
     header = json.dumps(index, separators=(",", ":")).encode("ascii")
     if len(header) > 1024 * 1024:
         raise ValueError("Benchmark archive header exceeds 1 MiB")
-    with local_file(output, "xb") as target:
+    if reusable:
+        with directory(output.parent, create=True) as parent:
+            os.mkdir(output.name, dir_fd=parent)
+    archive_path = output / "profile.hzb" if reusable else output
+    with local_file(archive_path, "xb") as target:
         target.write(b"NXBENCH1" + len(header).to_bytes(4, "little") + hashlib.sha256(header).digest())
         target.write(header)
         for name in sorted(entries):
-            digest = hashlib.sha256()
-            with local_file(profile / name) as source:
-                while block := source.read(1024 * 1024):
-                    digest.update(block)
-                    target.write(block)
-            if digest.hexdigest() != entries[name]["sha256"]:
-                raise ValueError(f"File changed while packing: {name}")
-    return 0, {"archive": str(output), "files": len(entries), "world_sha256": meta["world_sha256"],
+            write_verified_file(profile, name, entries[name], target)
+    if reusable:
+        # Keep the executable last so a partial copy cannot be launched.
+        for name in ("args.txt", "env.txt", "client.txt", "horizon.nro"):
+            with local_file(output / name, "xb") as target:
+                write_verified_file(profile, name, files[name], target)
+    return 0, {"archive": str(archive_path), "files": len(entries), "world_sha256": meta["world_sha256"],
                "capture": capture, "previous": prior}
 
 
@@ -282,8 +295,8 @@ def execute(action, **paths):
             raise ValueError("Inputs and outputs must not overlap")
     if action == "new":
         return new(**paths)
-    if action in ("seed", "request"):
-        return archive(**paths)
+    if action in ("seed", "request", "reusable"):
+        return archive(**paths, reusable=action == "reusable")
     if action == "manifest":
         return manifest(**paths)
     return check(**paths)
@@ -296,6 +309,7 @@ def main():
     for action, paths, help_text in (
         ("new", "template run", "clone a staged profile into a fresh run directory"),
         ("seed", "run output", "pack a pristine farm world for Switch"),
+        ("reusable", "run output", "prepare a reusable Switch benchmark launcher directory"),
         ("request", "run previous output", "pack the next farm profile for Switch"),
         ("manifest", "source output", "save a complete inventory outside the source"),
         ("verify", "manifest copy", "compare a local copy with a saved inventory"),
