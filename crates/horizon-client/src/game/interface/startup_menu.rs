@@ -135,6 +135,7 @@ impl StartupMenu {
             );
             title.last_server = settings.file.string("lastServer");
             title.skip_multiplayer_warning = settings.file.bool("skipMultiplayerWarning");
+            title.anticheat_warning_seen = settings.extras.anticheat_warning_ack;
             // Gui.addInitialScreens: the accessibility onboarding comes first.
             if settings.file.bool("onboardAccessibility") {
                 title.start_onboarding();
@@ -1042,6 +1043,7 @@ impl Loading {
             title.last_server != self.settings.file.string("lastServer")
                 || title.skip_multiplayer_warning
                     != self.settings.file.bool("skipMultiplayerWarning")
+                || title.anticheat_warning_seen != self.settings.extras.anticheat_warning_ack
         }) {
             self.save_menu_settings();
         }
@@ -1057,6 +1059,7 @@ impl Loading {
                 "skipMultiplayerWarning",
                 horizon_client::options_file::V::Bool(title.skip_multiplayer_warning),
             );
+            self.settings.extras.anticheat_warning_ack = title.anticheat_warning_seen;
         }
         self.settings.save(&Game::options_path());
     }

@@ -349,6 +349,8 @@
   "horizon.mods.switch.restart": "Restart the game to apply %s: they add blocks, items or world generation.",
   "horizon.shader_options.profile": "Profile",
   "horizon.agent.copy_details": "Copy Connection Details",
+  "horizon.anticheat_warning.title": "Warning: anti-cheat servers",
+  "horizon.anticheat_warning.message": "Some servers run anti-cheat software that may not accept Horizon. You may get banned from those servers. Play on them at your own risk.",
   "horizon.loading.resources": "Preparing world resources...",
   "horizon.loading.renderer": "Preparing the world renderer...",
   "horizon.loading.client": "Applying client resources...",

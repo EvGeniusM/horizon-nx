@@ -364,6 +364,9 @@ pub enum Mode {
     MultiplayerWarning {
         check: bool,
     },
+    /// The anti-cheat warning before the first Multiplayer screen: a ConfirmScreen's column
+    /// with one OK button. Shown once; OK saves that (`anticheatWarningAck`).
+    AnticheatWarning,
     /// CreateFlatWorldScreen over Create New World: the fields that screen
     /// keeps and the superflat editor on top of them.
     CreateFlat {
@@ -452,6 +455,8 @@ pub struct Title {
     pub last_server: String,
     /// `skipMultiplayerWarning`, synchronized with `options.txt` the same way.
     pub skip_multiplayer_warning: bool,
+    /// `anticheatWarningAck` (horizon-extras.txt): OK was pressed on the anti-cheat warning.
+    pub anticheat_warning_seen: bool,
     pub saves: PathBuf,
     /// The prepared resource root: the flat preset list and block registry.
     resources: PathBuf,
@@ -826,6 +831,7 @@ impl Mode {
             Self::Error { .. } => "error",
             Self::Multiplayer(screen) => screen.id(),
             Self::MultiplayerWarning { .. } => "multiplayer_warning",
+            Self::AnticheatWarning => "anticheat_warning",
             Self::Onboarding(_) => "onboarding",
             Self::BanNotice(_) => "ban_notice",
             Self::ConfirmUpdate { .. } => "switch_update",
@@ -838,6 +844,8 @@ impl Mode {
 const UPDATE: u8 = 106;
 const UPDATE_YES: u8 = 107;
 const UPDATE_NO: u8 = 108;
+/// The anti-cheat warning's OK.
+const ANTICHEAT_OK: u8 = 114;
 
 /// The update button's label and whether it takes a press; none while there's no update.
 fn update_button() -> Option<(String, bool)> {
@@ -881,6 +889,20 @@ fn update_question(version: crate::switch_update::Version) -> (String, String) {
     (
         lang::get_or("horizon.update.confirm.title", "Update Horizon?"),
         message,
+    )
+}
+
+/// The anti-cheat warning (`Mode::AnticheatWarning`): its title and its message.
+fn anticheat_question() -> (String, String) {
+    (
+        lang::get_or(
+            "horizon.anticheat_warning.title",
+            "Warning: anti-cheat servers",
+        ),
+        lang::get_or(
+            "horizon.anticheat_warning.message",
+            "Some servers run anti-cheat software that may not accept Horizon. You may get banned from those servers. Play on them at your own risk.",
+        ),
     )
 }
 
@@ -960,6 +982,7 @@ impl Title {
             requested: None,
             last_server: String::new(),
             skip_multiplayer_warning: false,
+            anticheat_warning_seen: false,
             saves,
             resources: resources.to_owned(),
             additional_data_packs: std::sync::Arc::from([]),
@@ -2253,6 +2276,10 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                     ),
                 ),
             ),
+            Mode::AnticheatWarning => {
+                let (title, message) = anticheat_question();
+                ScreenInfo::new("anticheat_warning", join(&[&title, &message]))
+            }
             Mode::Realms(screen) => {
                 let info = ScreenInfo::new("realms", lang::get("menu.online"));
                 // `AbstractSelectionList.updateNarration`: the selected entry is a
@@ -2571,12 +2598,17 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 }
             }
             (Mode::Main, Some(4)) => {
-                // TitleScreen.init: SafetyScreen first, unless it was turned off.
-                self.set_mode(if self.skip_multiplayer_warning {
-                    Mode::Multiplayer(crate::multiplayer::Screen::list(&self.saves))
+                // The anti-cheat warning comes first, once.
+                if self.anticheat_warning_seen {
+                    self.open_multiplayer();
                 } else {
-                    Mode::MultiplayerWarning { check: false }
-                });
+                    self.set_mode(Mode::AnticheatWarning);
+                }
+                Action::None
+            }
+            (Mode::AnticheatWarning, Some(ANTICHEAT_OK)) => {
+                self.anticheat_warning_seen = true;
+                self.open_multiplayer();
                 Action::None
             }
             (Mode::MultiplayerWarning { check }, Some(70)) => {
@@ -3909,6 +3941,14 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             Mode::Account => self.leave_account(),
             _ => self.set_mode(Mode::Main),
         }
+    }
+    /// TitleScreen.init: SafetyScreen first, unless it was turned off.
+    fn open_multiplayer(&mut self) {
+        self.set_mode(if self.skip_multiplayer_warning {
+            Mode::Multiplayer(crate::multiplayer::Screen::list(&self.saves))
+        } else {
+            Mode::MultiplayerWarning { check: false }
+        });
     }
     /// The Main screen's update button: asks before a download, retries one that failed without
     /// asking again, or quits so that the installed build starts.

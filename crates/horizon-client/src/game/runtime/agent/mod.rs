@@ -736,6 +736,7 @@ impl Game<'_> {
             Mode::MultiplayerWarning { check } => {
                 json!({ "mode": "multiplayer-warning", "check": check })
             }
+            Mode::AnticheatWarning => json!({ "mode": "anticheat-warning" }),
             Mode::Onboarding(_) => json!({ "mode": "accessibility-onboarding" }),
             Mode::ConfirmUpdate { version } => {
                 json!({ "mode": "confirm-update", "version": version.to_string() })

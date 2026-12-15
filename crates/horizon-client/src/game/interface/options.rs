@@ -25,7 +25,8 @@ impl Game<'_> {
         if let Some(title) = &self.title
             && (title.last_server != self.settings.file.string("lastServer")
                 || title.skip_multiplayer_warning
-                    != self.settings.file.bool("skipMultiplayerWarning"))
+                    != self.settings.file.bool("skipMultiplayerWarning")
+                || title.anticheat_warning_seen != self.settings.extras.anticheat_warning_ack)
         {
             self.settings.file.set(
                 "lastServer",
@@ -35,6 +36,7 @@ impl Game<'_> {
                 "skipMultiplayerWarning",
                 horizon_client::options_file::V::Bool(title.skip_multiplayer_warning),
             );
+            self.settings.extras.anticheat_warning_ack = title.anticheat_warning_seen;
             self.settings.save(&Self::options_path());
         }
     }
