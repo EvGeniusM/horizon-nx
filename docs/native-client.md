@@ -605,5 +605,5 @@ private.
 ## How it fits together
 
 Where each subsystem lives (game loop, rendering, streaming, light, meshing, saves) is in
-[AGENTS.md](../AGENTS.md#horizon-client-where-things-live) and [architecture.md](architecture.md). Every vanilla
+[client subsystems](architecture.md#horizon-client-where-things-live) and [architecture.md](architecture.md). Every vanilla
 comparison is a harness in `tools/` ([parity-workflow.md](parity-workflow.md)).
