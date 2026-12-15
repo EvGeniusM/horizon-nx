@@ -98,6 +98,15 @@ impl Game<'_> {
                 log::warn!("Horizon: tick script {} is not a scenario", path.display());
                 return;
             };
+            if bench
+                && script.name.starts_with("atlas-farm-")
+                && let Err(error) = horizon_mod_runtime::atlas_bench::claim_farm(&path)
+            {
+                self.tick_script.path = None;
+                log::error!("Horizon: cannot reserve farm profile, use a fresh copy: {error}");
+                event_loop.exit();
+                return;
+            }
             self.tick_script.running = Some(script);
             if bench {
                 horizon_mod_runtime::atlas_bench::start(&path);
@@ -114,6 +123,11 @@ impl Game<'_> {
         let finished = (running.tick > running.ticks).then(|| running.name.clone());
         for line in lines {
             if bench && let Some(scene) = line.strip_prefix("chat /profiler mark ") {
+                if let Some(id) = scene.strip_prefix("farm_")
+                    && id != "look"
+                {
+                    log::info!("Horizon: Atlas Bench capture {id}");
+                }
                 horizon_mod_runtime::atlas_bench::mark(scene);
             }
             if !self.tick_script_click(&line) {

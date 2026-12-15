@@ -5,6 +5,8 @@ import subprocess
 import tempfile
 import unittest
 
+from test_world_input_capture import method
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -23,7 +25,10 @@ class ScreenMouseScrolledTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("rustc"), "requires Rust")
     def test_pre_cancellation_and_post_scheduling(self):
         source = (ROOT / "crates/horizon-client/src/game.rs").read_text(encoding="utf-8")
-        dispatch = block(source, "if !self.pad_synthetic_input()\n                        && let Some(screen)")
+        wheel = source.index("WindowEvent::MouseWheel { delta, .. } =>")
+        dispatch = block(source[wheel:], "if self.screen_pointer_hooks_allowed()")
+        pad = (ROOT / "crates/horizon-client/src/game/interface/pad_menu.rs").read_text(encoding="utf-8")
+        gate = method(pad, "screen_pointer_hooks_allowed")
         hooks = (ROOT / "crates/horizon-client/src/game/native_hooks/base.rs").read_text(encoding="utf-8")
         pre = block(hooks, "    pub(in crate::game) fn native_screen_mouse_scrolled_pre(")
         pre = pre.replace("pub(in crate::game) ", "")
@@ -35,10 +40,12 @@ mod native_hooks {
     #[derive(Debug, PartialEq)]
     pub enum ScreenMousePost { Scroll([f64; 2]) }
 }
-struct Game { modifiers: u32, synthetic: bool, open: bool, cancel: bool,
+struct Game { modifiers: u32, synthetic: bool, switch_mod: bool, open: bool, cancel: bool,
     calls: RefCell<Vec<&'static str>>, scrolled: usize }
 impl Game {
     fn pad_synthetic_input(&self) -> bool { self.synthetic }
+    fn switch_mod_pointer_screen(&self) -> bool { self.switch_mod }
+    GATE
     fn screen_view_now(&self) -> Option<ScreenView<'_>> {
         self.open.then_some(ScreenView { id: "inventory", mouse: [7.0, 9.0] })
     }
@@ -50,7 +57,7 @@ impl Game {
         self.calls.borrow_mut().push("pre");
         *canceled = self.cancel;
     }
-    fn wheel(&mut self) -> Result<(), ()> {
+    fn wheel(&mut self, expect_post: bool) -> Result<(), ()> {
         let (raw_x, raw_y) = (1.5, -1.0);
         let scaled = |v: f64| v * 2.0;
         let mut mouse_post = None;
@@ -59,7 +66,7 @@ impl Game {
         // stop both screen handling and Post scheduling when Pre cancels.
         self.calls.borrow_mut().push("screen");
         self.scrolled += 1;
-        assert_eq!(mouse_post, if self.open && !self.synthetic {
+        assert_eq!(mouse_post, if expect_post {
             Some(native_hooks::ScreenMousePost::Scroll([3.0, -2.0]))
         } else { None });
         Ok(())
@@ -68,23 +75,26 @@ impl Game {
 #[test]
 fn cancellation_and_input_gates() {
     for cancel in [false, true] {
-        for synthetic in [false, true] {
+        for (synthetic, switch_mod, allowed) in [
+            (false, false, true), (false, true, true), (true, false, false), (true, true, true),
+        ] {
             for open in [false, true] {
-                let mut g = Game { modifiers: 5, synthetic, open, cancel,
+                let mut g = Game { modifiers: 5, synthetic, switch_mod, open, cancel,
                     calls: RefCell::new(vec![]), scrolled: 0 };
-                g.wheel().unwrap();
-                let expected = match (open && !synthetic, cancel) {
+                let fires = open && allowed;
+                g.wheel(fires && !cancel).unwrap();
+                let expected = match (fires, cancel) {
                     (true, true) => vec!["pre"],
                     (true, false) => vec!["pre", "screen"],
                     (false, _) => vec!["screen"],
                 };
-                assert_eq!(*g.calls.borrow(), expected, "{cancel} {synthetic} {open}");
-                assert_eq!(g.scrolled, usize::from(!(open && !synthetic && cancel)));
+                assert_eq!(*g.calls.borrow(), expected, "{cancel} {synthetic} {switch_mod} {open}");
+                assert_eq!(g.scrolled, usize::from(!(fires && cancel)));
             }
         }
     }
 }
-""".replace("DISPATCH", dispatch).replace("PRE", pre)
+""".replace("GATE", gate).replace("DISPATCH", dispatch).replace("PRE", pre)
         with tempfile.TemporaryDirectory() as folder:
             src, exe = Path(folder) / "scroll.rs", Path(folder) / "scroll.exe"
             src.write_text(fixture, encoding="utf-8")

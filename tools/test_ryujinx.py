@@ -35,6 +35,34 @@ class RyujinxTest(unittest.TestCase):
         self.nro.write_bytes(self.data)
         (self.root / "SHA256SUMS").write_text(hashlib.sha256(self.data).hexdigest() + "  game.nro\n")
 
+    def test_base_control_verifies_its_own_channel_without_packages(self):
+        self.data[0x3265] = 0
+        self.write_nro()
+        self.release.update(repository="JohnUzoka/horizon-nx", version="0.3.6", tag="v0.3.6")
+        self.manifest.write_text(json.dumps(self.release))
+        _, release = ryujinx.verify(self.nro, self.root / "absent", version="0.3.6", mods={})
+        self.assertEqual(release, self.release)
+        with self.assertRaisesRegex(ValueError, "channel"):
+            ryujinx.verify(self.nro, self.root)
+        self.release.update(repository="EvGeniusM/horizon-nx")
+        self.manifest.write_text(json.dumps(self.release))
+        with self.assertRaisesRegex(ValueError, "channel"):
+            ryujinx.verify(self.nro, self.root, version="0.3.6", mods={})
+
+    def test_resuming_rejects_a_modified_or_extra_package(self):
+        profile = self.root / "profile"
+        ryujinx.stage(profile, self.nro, self.root, self.root / "absent")
+        ryujinx.verify_profile(profile, ryujinx.MODS)
+        installed = profile / "sdcard/Horizon/horizon-mods"
+        extra = installed / "extra.hmod"
+        extra.touch()
+        with self.assertRaisesRegex(ValueError, "packages"):
+            ryujinx.verify_profile(profile, ryujinx.MODS)
+        extra.unlink()
+        (installed / next(iter(ryujinx.MODS))).write_bytes(b"damaged")
+        with self.assertRaisesRegex(ValueError, "SHA256"):
+            ryujinx.verify_profile(profile, ryujinx.MODS)
+
     def test_isolated_sd(self):
         profile = self.root / "profile"
         resources = self.root / "resources"

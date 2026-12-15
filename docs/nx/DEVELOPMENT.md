@@ -69,25 +69,49 @@
 
 Работай из корня игры в Ubuntu. [Horizon.code-workspace](../../Horizon.code-workspace) открывает игру,
 исходники модов и каталог пакетов. Настройка машины описана в локальном `.local/WSL.md`.
-Обёртка `.local/horizon` привязана к рабочим каталогам этой машины, использует общий замок сборки
-и проверяет свободное место. Сверь её пути до запуска в другой копии.
+Команда [`./horizon`](../../horizon) запускается из этой копии. Старый скрипт `.local/horizon`
+на машине больше не нужен для задач рабочего пространства. Путь к NRO выбирай явно по ревизии.
 
 ```bash
-.local/horizon status
-.local/horizon host check -p horizon-core
-.local/horizon atlas test --locked --features atlas-detail-128 --workspace -j 3
-.local/horizon atlas check --locked --target wasm32-unknown-unknown -p mod-atlas --features atlas-detail-128
+./horizon status
+./horizon doctor
+./horizon storage
+./horizon check
+./horizon host check -p horizon-core --locked
+./horizon atlas test --locked --features atlas-detail-128 --workspace -j 3
+./horizon atlas check --locked --target wasm32-unknown-unknown -p mod-atlas --features atlas-detail-128
+./horizon apple test --locked --lib -j 3
+./horizon zoom test --lib -j 3
 ```
 
-Для AppleSkin и Zoom используй соответствующие задачи рабочего пространства или
-`.local/horizon apple test --locked --lib -j 3` и `.local/horizon zoom test --lib -j 3`.
-Проверяй только затронутые компоненты. Изменение исходников мода само по себе не обновляет пакет.
+- `status --json` возвращает четыре репозитория, версии NRO, контрольные суммы установочных пакетов
+  и состояние общего замка. Изменение форка само по себе не обновляет пакет. Записанные ревизии
+  исходников отражают состояние рабочего места, доказательство происхождения пакета требует проверки упаковки.
+- `doctor` проверяет инструменты, Rust 1.100.0 и 1.99.1, цель Wasm, каталоги SDK, входы сборки,
+  хеши комплекта и локальный образ Docker. Для проверок нужны `jq`, `pkg-config` и библиотеки из [CI](../../.github/workflows/ci.yml)
+  для звука, графики и лаунчера. В WSL запусти Docker Desktop
+  с интеграцией Ubuntu. `storage` показывает фактические объёмы без удаления, `--json` даёт байты.
+  Предупреждение от 45 ГиБ. Старт сборки блокируется от 60 ГиБ или при остатке на диске меньше 50 ГиБ.
+- Пути настраиваются переменными `HORIZON_NX_MODS` (обычно `../horizon-mods`), `HORIZON_NX_BUILD`
+  (`~/horizon-build`), `HORIZON_NX_CACHE` (`~/build-cache/horizon`), `HX_DEKO3D_LIB`, `HX_IMAGE`,
+  `HORIZON_NX_VOLUME` и `HORIZON_BENCH_ROOT` (по умолчанию `../horizon-mods/bench`).
+  Используй абсолютные пути в Ubuntu. Кэш host, модов и Switch хранится отдельно от архивов.
+- `host` тестирует снимок рабочих файлов. Для Zoom используется временная копия.
+  `prepare` и `build` берут только архив названного коммита, по умолчанию HEAD.
+  Локальные изменения показываются до упаковки. В архив подставляются `inputs/Cargo.switch.lock`
+  и `inputs/switch-patches` из каталога сборки. Корневой Cargo.lock предназначен для ПК.
+  `prepare` проверяет файлы и синтаксис без Docker. `build` фиксирует образ по ID и создаёт
+  каталог в `output` с журналом, NRO, манифестом выпуска, `SHA256SUMS` и паспортом `build.json`.
 
-- `.local/horizon prepare` проверяет входы Switch. `.local/horizon switch` собирает чистый коммит в Docker
-  с lock-файлом и патчами Switch. Для обоих нужен чистый `git status --porcelain`. Не скрывай незавершённые правки.
-- Выбери конкретный `NRO` в `~/horizon-build/output`. Выполни `python3 tools/ryujinx.py --verify --nro "$NRO"`.
-  Проверяются версия, NACP, манифест, контрольная сумма и три штатных пакета. Для запуска убери `--verify`.
-  Без `--nro` скрипт выбирает последний файл. Диагностический Atlas проверяется [отдельно](BENCHMARKS.md).
+```bash
+REV=$(git rev-parse HEAD)
+./horizon prepare --rev "$REV" --variant M
+./horizon build --rev "$REV" --variant M
+./horizon build --rev "$REV" --variant BASE
+```
+
+- Для штатного M выполни `python3 tools/ryujinx.py --verify --nro "$NRO"`.
+  Убери `--verify` для запуска. BASE и диагностика проверяются отдельно по [методике](BENCHMARKS.md).
 - Сохрани `run.json`, `ryujinx.log` и лог игры из виртуальной SD. Для повторного входа в тот же мир есть
   `--resume` с каталогом профиля и тем же `--nro`. Личные ключи не копируй в Git и не меняй через жёсткие ссылки.
   Штатный и аварийный выход проверяй раздельно.
@@ -98,8 +122,8 @@
 в репозитории игры подставь в `BASE` коммит до начала изменения или базу PR. Фиксируй базу до первого коммита.
 
 ```bash
-source ~/.cargo/env
-python3 tools/pr_ready.py --base "$BASE"
+./horizon check --base "$BASE"
+./horizon verify --base "$BASE"
 git diff --cached --check
 git diff --cached
 ```
@@ -108,5 +132,13 @@ git diff --cached
 Для документации проверь ссылки и выполнимость примеров. Для изменений поведения игры см.
 [паритет](../parity-workflow.md), [поиск по оригиналу](../port-ledger.md) и [карту тестов](../architecture.md).
 Для изменений обмена сервера с клиентом проверь путь одиночной игры через серверный поток и соответствующий сценарий LAN.
-При изменении инструментов Atlas отдельно запусти
-`python3 -m unittest discover -s tools -p 'test_atlas_*.py'`.
+
+`check` запускает тесты NX, включая Atlas и Ryujinx. С `--base` дополнительно вызывает
+`tools/check_changed.py`. `verify` выполняет полный `tools/pr_ready.py`, пишет подробный журнал
+в `.local/nx-verify/` и отклоняет изменения дерева за время проверки. Для сопоставления имён ошибок
+используй `./horizon verify --base "$BASE" --baseline "$OLD_LOG"`. Сравнивай одинаковые наборы проверок.
+Для полной проверки при ограниченном бюджете места добавь `--temporary`. Cargo соберёт зависимости
+заново в отдельном каталоге кэша. После выхода он удаляется и при ошибке проверки. Во время сборки
+объём может превысить порог старта. Журнал сохраняется в обоих режимах.
+
+Отсутствующее в новом журнале имя может означать пропуск. Совпадение с базой не отменяет код ошибки.

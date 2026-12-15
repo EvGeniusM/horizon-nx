@@ -13,8 +13,8 @@ import tempfile
 import lab
 from switch_test_profile import write_test_config
 
-BUILD = Path.home() / "horizon-build"
-PACKAGES = Path(__file__).resolve().parents[2] / "horizon-mods/packages"
+BUILD = Path(os.environ.get("HORIZON_NX_BUILD", Path.home() / "horizon-build"))
+PACKAGES = Path(os.environ.get("HORIZON_NX_MODS", Path(__file__).resolve().parents[2] / "horizon-mods")) / "packages"
 MODS = {
     "appleskin_hzn-0.2.3.hmod": "afcdd7a6ff98f3e1118775299e9391512ffe28bfcbbe322ea458fe2ea36d099e",
     "world_atlas-0.4.1.hmod": "a7972e25096906b3a10bbb2813259f60ca6358a80f4be68522a5b81a0bea2a1e",
@@ -30,7 +30,10 @@ def check(path, expected):
     return actual
 
 
-def verify(nro, packages):
+def verify(nro, packages, *, version="0.3.6M", mods=None):
+    repositories = {"0.3.6M": "EvGeniusM/horizon-nx", "0.3.6": "JohnUzoka/horizon-nx"}
+    if version not in repositories:
+        raise ValueError("Unsupported Switch version")
     digest, filename = (nro.parent / "SHA256SUMS").read_text().split()
     if filename != nro.name:
         raise ValueError("Unexpected NRO checksum entry")
@@ -38,7 +41,7 @@ def verify(nro, packages):
     release = json.loads(nro.with_suffix(".nro.release.json").read_text())
     if (release.get("schema"), release.get("target"), release.get("repository"),
             release.get("version"), release.get("tag")) != (
-            2, "switch", "EvGeniusM/horizon-nx", "0.3.6M", "v0.3.6M"):
+            2, "switch", repositories[version], version, "v" + version):
         raise ValueError("Wrong Switch release channel or version")
     if not re.fullmatch("[0-9a-f]{40}", release.get("revision", "")):
         raise ValueError("Missing build revision")
@@ -51,9 +54,9 @@ def verify(nro, packages):
         f.seek(aset + 24)
         offset, size = struct.unpack("<QQ", f.read(16))
         f.seek(aset + offset + 0x3060)
-        if size != 0x4000 or f.read(16).split(b"\0")[0] != b"0.3.6M":
+        if size != 0x4000 or f.read(16).split(b"\0")[0] != version.encode():
             raise ValueError("Wrong NACP version")
-    for name, sha in MODS.items():
+    for name, sha in (MODS if mods is None else mods).items():
         check(packages / name, sha)
     return digest, release
 
@@ -80,6 +83,16 @@ def stage(profile, nro, packages, resources):
         print("No prepared resources. Boot test only.")
     (profile / "run.json").write_text(json.dumps(
         dict(release=release, nro=digest, mods=MODS), indent=2) + "\n")
+
+
+def verify_profile(profile, expected):
+    folder = profile / "sdcard/Horizon/horizon-mods"
+    recorded = json.loads((profile / "run.json").read_text())
+    installed = {f.name for f in folder.iterdir() if f.suffix.lower() == ".hmod"}
+    if recorded["mods"] != expected or installed != set(expected):
+        raise ValueError("Unexpected packages in the resumed profile")
+    for name, checksum in expected.items():
+        check(folder / name, checksum)
 
 
 def game_log(profile):
@@ -139,6 +152,7 @@ def main():
         if json.loads((profile / "run.json").read_text())["nro"] != digest:
             parser.error("Select the original build with --nro")
         check(profile / "sdcard/horizon.nro", digest)
+        verify_profile(profile, MODS)
         ensure_client(profile / "sdcard")
     else:
         template = root / "Ryujinx"

@@ -45,7 +45,7 @@
       {
         "label": "Horizon / Status",
         "type": "process",
-        "command": "./.local/horizon",
+        "command": "./horizon",
         "args": [
           "status"
         ],
@@ -54,7 +54,7 @@
       {
         "label": "Horizon / Core",
         "type": "process",
-        "command": "./.local/horizon",
+        "command": "./horizon",
         "args": [
           "host",
           "test",
@@ -69,7 +69,7 @@
       {
         "label": "Horizon / Input",
         "type": "process",
-        "command": "./.local/horizon",
+        "command": "./horizon",
         "args": [
           "host",
           "test",
@@ -86,7 +86,7 @@
       {
         "label": "Horizon / World Atlas 128",
         "type": "process",
-        "command": "./.local/horizon",
+        "command": "./horizon",
         "args": [
           "atlas",
           "test",
@@ -102,7 +102,7 @@
       {
         "label": "Horizon / AppleSkin",
         "type": "process",
-        "command": "./.local/horizon",
+        "command": "./horizon",
         "args": [
           "apple",
           "test",
@@ -116,7 +116,7 @@
       {
         "label": "Horizon / Zoom",
         "type": "process",
-        "command": "./.local/horizon",
+        "command": "./horizon",
         "args": [
           "zoom",
           "test",
@@ -129,7 +129,7 @@
       {
         "label": "Horizon / Prepare",
         "type": "process",
-        "command": "./.local/horizon",
+        "command": "./horizon",
         "args": [
           "prepare"
         ],
@@ -138,9 +138,9 @@
       {
         "label": "Horizon / Build 0.3.6M",
         "type": "process",
-        "command": "./.local/horizon",
+        "command": "./horizon",
         "args": [
-          "switch"
+          "build"
         ],
         "problemMatcher": [],
         "group": {
@@ -154,7 +154,9 @@
         "command": "python3",
         "args": [
           "tools/ryujinx.py",
-          "--verify"
+          "--verify",
+          "--nro",
+          "${input:nro}"
         ],
         "problemMatcher": []
       },
@@ -163,7 +165,9 @@
         "type": "process",
         "command": "python3",
         "args": [
-          "tools/ryujinx.py"
+          "tools/ryujinx.py",
+          "--nro",
+          "${input:nro}"
         ],
         "problemMatcher": []
       },
@@ -180,6 +184,40 @@
           "isDefault": true
         },
         "problemMatcher": []
+      },
+      {
+        "label": "Horizon / Doctor",
+        "type": "process",
+        "command": "./horizon",
+        "args": [
+          "doctor"
+        ],
+        "problemMatcher": []
+      },
+      {
+        "label": "Horizon / Storage",
+        "type": "process",
+        "command": "./horizon",
+        "args": [
+          "storage"
+        ],
+        "problemMatcher": []
+      },
+      {
+        "label": "Horizon / NX checks",
+        "type": "process",
+        "command": "./horizon",
+        "args": [
+          "check"
+        ],
+        "problemMatcher": []
+      }
+    ],
+    "inputs": [
+      {
+        "id": "nro",
+        "type": "promptString",
+        "description": "Full path to the specific 0.3.6M NRO in Ubuntu"
       }
     ]
   }

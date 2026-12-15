@@ -1,7 +1,14 @@
+from contextlib import redirect_stdout
 import gzip
+import io
+import json
+import os
+import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import atlas_bench as bench
 
@@ -120,7 +127,8 @@ class AtlasBenchTest(unittest.TestCase):
         self.assertIn("no successful region reads", bench.analyse(rows[:1] + rows[2:], warm=True)["errors"])
 
     def test_only_fresh_profile_folders_can_be_staged(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
+            os.environ.pop("HORIZON_BENCH_ROOT", None)
             path = Path(tmp) / "bench"
             path.mkdir()
             with self.assertRaises(FileExistsError):
@@ -130,6 +138,159 @@ class AtlasBenchTest(unittest.TestCase):
         self.assertIsNone(bench.paired_delta([10, 10, 10], [11, 9, 12]))
         self.assertIsNone(bench.paired_delta([10, 20, 30], [10.01, 20.01, 55]))
         self.assertEqual(bench.paired_delta([20, 20, 20], [18, 17, 16]), -3)
+
+
+class ControlProfileTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("HORIZON_BENCH_ROOT", None)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.city = self.root / "city"
+        (self.city / "dimensions").mkdir(parents=True)
+        (self.city / "level.dat").touch()
+        self.runtime = self.root / "runtime"
+        self.runtime.touch()
+        self.enterContext(patch.object(bench, "RUNTIME_SHA256", bench.digest(self.runtime)))
+        self.enterContext(patch.object(bench.ryujinx, "PACKAGES", self.root))
+        self.log = self.root / "latest.log"
+        positions = ["1537.500000, 82.000000, 1027.500000", "1529.500000, -37.000000, 1016.500000",
+                     "1456.500000, 107.000000, 1069.500000", "1456.500000, 205.000000, 1068.500000"]
+        self.log.write_text("".join(f"[CHAT] Teleported AtlasBench to {p}\n" for p in positions)
+                            + "[CHAT] Summoned new Cow\n" * 100)
+
+    def cli(self, *args):
+        with patch.object(sys, "argv", ["atlas_bench.py", *map(str, args)]), redirect_stdout(io.StringIO()) as out:
+            bench.main()
+        return json.loads(out.getvalue()) if out.getvalue() else None
+
+    def binary(self, version, *, passport=True):
+        folder = self.root / version
+        folder.mkdir(exist_ok=True)
+        nro = folder / "test.nro"
+        data = bytearray(0x4200)
+        struct.pack_into("<4sII", data, 16, b"NRO0", 0, 0x100)
+        data[0x100:0x104] = b"ASET"
+        struct.pack_into("<QQ", data, 0x118, 0x100, 0x4000)
+        data[0x3260:0x3260 + len(version)] = version.encode()
+        nro.write_bytes(data)
+        sha = bench.digest(nro)
+        (folder / "SHA256SUMS").write_text(f"{sha}  test.nro\n")
+        owner = "EvGeniusM" if version.endswith("M") else "JohnUzoka"
+        release = dict(schema=2, target="switch", repository=owner + "/horizon-nx",
+                       version=version, tag="v" + version, revision="a" * 40)
+        nro.with_suffix(".nro.release.json").write_text(json.dumps(release))
+        if passport:
+            build = dict(revision="a" * 40, sha256=sha, inputs={"image": "d" * 64},
+                         features=["switch-mods"] if version.endswith("M") else [])
+            (folder / "build.json").write_text(json.dumps(build))
+        return nro
+
+    def test_profiles_cannot_be_staged_in_the_checkout_or_through_a_link_to_it(self):
+        repo = self.root / "game"
+        repo.mkdir()
+        (self.root / "link").symlink_to(repo)
+        nro = self.binary("0.3.6")
+        with patch.object(bench, "__file__", str(repo / "tools/atlas_bench.py")):
+            for dest in (repo, self.root / "link"):
+                with self.subTest(dest=dest), self.assertRaises(ValueError):
+                    bench.stage(dest / bench.FOLDER, nro, None, self.city, "BASE",
+                                False, runtime=self.runtime, farm="dense")
+                self.assertFalse((repo / bench.FOLDER).exists())
+
+    def test_configured_root_requires_a_new_folder_and_rejects_escape_before_writing(self):
+        root = self.root / "private"
+        os.environ["HORIZON_BENCH_ROOT"] = str(root)
+        existing = root / "existing" / bench.FOLDER
+        existing.mkdir(parents=True)
+        (root / "link").symlink_to(self.root)
+        nro = self.binary("0.3.6")
+        for path in (existing, self.root / bench.FOLDER, root / ".." / bench.FOLDER, root / "link" / bench.FOLDER):
+            with self.subTest(path=path), self.assertRaises((ValueError, FileExistsError)):
+                bench.stage(path, nro, None, self.city, "BASE", False, runtime=self.runtime, farm="dense")
+            self.assertFalse((path / "bench").exists())
+        self.cli("stage", "--variant", "BASE", "--runtime", self.runtime, "--farm", "dense",
+                 Path("fresh") / bench.FOLDER, nro, self.city)
+        self.assertTrue((root / "fresh" / bench.FOLDER / "bench.json").is_file())
+
+    def test_controls_stage_without_atlas_and_round_trip_to_a_paired_report(self):
+        mods = bench.ryujinx.MODS.copy()
+        self.enterContext(patch.object(bench.ryujinx, "MODS", mods))
+        reports = []
+        for variant in ("BASE", "M0", "A"):
+            nro = self.binary("0.3.6" if variant == "BASE" else "0.3.6M")
+            if variant == "A":
+                for name in ("appleskin_hzn-0.2.3.hmod", "zoom-3.0.3.hmod"):
+                    (self.root / name).write_text(name)
+                    mods[name] = bench.digest(self.root / name)
+            for i in range(1, 4):
+                folder = self.root / f"{variant}{i}" / bench.FOLDER
+                options = ("--variant", variant, "--farm", "sparse")
+                self.cli("stage", folder, nro, self.city, "--runtime", self.runtime, *options)
+                staged = folder / "bench"
+                expected = ["appleskin_hzn-0.2.3.hmod", "zoom-3.0.3.hmod"] if variant == "A" else []
+                self.assertEqual(sorted(p.name for p in (staged / "horizon-mods").iterdir()), expected)
+                steps = json.loads((folder / "route.json").read_text())["steps"]
+                rows = ["us,scene,event,values"]
+                for actions in steps.values():
+                    for action in actions:
+                        self.assertNotIn("/atlasbench", action)
+                        if action.startswith(bench.MARK):
+                            scene = action.removeprefix(bench.MARK)
+                            self.assertLessEqual(len(scene), 48)
+                            count = 1200 if scene.startswith("farm_sparse_") else 200 if scene.endswith("_look") else 1
+                            for _ in range(count):
+                                rows.append(f"{len(rows)*50000},{scene},frame,50,5,4,0.2,0")
+                rows.append(f"{len(rows)*50000},finish,end,0")
+                csv = folder / "report.csv"
+                csv.write_text("\n".join(rows))
+                log = folder / "latest.log"
+                capture = json.loads((folder / "bench.json").read_text())["capture"]
+                log.write_text(f"[INFO] Horizon: Atlas Bench capture {capture}\n" + self.log.read_text())
+                result = self.cli("report", csv, "--log", log, "--bench", folder / "bench.json",
+                                  "--repeat", i, "--clocks", 1020, 460, 1600, *options)
+                self.assertTrue(result["complete"])
+                path = folder / "report.json"
+                path.write_text(json.dumps(result))
+                reports.append(path)
+        with self.assertRaisesRegex(ValueError, "log capture"):
+            self.cli("report", csv, "--log", reports[0].parent / "latest.log", "--bench", folder / "bench.json",
+                     "--repeat", i, "--clocks", 1020, 460, 1600, *options)
+        result = self.cli("compare", "--controls", *reports)
+        self.assertTrue(result["scenes"]["farm"]["M0-BASE"]["inconclusive"])
+        runs = [json.loads(p.read_text()) for p in reports]
+        runs[1]["game_log"] = runs[0]["game_log"]
+        with self.assertRaisesRegex(ValueError, "reused game log"):
+            bench.atlas_farm.compare(runs, controls=True)
+
+    def test_empty_controls_require_the_correct_build(self):
+        for variant, version in (("BASE", "0.3.6M"), ("M0", "0.3.6")):
+            with self.subTest(variant=variant), self.assertRaises(ValueError):
+                bench.stage(self.root / variant / bench.FOLDER, self.binary(version), None, self.city,
+                            variant, False, runtime=self.runtime, farm="dense")
+
+    def test_missing_passport_or_extra_package_invalidates_a_control(self):
+        folder = self.root / bench.FOLDER
+        nro = self.binary("0.3.6M", passport=False)
+        with self.assertRaisesRegex(ValueError, "build.json"):
+            bench.stage(self.root / "no-passport" / bench.FOLDER, nro, None, self.city, "M0",
+                        False, runtime=self.runtime, farm="dense")
+        bench.stage(folder, self.binary("0.3.6M"), None, self.city, "M0", False, runtime=self.runtime, farm="dense")
+        meta = json.loads((folder / "bench.json").read_text())
+        meta["sha256"]["bench/horizon-mods/unwanted.hmod"] = "0" * 64
+        with self.assertRaises(ValueError):
+            bench.validate_manifest(meta)
+
+    def test_a_keeps_the_old_optional_member_syntax_without_an_atlas_file_or_passport(self):
+        mods = bench.ryujinx.MODS.copy()
+        for name in mods:
+            if not name.startswith("world_atlas-"):
+                (self.root / name).touch()
+                mods[name] = bench.digest(self.root / name)
+        self.enterContext(patch.object(bench.ryujinx, "MODS", mods))
+        self.cli("stage", self.root / bench.FOLDER, self.binary("0.3.6M", passport=False),
+                 "missing.hmod", self.city, "--variant", "A", "--runtime", self.runtime, "--farm", "dense")
+        self.assertFalse(any((self.root / bench.FOLDER / "bench/horizon-mods").glob("world_atlas*")))
+
 
 class HookProfileTest(unittest.TestCase):
     def test_nested_fuel_exhaustion_belongs_to_one_outer_hook(self):

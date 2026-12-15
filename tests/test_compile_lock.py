@@ -572,7 +572,7 @@ class CompileLockTests(unittest.TestCase):
         self.addCleanup(os.chmod, self.folder, 0o755)
         with self.turn("pr") as turn:
             self.assertTrue(turn.held)
-            self.assertEqual(self.turn("main").holder(), "", "no `holder` could be made: nothing to show")
+            self.assertEqual(turn.holder(), "", "no `holder` could be made: nothing to show")
         self.assertEqual(sorted(os.listdir(self.folder)), ["priority", "turn"])
         # Nor `waiting`: said once, and the turn works as before.
         self.assertTrue(self.lines[0].startswith("  compile lock: the waiting lock file can't be used "

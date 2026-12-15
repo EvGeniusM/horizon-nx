@@ -35,6 +35,10 @@ pub const MINECRAFT_ISSUES: &str = "https://bugs.mojang.com";
 pub const LICENSE: &str = "https://github.com/horizon-rust/horizon/blob/main/LICENSE";
 pub const ISSUES: &str = "https://github.com/horizon-rust/horizon/issues";
 
+/// Switch release origins. The packaging script passes these to the engine at compile time.
+pub const SWITCH_DOWNLOADS: &str = "https://github.com";
+pub const SWITCH_API: &str = "https://api.github.com";
+
 /// Modpack file hosts, including GitHub's release redirects and the loader's Maven repository.
 /// The launcher and porting CLI pass this policy to the platform's checked downloader.
 pub const MODPACK_DOWNLOAD_HOSTS: &[&str] = &[

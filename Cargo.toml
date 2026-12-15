@@ -81,6 +81,13 @@ members = [
 ]
 resolver = "2"
 
+# The host lock resolves registry libraries. Switch substitutes its patched
+# dependencies only in the isolated packaging tree, never in the checkout.
+[workspace.metadata.switch]
+capture-log = true
+lock = "Cargo.switch.lock"
+patches = "switch-patches"
+
 [workspace.package]
 edition = "2024"
 license = "LGPL-3.0-or-later"

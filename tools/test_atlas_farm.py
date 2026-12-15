@@ -121,6 +121,115 @@ class PairingTest(unittest.TestCase):
                                                                  "peak_blips": n, "min_blips": n}}))
         return runs
 
+    def single(self):
+        runs = [r for r in self.series() if r["member"] != "old"]
+        for r in runs:
+            r.update(capture=f"dense_{r['variant']}_{r['csv']}", route_version=2, revision="a" * 40)
+            for scene in ("city", "city_look", "farm_look"):
+                r["scenes"][scene] = {"wall_ms": {"p95": {"A": 30, "B": 32, "C": 37}[r["variant"]]}}
+        return runs
+
+    def test_single_matches_repetitions_before_taking_medians_and_reports_noise(self):
+        runs = self.single()
+        for r, ms in zip(runs, (20, 22, 23, 40, 43, 42, 30, 31, 33)):
+            r["scenes"]["farm"]["wall_ms"]["p95"] = ms
+        result = bench.atlas_farm.compare(runs[::-1], single="new")
+        farm = result["scenes"]["farm"]
+        self.assertEqual(farm["B-A"]["pairs_ms"], [2, 3, 1])
+        self.assertEqual(farm["B-A"]["median_ms"], 2)
+        self.assertFalse(farm["B-A"]["inconclusive"])
+        self.assertEqual(farm["C-B"]["median_ms"], 1)
+        self.assertTrue(farm["C-B"]["inconclusive"])
+        self.assertEqual(farm["C-A"]["median_ms"], 3)
+        for scene in ("city", "city_look", "farm_look"):
+            self.assertEqual(result["scenes"][scene]["C-B"]["median_ms"], 5)
+        self.assertFalse(result["atlas_target"])
+        runs[0]["scenes"]["farm"]["wall_ms"]["p95"] = 25
+        self.assertIsNone(bench.atlas_farm.compare(runs, single="new")["atlas_target"])
+
+    def test_single_checks_frame_and_phase_budgets_independently(self):
+        runs = self.single()
+        for r in runs:
+            if r["variant"] == "C":
+                r["scenes"]["farm"]["phases_us"]["scan"]["p95"] = 501
+        result = bench.atlas_farm.compare(runs, single="new")
+        self.assertTrue(result["atlas_target"])
+        self.assertEqual(result["phase_targets"], {"atlas_frame": True, "atlas_hud": True, "scan": False})
+        self.assertNotIn("radar_target", result)
+
+    def test_single_rejects_reuse_unmatched_members_and_incompatible_measurements(self):
+        for key, value in (("capture", "dense_A_0"), ("csv", "0"), ("repeat", 2),
+                           ("member", "old"), ("revision", "b" * 40), ("original", "a" * 64),
+                           ("clocks", [0, 0, 0]),
+                           ("pilot", True), ("warm", True), ("smoke", True), ("complete", False),
+                           ("route_version", 1), ("common", "other"), ("farm", "sparse")):
+            runs = self.single()
+            runs[3 if key == "capture" else 2][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                bench.atlas_farm.compare(runs, single="new")
+        runs = self.single()
+        with self.assertRaises(ValueError):
+            bench.atlas_farm.compare(runs[:-1], single="new")
+        del runs[2]["scenes"]["pan"]["min_entities"]
+        with self.assertRaises(ValueError):
+            bench.atlas_farm.compare(runs, single="new")
+
+    def controls(self):
+        runs = self.single()
+        for r in runs:
+            variant = {"A": "BASE", "B": "M0", "C": "A"}[r["variant"]]
+            base = variant == "BASE"
+            build = dict(features=["switch-deko3d"] + ([] if base else ["switch-mods"]),
+                         sha256=("b" if base else "c") * 64, revision=r["revision"],
+                         inputs={"image": "d" * 64})
+            common = {"horizon.nro": ("e" if base else "f") * 64, "world": "0" * 64,
+                      "args.txt": "3" * 64, "env.txt": "4" * 64, "client.txt": "5" * 64,
+                      "bench/options.txt": "1" * 64, "bench/horizon-wasm-std.wasm": "2" * 64}
+            if variant == "A":
+                common.update({"bench/horizon-mods/" + n: sha for n, sha in bench.ryujinx.MODS.items()
+                               if not n.startswith("world_atlas-")})
+            r.update(variant=variant, member=None, build=build, original=build["sha256"],
+                     common=common, capture=f"dense_{variant}_{r['csv']}")
+        return runs
+
+    def test_controls_separate_switch_mods_from_the_two_packages(self):
+        result = bench.atlas_farm.compare(self.controls(), controls=True)
+        farm = result["scenes"]["farm"]
+        self.assertEqual(farm["M0-BASE"]["median_ms"], .25)
+        self.assertEqual(farm["A-M0"]["median_ms"], 1)
+        self.assertEqual(farm["A-BASE"]["median_ms"], 1.25)
+        self.assertEqual(result["scenes"]["farm_look"]["A-BASE"]["median_ms"], 7)
+        self.assertNotIn("atlas_target", result)
+
+    def test_controls_require_provenance_and_common_inputs_even_when_all_reports_lack_them(self):
+        runs = self.controls()
+        del runs[7]["build"]
+        with self.assertRaises(ValueError):
+            bench.atlas_farm.compare(runs, controls=True)
+        for key in ("world", "bench/options.txt", "bench/horizon-wasm-std.wasm"):
+            runs = self.controls()
+            for run in runs:
+                del run["common"][key]
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                bench.atlas_farm.compare(runs, controls=True)
+
+    def test_controls_permit_only_the_planned_build_and_package_changes(self):
+        for key, value in (("features", ["switch-mods"]), ("features", ["other"]),
+                           ("inputs", {"image": "e" * 64}), ("sha256", "9" * 64),
+                           ("revision", "9" * 40)):
+            runs = self.controls()
+            for r in runs[::3]:
+                r["build"][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                bench.atlas_farm.compare(runs, controls=True)
+        for index, key in ((0, "bench/options.txt"), (1, "horizon.nro"), (0, "world"),
+                           (0, "bench/horizon-wasm-std.wasm"), (1, "bench/horizon-mods/other.hmod"),
+                           (2, "bench/horizon-mods/zoom-3.0.3.hmod")):
+            runs = self.controls()
+            runs[index]["common"][key] = "3" * 64
+            with self.subTest(index=index, key=key), self.assertRaises(ValueError):
+                bench.atlas_farm.compare(runs, controls=True)
+
     def test_requires_consistent_pairs_and_marks_noise_inconclusive(self):
         runs = self.series()
         result = bench.atlas_farm.compare(runs, "old", "new")

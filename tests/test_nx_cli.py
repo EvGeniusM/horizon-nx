@@ -1,0 +1,167 @@
+"""NX checks use local fixtures, never the developer's packages or console."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+if sys.platform != 'linux':
+    raise unittest.SkipTest('NX build commands require Ubuntu')
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+try:
+    import nx
+    import nx_build
+    import test_ryujinx
+    import test_atlas_bench
+    import test_atlas_farm
+finally:
+    sys.path.pop(0)
+
+
+class NxTools(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def cli(self, *args):
+        env = dict(os.environ, HORIZON_NX_MODS=str(self.root / "mods"),
+                   HORIZON_NX_BUILD=str(self.root / "build"), HORIZON_NX_CACHE=str(self.root / "cache"))
+        return subprocess.run([sys.executable, ROOT / "tools/nx.py", *args], env=env, cwd=self.root,
+                              text=True, capture_output=True)
+
+    def test_missing_checkout_never_uses_parent_repository(self):
+        result = self.cli("status", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(set(report["repos"]), {"game", "atlas", "apple", "zoom"})
+        self.assertEqual(report["repos"]["game"]["root"], str(ROOT))
+        self.assertIn("missing", report["repos"]["zoom"]["error"])
+        self.assertFalse((self.root / "cache").exists())
+
+    def test_doctor_reports_all_missing_inputs(self):
+        result = self.cli("doctor", "--json")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        problems = "\n".join(json.loads(result.stdout)["errors"])
+        for missing in ("atlas", "apple", "zoom", "Cargo.switch.lock", "horizon-patches.toml"):
+            self.assertIn(missing, problems)
+
+    def test_stage_rejects_an_output_in_the_game_before_reading_any_inputs(self):
+        result = self.cli("bench", "stage", str(ROOT / ".local/forbidden"), "no.nro", "no.city",
+                          "--runtime", "absent", "--variant", "A")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("HORIZON_BENCH_ROOT", result.stderr)
+        self.assertFalse((ROOT / ".local/forbidden").exists())
+
+    def test_archive_uses_only_the_selected_commit(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        def git(*args):
+            return subprocess.check_output(["git", "-C", repo, *args], text=True, env=dict(
+                os.environ, GIT_COMMITTER_DATE="2020-01-01T00:00:00Z")).strip()
+        git("init", "-q")
+        (repo / "src").write_text("committed")
+        git("add", "src")
+        git("-c", "user.name=NX", "-c", "user.email=nx@example.test", "commit", "-qm", "base")
+        rev = git("rev-parse", "HEAD")
+        # Build caches use mtimes. A restored source must be newer than the
+        # cached artifacts even when packaging a previous commit.
+        boundary = 1609459200  # January 2021
+        (repo / "src").write_text("changed")
+        (repo / "extra").touch()
+        with nx_build.archive(repo, rev, self.root) as snapshot:
+            self.assertEqual((snapshot / "src").read_text(), "committed")
+            self.assertFalse((snapshot / "extra").exists())
+            self.assertGreater((snapshot / "src").stat().st_mtime, boundary)
+        self.assertEqual((repo / "src").read_text(), "changed")
+        self.assertFalse(snapshot.exists())
+
+    def test_host_snapshot_has_build_identity_without_git_metadata(self):
+        env = nx.cargo_environment("host")
+        self.assertEqual(env["HORIZON_GAME_BUILD_ID"], subprocess.check_output(
+            ["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip())
+
+    def test_packaging_passes_one_target_mount_and_pinned_origins(self):
+        target = self.root / "shared target"
+        (self.root / "libuam.a").touch()
+        output = self.root / "game.nro"
+        output.touch()
+        docker = self.root / "docker"
+        docker.write_text("""#!/bin/sh
+printf '%s\\n' "$@" > "$ARGS"
+""")
+        docker.chmod(0o700)
+        trace = self.root / "args"
+        env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", ARGS=str(trace),
+                   HX_DEKO3D_LIB=str(self.root), HX_TARGET_DIR=str(target), HORIZON_GAME_BUILD_ID="a" * 40)
+        subprocess.run(["sh", ROOT / "packaging/switch/build-m.sh", output], env=env, check=True,
+                       stdout=subprocess.PIPE)
+        args = trace.read_text().splitlines()
+        self.assertIn(f"{target}:/src/horizon/target", args)
+        self.assertIn("HORIZON_SWITCH_API=https://api.github.com", args)
+        self.assertIn("HORIZON_SWITCH_DOWNLOADS=https://github.com", args)
+
+    def test_temporary_verification_discards_only_its_own_target_on_failure(self):
+        existing = self.root / "host"
+        existing.mkdir()
+        (existing / "cached").write_bytes(b"old")
+        with mock.patch.object(nx, "CACHE", self.root), mock.patch.dict(
+                os.environ, CARGO_TARGET_DIR=str(existing)):
+            with self.assertRaisesRegex(ValueError, "failed"):
+                with nx.verify_target(temporary=True):
+                    target = Path(os.environ["CARGO_TARGET_DIR"])
+                    self.assertEqual(target.parent, self.root)
+                    self.assertNotEqual(target, existing)
+                    (target / "work").touch()
+                    raise ValueError("failed")
+            self.assertFalse(target.exists())
+            self.assertEqual(Path(os.environ["CARGO_TARGET_DIR"]), existing)
+            self.assertEqual((existing / "cached").read_bytes(), b"old")
+
+    def test_controls_differ_by_one_feature(self):
+        version, features = nx_build.variant(ROOT, "M")
+        standard, base = nx_build.variant(ROOT, "BASE")
+        self.assertEqual(version, standard + "M")
+        self.assertEqual(set(features) ^ set(base), {"switch-mods"})
+        self.assertTrue({"nx-allocator-cache", "deko3d"} <= set(base))
+
+    def test_digest_tracks_patches_independently_of_absolute_path(self):
+        for name in ("left", "right"):
+            folder = self.root / name
+            folder.mkdir()
+            (folder / ".input").write_text("original")
+        first = nx_build.digest(self.root / "left")
+        self.assertEqual(first, nx_build.digest(self.root / "right"))
+        (self.root / "left/.input").write_text("updated")
+        self.assertNotEqual(first, nx_build.digest(self.root / "left"))
+
+
+def load_tests(loader, suite, pattern):
+    """Include the isolated Switch tools in both NX checks and normal discovery."""
+    for module in (test_ryujinx, test_atlas_bench, test_atlas_farm):
+        suite.addTests(loader.loadTestsFromModule(module))
+    return suite
+
+
+class VerificationReports(unittest.TestCase):
+    def test_equal_counts_do_not_hide_a_different_failure(self):
+        old = "    FAIL: test_known (a.Tests.test_known)\n  Layers: fail (1 s)"
+        new = "    ERROR: test_new (a.Tests.test_new)\n  Layers: fail (2 s)"
+        self.assertEqual(nx.failures(new) - nx.failures(old), {"a.Tests.test_new"})
+        self.assertIn("Layers", nx.failures(new))
+
+    def test_passing_python_fixtures_do_not_count_as_rust_failures(self):
+        log = """  Python tests...
+    test fixture_deliberately_fails ... FAILED
+      launcher tests: fail (0 s)
+  Python tests: pass (2 s)
+  tests: workspace...
+    test actual_failure ... FAILED
+  tests: workspace: fail (3 s)
+"""
+        self.assertEqual(nx.failures(log), {"tests: workspace", "actual_failure"})

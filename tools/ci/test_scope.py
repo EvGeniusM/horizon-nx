@@ -32,8 +32,8 @@ HORIZON_CLIENT = [
     "docs/api/launch-reference.md", "docs/horizon-ctl-commands.md", "docs/modding/examples/src/worldgen.rs",
     "docs/parity/random-chance-seeded.jsonl", "packaging/executable_link.rs", "packaging/windows/exe.rs",
     "research-lock.json", "tests/fixture_support/item_resource_properties.rs", "tests/fixtures",
-    # shader_packs.rs tests load the sample pack.
-    "crates/horizon-shader-api/packs/traced_shadows",
+    # Shader pack tests embed the Golden Hour manifest and load both sample packs.
+    "crates/horizon-shader-api/packs/golden_hour", "crates/horizon-shader-api/packs/traced_shadows",
     # The registered slot-source test loads its pack and program.
     "tools/fixtures/registered_slot_sources",
 ]
@@ -108,7 +108,11 @@ READERS = {
 }
 # What a package's tests only read at run time and nothing else uses: the package is selected, its dependents are not.
 # horizon-client-core's lang.rs tests read the sources of every crate for the language keys the code names.
-SCANNED = {"horizon-client-core": ["crates"]}
+SCANNED = {
+    "horizon-client-core": ["crates"],
+    # native_post.rs tests load Golden Hour to validate its display shader.
+    "horizon-client-render": ["crates/horizon-shader-api/packs/golden_hour"],
+}
 # Literals the scan takes for a walk up to crates/ that are not one (a ".." among path-traversal checks).
 # "machines/.." in a test's sample paths, "mods/" in an instance's file names: no read either.
 NOT_READS = {
@@ -194,7 +198,8 @@ def reads(workspace):
     "../.." in a file with CARGO_MANIFEST_DIR is the repository root or crates/, reported as "." or "crates".
     """
     tracked = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
-    known = {"."} | {t for path in tracked if path for t in [path, *(p.as_posix() for p in Path(path).parents)]}
+    directories = {"."} | {p.as_posix() for path in tracked if path for p in Path(path).parents}
+    known = directories | set(filter(None, tracked))
     found = {}
     for file in tracked:
         owners = workspace.owners(file) if file.endswith(".rs") else ()
@@ -216,7 +221,9 @@ def reads(workspace):
                     candidates = {posixpath.normpath(posixpath.join(base, stripped)) for base in (home, posixpath.dirname(file))}
                     if "/" in literal and not literal.startswith(".") or literal in ROOT_FILES:
                         candidates.add(posixpath.normpath(stripped))
-                    candidates = {c for c in candidates if c in known and not c.startswith("..")
+                    # A directory prefix such as "horizon/" cannot refer to a file named "horizon".
+                    paths = directories if literal.endswith("/") else known
+                    candidates = {c for c in candidates if c in paths and not c.startswith("..")
                                   and not any(under(c, d) or under(d, c) for d in workspace.dirs[name])}
                 else:
                     continue

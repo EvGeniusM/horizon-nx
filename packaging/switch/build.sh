@@ -99,21 +99,34 @@ if [ ! -f "$lib/$need" ]; then
     exit 1
 fi
 
-target_mount=
+set --
 if [ -n "${HX_TARGET_DIR:-}" ]; then
     mkdir -p "$HX_TARGET_DIR"
-    target_mount="-v $HX_TARGET_DIR:/src/horizon/target"
+    set -- -v "$HX_TARGET_DIR:/src/horizon/target"
 fi
 if [ -z "${HORIZON_GAME_BUILD_ID:-}" ]; then
     HORIZON_GAME_BUILD_ID=$(git -C "$root" rev-parse HEAD)
 fi
 export HORIZON_GAME_BUILD_ID
 
+# Inject the two pinned release origins at build time, outside the engine.
+# Refuse to package a build if the address list is absent or ambiguous.
+release_origin() {
+    awk -v key="$1:" -F '"' '
+        $1 == "pub const " key " &str = " && $2 ~ /^https:[/][/][a-z.]+$/ { print $2; found++ }
+        END { if (found != 1) exit 1 }
+    ' "$root/crates/horizon-addresses/src/lib.rs" || {
+        echo "Expected one $1 in horizon-addresses" >&2
+        exit 1
+    }
+}
+switch_api=$(release_origin SWITCH_API)
+switch_downloads=$(release_origin SWITCH_DOWNLOADS)
+
 echo "renderer: $renderer; features: $features; profile: release; revision: $HORIZON_GAME_BUILD_ID; output: $out_dir/$out_name"
-# shellcheck disable=SC2086 # target_mount is empty or one -v argument
 docker run --rm --ulimit core=0 \
     -v "$root:/src/horizon" \
-    $target_mount \
+    "$@" \
     -v "$bevy_horizon:/src/bevy-horizon:ro" \
     -v "$patches:/src/patches:ro" \
     -v "$mount" \
@@ -125,6 +138,7 @@ docker run --rm --ulimit core=0 \
     -e FEATURES="$features" \
     -e JOBS="${HX_JOBS:-2}" \
     -e OUT_NAME="$out_name" \
+    -e "HORIZON_SWITCH_API=$switch_api" -e "HORIZON_SWITCH_DOWNLOADS=$switch_downloads" \
     -e HORIZON_SWITCH_VERSION \
     -e HX_NACP_VERSION \
     -e HORIZON_MSA_CLIENT_ID \

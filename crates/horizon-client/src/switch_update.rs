@@ -22,6 +22,17 @@ use std::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+// Only Switch builds contact the update service. Desktop tests exercise the
+// same URL checks with reserved origins and never need release configuration.
+#[cfg(target_os = "horizon")]
+const DOWNLOADS: &str = env!("HORIZON_SWITCH_DOWNLOADS");
+#[cfg(target_os = "horizon")]
+const API: &str = env!("HORIZON_SWITCH_API");
+#[cfg(not(target_os = "horizon"))]
+const DOWNLOADS: &str = "https://downloads.test";
+#[cfg(not(target_os = "horizon"))]
+const API: &str = "https://api.test";
+
 const STANDARD_REPO: &str = "JohnUzoka/horizon-nx";
 const MODDED_REPO: &str = "EvGeniusM/horizon-nx";
 
@@ -335,7 +346,7 @@ fn candidates(page: &Value, current: Version) -> Vec<Release> {
                     .iter()
                     .find(|a| a["name"] == name && a["state"] == "uploaded")?;
                 let url = asset["browser_download_url"].as_str()?;
-                let expected = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
+                let expected = format!("{DOWNLOADS}/{repo}/releases/download/{tag}/{name}");
                 (url == expected).then(|| Asset {
                     url: url.to_owned(),
                     size: asset["size"].as_u64().unwrap_or(0),
@@ -446,13 +457,13 @@ fn newest(agent: &ureq::Agent, current: Version) -> Result<Option<Release>, Stri
     let repo = current.channel.repo();
     let mut found = Vec::new();
     for page in 1..=MAX_PAGES {
-        let url = format!("https://api.github.com/repos/{repo}/releases?per_page=100&page={page}");
+        let url = format!("{API}/repos/{repo}/releases?per_page=100&page={page}");
         let list: Value = serde_json::from_slice(&fetch(agent, &url, true, 8 << 20)?)
             .map_err(|e| format!("{url}: {e}"))?;
         found.extend(candidates(&list, current));
         // A short page is the last; never settle on a release from a cut-off list.
         if list.as_array().is_some_and(|releases| releases.len() < 100) {
-            found.sort_by(|a, b| b.version.cmp(&a.version));
+            found.sort_by_key(|release| std::cmp::Reverse(release.version));
             for release in found {
                 match fetch(agent, &release.manifest.url, false, 64 << 10)
                     .and_then(|text| check_manifest(&text, &release))
@@ -685,7 +696,7 @@ mod tests {
             "name": name,
             "state": "uploaded",
             "size": 10,
-            "browser_download_url": format!("https://github.com/{STANDARD_REPO}/releases/download/{tag}/{name}"),
+            "browser_download_url": format!("{DOWNLOADS}/{STANDARD_REPO}/releases/download/{tag}/{name}"),
         })
     }
     fn release(tag: &str) -> Value {
@@ -731,9 +742,8 @@ mod tests {
             let mut item = release(tag);
             for asset in item["assets"].as_array_mut().unwrap() {
                 let name = asset["name"].as_str().unwrap();
-                asset["browser_download_url"] = json!(format!(
-                    "https://github.com/{repo}/releases/download/{tag}/{name}"
-                ));
+                asset["browser_download_url"] =
+                    json!(format!("{DOWNLOADS}/{repo}/releases/download/{tag}/{name}"));
             }
             item
         };
@@ -835,7 +845,7 @@ mod tests {
             json!("https://example.com/JohnUzoka/horizon-nx/releases/download/v0.5.0/horizon.nro");
         let mut other_tag = release("v0.6.0");
         other_tag["assets"][2]["browser_download_url"] = json!(format!(
-            "https://github.com/{STANDARD_REPO}/releases/download/v0.1.0/{MANIFEST}"
+            "{DOWNLOADS}/{STANDARD_REPO}/releases/download/v0.1.0/{MANIFEST}"
         ));
         let page = json!([missing, uploading, elsewhere, other_tag, release("v0.2.0")]);
         assert_eq!(versions(page, Version::DEVELOPMENT), ["0.2.0"]);

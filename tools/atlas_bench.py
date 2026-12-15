@@ -10,6 +10,7 @@ import gzip
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -23,6 +24,7 @@ import lab
 import ryujinx
 
 WORLD = "AtlasSpruce263"
+RUNTIME_SHA256 = "c1d04e08fb402134fb849ae6cb5d5af518c1e5612d715a75b3757c2a5bd3ec5f"
 FOLDER = "Horizon-036M-Atlas-Bench"
 POINTS = {1: (1537.5, 82, 1027.5), 2: (1529.5, -37, 1016.5)}
 PHASES = {1: "scan", 2: "save", 3: "radar.tick", 4: "draw_blips"}
@@ -83,7 +85,18 @@ def route(short=False, atlas=True, *, farm=None, capture=None, route_version=atl
     return {"name": "atlas-sp-v1-smoke" if short else "atlas-sp-v2", "ticks": tick, "steps": steps}
 
 
+def capture_id(farm, variant):
+    # The Rust recorder accepts at most 48 ASCII bytes including the "farm_" prefix.
+    return f"{farm}_{variant}_{uuid.uuid4().hex}"[:43]
+
+
+def release_version(variant):
+    return "0.3.6" if variant == "BASE" else "0.3.6M"
+
+
 def mod_settings(variant, *, legacy_coords=False):
+    if variant in atlas_farm.EMPTY:
+        return ""
     ids = {name.rsplit("-", 1)[0] for name in ryujinx.MODS}
     if legacy_coords:
         ids.add("coords_hud")
@@ -97,8 +110,24 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def profile_folder(folder):
+    """Enforce the private root here, after argparse has identified the destination."""
+    repo = Path(__file__).resolve().parents[1]
+    if "HORIZON_BENCH_ROOT" in os.environ:
+        root = Path(os.environ["HORIZON_BENCH_ROOT"])
+        folder = root / folder
+        if (not root.is_absolute() or root.resolve() != root or root.is_relative_to(repo)
+                or repo.is_relative_to(root) or root not in folder.parents or folder.resolve() != folder):
+            raise ValueError("Choose a fresh profile under an external HORIZON_BENCH_ROOT")
+        folder.mkdir(parents=True, mode=0o700, exist_ok=False)
+    elif folder.resolve().is_relative_to(repo):
+        raise ValueError("Keep benchmark profiles outside the game checkout")
+    return folder
+
+
 def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None):
     """Never merge a save or replace a user's game, even on a retry."""
+    folder = profile_folder(folder)
     game = folder / "bench"
     game.mkdir(parents=True, exist_ok=False)
     (folder / "perf").mkdir(exist_ok=False)
@@ -108,25 +137,28 @@ def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None)
         raise ValueError("Expected pristine Spruce City with dimensions")
     if runtime is None:
         raise ValueError("The Switch WASM runtime is required")
-    ryujinx.check(runtime, "c1d04e08fb402134fb849ae6cb5d5af518c1e5612d715a75b3757c2a5bd3ec5f")
+    ryujinx.check(runtime, RUNTIME_SHA256)
     shutil.copyfile(runtime, game / "horizon-wasm-std.wasm")
-    original, release = ryujinx.verify(nro, ryujinx.PACKAGES)
+    packages = {} if variant in atlas_farm.EMPTY else atlas_farm.common_mods()
+    original, release = ryujinx.verify(nro, ryujinx.PACKAGES, version=release_version(variant), mods=packages)
+    passport = nro.parent / "build.json"
+    build = atlas_farm.build_info(json.loads(passport.read_text()) if passport.is_file() else None,
+                                  variant, release["revision"], original)
     mods = game / "horizon-mods"
     mods.mkdir()
-    for name in ryujinx.MODS:
-        src = ryujinx.PACKAGES / name
-        if name.startswith("world_atlas-"):
-            if variant == "A":
-                continue
-            src = member
-            with zipfile.ZipFile(src) as z:
-                manifest = tomllib.loads(z.read("horizon-mod.toml").decode())
-                wasm = z.read("mod.wasm")
-                if (manifest["id"] != "world_atlas" or b"atlasbench" not in wasm or
-                        hashlib.sha512(wasm).hexdigest() != manifest["wasm"]["sha512"]):
-                    raise ValueError("Expected the instrumented World Atlas package")
-        shutil.copyfile(src, mods / name)
-    if variant != "A":
+    for name in packages:
+        shutil.copyfile(ryujinx.PACKAGES / name, mods / name)
+    if variant in atlas_farm.ATLAS:
+        if member is None:
+            raise ValueError(f"{variant} requires an instrumented World Atlas package")
+        with zipfile.ZipFile(member) as z:
+            manifest = tomllib.loads(z.read("horizon-mod.toml").decode())
+            wasm = z.read("mod.wasm")
+            if (manifest["id"] != "world_atlas" or b"atlasbench" not in wasm or
+                    hashlib.sha512(wasm).hexdigest() != manifest["wasm"]["sha512"]):
+                raise ValueError("Expected the instrumented World Atlas package")
+        name = next(n for n in ryujinx.MODS if n.startswith("world_atlas-"))
+        shutil.copyfile(member, mods / name)
         settings = mods / ".horizon-mod-data" / "world_atlas"
         settings.mkdir(parents=True)
         values = {"layer": "0", "minimap_size": "72", "show_waypoints": "true", "arrow": "true"}
@@ -154,8 +186,8 @@ def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None)
             f" --creative --render-distance {distance} --world-frames 24000 --timeout-seconds 600 --smoke-report {home}/report.json")
     # A and B have no radar positions to identify the layout. Tie the CSV
     # to this particular manifest, including its world, member and settings.
-    capture = f"{farm}_{variant}_{uuid.uuid4().hex}" if farm else None
-    scenario = route(smoke, variant != "A", farm=farm, capture=capture)
+    capture = capture_id(farm, variant) if farm else None
+    scenario = route(smoke, variant in atlas_farm.ATLAS, farm=farm, capture=capture)
     files = {"args.txt": args + "\n", "client.txt": "\n", "route.json": json.dumps(scenario, indent=2),
              "env.txt": "".join(f"{k}={v}\n" for k, v in env.items())}
     for filename, content in files.items():
@@ -165,9 +197,10 @@ def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None)
     binary = bytearray(nro.read_bytes())
     aset, = struct.unpack_from("<I", binary, 24)
     offset, = struct.unpack_from("<Q", binary, aset + 24)
+    title = f"Horizon {release['version']} - Atlas Bench".encode()
     for language in range(16):
         start = aset + offset + 0x300 * language
-        binary[start:start + 512] = b"Horizon 0.3.6M - Atlas Bench".ljust(512, b"\0")
+        binary[start:start + 512] = title.ljust(512, b"\0")
     with (folder / "horizon.nro").open("xb") as f:
         f.write(binary)
     metadata = {"variant": variant, "release": release, "original": original, "smoke": smoke,
@@ -175,6 +208,8 @@ def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None)
                            [folder / "horizon.nro", *mods.glob("*.hmod"), game / "options.txt", game / "horizon-mods.txt",
                             game / "horizon-wasm-std.wasm", *mods.glob(".horizon-mod-data/world_atlas/*"),
                             *(folder / name for name in files)]}}
+    if build:
+        metadata["build"] = build
     if farm:
         world = game / "saves" / WORLD
         files = [(str(p.relative_to(world)), digest(p)) for p in sorted(world.rglob("*")) if p.is_file()]
@@ -373,7 +408,7 @@ def analyse(lines, variant="B", log=None, *, warm=False, farm=None, smoke=False,
         errors.add("missing footer")
     elif end != "finish":
         errors.add("aborted route")
-    scenario = route(smoke, variant != "A", farm=farm, capture=capture, route_version=route_version)
+    scenario = route(smoke, variant in atlas_farm.ATLAS, farm=farm, capture=capture, route_version=route_version)
     expected = [v[0][len(MARK):] for v in scenario["steps"].values() if v[0].startswith(MARK)]
     if list(groups) != expected:
         errors.add("missing or reordered scenes")
@@ -382,7 +417,7 @@ def analyse(lines, variant="B", log=None, *, warm=False, farm=None, smoke=False,
     if not log:
         capture_errors.add("missing companion game log")
     else:
-        # A has no guest position samples. Check the same eight destinations in every run.
+        # Controls have no guest position samples. Check the destinations in every run.
         prefix = "[CHAT] Teleported AtlasBench to "
         teleports = [line.partition(prefix)[2].strip() for line in log.splitlines() if prefix in line]
         targets = [(1456.5, 107, 1069.5)] + [POINTS[1], POINTS[2]] * 3 + [POINTS[1]]
@@ -403,9 +438,9 @@ def analyse(lines, variant="B", log=None, *, warm=False, farm=None, smoke=False,
                 capture_errors.add("HUD spans unavailable")
             if s["excluded"]:
                 capture_errors.add(f"{name} interrupted")
-        if variant == "A":
-            if s["hooks"] or "pos" in s:
-                errors.add("unexpected Atlas in A")
+        if variant not in atlas_farm.ATLAS:
+            if s["hooks"] or any(event == "probe" for _, event, _ in rows):
+                errors.add(f"unexpected Atlas in {variant}")
             continue
         if s["stops"]:
             errors.add(f"{name} hook failure")
@@ -457,7 +492,7 @@ def analyse(lines, variant="B", log=None, *, warm=False, farm=None, smoke=False,
                 errors.add(f"{name} incomplete texture")
     if farm:
         atlas_farm.validate(scenes, variant, farm, log or "", smoke, errors, route_version)
-    elif variant != "A":
+    elif variant in atlas_farm.ATLAS:
         if not set(PHASES.values()) <= {p for s in scenes.values() for p in s["phases_us"]}:
             capture_errors.add("missing phase")
         if not any("minimap_surface" in s["uploads_ms"] for s in scenes.values()):
@@ -481,6 +516,54 @@ def analyse(lines, variant="B", log=None, *, warm=False, farm=None, smoke=False,
             "longest_continuous_backlog_ms": busy_max / 1000, "scenes": scenes}
 
 
+def validate_manifest(meta):
+    """Check all variant-specific inputs before comparing the remaining hashes."""
+    farm, variant, smoke = meta["farm"], meta["variant"], meta["smoke"]
+    release = meta["release"]
+    if release["version"] != release_version(variant):
+        raise ValueError("wrong release version")
+    build = atlas_farm.build_info(meta.get("build"), variant, release["revision"], meta["original"])
+    hashes = meta["sha256"].copy()
+    capture = meta["capture"]
+    if not capture.startswith(f"{farm}_{variant}_"):
+        raise ValueError("wrong capture identifier")
+    route_version = meta.get("route_version", 1)
+    scenario = route(smoke, variant in atlas_farm.ATLAS, farm=farm, capture=capture, route_version=route_version)
+    route_hash = hashlib.sha256(json.dumps(scenario, indent=2).encode()).hexdigest()
+    if hashes.pop("route.json") != route_hash:
+        raise ValueError("unexpected route")
+    legacy_coords = LEGACY_COORDS in hashes
+    if legacy_coords and hashes[LEGACY_COORDS] != LEGACY_COORDS_SHA256:
+        raise ValueError("unexpected Coordinates HUD package")
+    enabled = mod_settings(variant, legacy_coords=legacy_coords)
+    settings = hashlib.sha256(enabled.encode()).hexdigest()
+    if hashes.pop("bench/horizon-mods.txt") != settings:
+        raise ValueError("wrong enabled mods")
+    member = None
+    if variant in atlas_farm.ATLAS:
+        name = next(n for n in ryujinx.MODS if n.startswith("world_atlas-"))
+        member = hashes.pop("bench/horizon-mods/" + name)
+        for key in ("hostile", "passive", "items", "players"):
+            path = "bench/horizon-mods/.horizon-mod-data/world_atlas/radar_" + key
+            if hashes.pop(path) != hashlib.sha256(str(variant == "C").lower().encode()).hexdigest():
+                raise ValueError("unexpected radar settings")
+        for key, value in [("layer", "0"), ("minimap_size", "72"), ("show_waypoints", "true"), ("arrow", "true")]:
+            path = "bench/horizon-mods/.horizon-mod-data/world_atlas/" + key
+            if hashes.pop(path) != hashlib.sha256(value.encode()).hexdigest():
+                raise ValueError("unexpected Atlas settings")
+    packages = {} if variant in atlas_farm.EMPTY else {
+        "bench/horizon-mods/" + n: sha for n, sha in atlas_farm.common_mods().items()}
+    if legacy_coords and variant not in atlas_farm.EMPTY:
+        packages[LEGACY_COORDS] = LEGACY_COORDS_SHA256
+    if {k: v for k, v in hashes.items() if k.startswith("bench/horizon-mods/")} != packages:
+        raise ValueError(f"unexpected packages for {variant}")
+    if hashes.get("bench/horizon-wasm-std.wasm") != RUNTIME_SHA256:
+        raise ValueError("unexpected Switch WASM runtime")
+    hashes["world"] = meta["world_sha256"]
+    return dict(common=hashes, member=member, build=build, original=meta["original"],
+                revision=release["revision"], capture=capture, route_version=route_version)
+
+
 def farm_report(args):
     """Bind the capture to the staged hashes and the measured Lite clock profile."""
     if args.warm or not args.bench:
@@ -491,43 +574,20 @@ def farm_report(args):
         raise ValueError("wrong staged scene or variant")
     if args.pilot and (args.repeat or smoke):
         raise ValueError("--pilot is for unpaired Lite captures only")
-    if not smoke and not args.pilot and (not args.repeat or not args.clocks or min(args.clocks) <= 0):
+    if not smoke and not args.pilot and (not args.repeat or not args.clocks
+                                         or not all(math.isfinite(x) and x > 0 for x in args.clocks)):
         raise ValueError("supply --repeat 1..3 and --clocks CPU GPU RAM in MHz")
-    hashes = meta["sha256"].copy()
-    capture = meta["capture"]
-    if not capture.startswith(f"{args.farm}_{args.variant}_"):
-        raise ValueError("wrong capture identifier")
-    route_version = meta.get("route_version", 1)
-    scenario = route(smoke, args.variant != "A", farm=args.farm, capture=capture, route_version=route_version)
-    route_hash = hashlib.sha256(json.dumps(scenario, indent=2).encode()).hexdigest()
-    if hashes.pop("route.json") != route_hash:
-        raise ValueError("unexpected route")
-    legacy_coords = LEGACY_COORDS in hashes
-    if legacy_coords and hashes[LEGACY_COORDS] != LEGACY_COORDS_SHA256:
-        raise ValueError("unexpected Coordinates HUD package")
-    enabled = mod_settings(args.variant, legacy_coords=legacy_coords)
-    settings = hashlib.sha256(enabled.encode()).hexdigest()
-    if hashes.pop("bench/horizon-mods.txt") != settings:
-        raise ValueError("wrong enabled mods")
-    member = None
-    if args.variant != "A":
-        name = next(n for n in ryujinx.MODS if n.startswith("world_atlas-"))
-        member = hashes.pop("bench/horizon-mods/" + name)
-        for key in ("hostile", "passive", "items", "players"):
-            path = "bench/horizon-mods/.horizon-mod-data/world_atlas/radar_" + key
-            if hashes.pop(path) != hashlib.sha256(str(args.variant == "C").lower().encode()).hexdigest():
-                raise ValueError("unexpected radar settings")
-        for key, value in [("layer", "0"), ("minimap_size", "72"), ("show_waypoints", "true"), ("arrow", "true")]:
-            path = "bench/horizon-mods/.horizon-mod-data/world_atlas/" + key
-            if hashes.pop(path) != hashlib.sha256(value.encode()).hexdigest():
-                raise ValueError("unexpected Atlas settings")
-    hashes["world"] = meta["world_sha256"]
+    profile = validate_manifest(meta)
+    game_log = read_log(args.log)
+    marker = "Horizon: Atlas Bench capture "
+    captures = [line.partition(marker)[2].strip() for line in game_log.splitlines() if marker in line]
+    if (captures or (profile["build"] and profile["build"].get("capture_log"))) and captures != [profile["capture"]]:
+        raise ValueError("game log capture does not match the staged profile")
     with args.file.open() as f:
-        result = analyse(f, args.variant, read_log(args.log), farm=args.farm, smoke=smoke,
-                         capture=capture, route_version=route_version)
-    result.update(farm=args.farm, capture=capture, member=member, repeat=args.repeat, clocks=args.clocks,
-                  route_version=route_version, smoke=smoke, pilot=args.pilot, csv=digest(args.file),
-                  common=hashes, revision=meta["release"]["revision"])
+        result = analyse(f, args.variant, game_log, farm=args.farm, smoke=smoke,
+                         capture=profile["capture"], route_version=profile["route_version"])
+    result.update(farm=args.farm, repeat=args.repeat, clocks=args.clocks, smoke=smoke, pilot=args.pilot,
+                  csv=digest(args.file), game_log=hashlib.sha256(game_log.encode()).hexdigest(), **profile)
     return result
 
 
@@ -537,7 +597,7 @@ def main():
     prepare = commands.add_parser("stage")
     prepare.add_argument("folder", type=Path)
     prepare.add_argument("nro", type=Path)
-    prepare.add_argument("member", type=Path)
+    prepare.add_argument("member", type=Path, nargs="?", help="instrumented World Atlas for B and C")
     prepare.add_argument("city", type=Path)
     prepare.add_argument("--runtime", type=Path, required=True, help="Horizon/horizon-wasm-std.wasm from SD")
     prepare.add_argument("--smoke", action="store_true", help="short route on an isolated emulator SD")
@@ -549,21 +609,37 @@ def main():
     report.add_argument("--pilot", action="store_true", help="unpaired Lite farm report, clocks optional")
     report.add_argument("--repeat", type=int, choices=(1, 2, 3))
     report.add_argument("--clocks", type=float, nargs=3, metavar=("CPU", "GPU", "RAM"), help="Lite MHz")
-    compare = commands.add_parser("compare", help="compare a matched farm series of 15 JSON reports")
-    compare.add_argument("reports", type=Path, nargs=15)
-    compare.add_argument("--before", required=True, help="ungrouped member SHA256")
-    compare.add_argument("--after", required=True, help="grouped member SHA256")
+    compare = commands.add_parser("compare", help="compare 9 matched farm reports, or 15 for before/after")
+    compare.add_argument("reports", type=Path, nargs="+")
+    mode = compare.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--single", metavar="SHA256", help="A/B/C for one grouped Atlas build")
+    mode.add_argument("--controls", action="store_true", help="BASE/M0/A with the same game revision")
+    mode.add_argument("--before", metavar="SHA256", help="ungrouped member SHA256, requires --after")
+    compare.add_argument("--after", metavar="SHA256", help="grouped member SHA256")
     for sub in (prepare, report):
         sub.add_argument("--farm", choices=("dense", "sparse"), help="isolated farm with 100 cows")
-        sub.add_argument("--variant", default="B", choices="ABC", help="A no Atlas, B no radar, C radar")
+        sub.add_argument("--variant", default="B", choices=(*atlas_farm.EMPTY, "A", *atlas_farm.ATLAS),
+                         help="BASE no switch-mods, M0 empty M, A no Atlas, B no radar, C radar")
     args = parser.parse_args()
     if args.action == "report" and args.pilot and not args.farm:
         report.error("--pilot requires --farm")
     if args.action == "compare":
-        runs = [json.loads(p.read_text()) for p in args.reports]
-        print(json.dumps(atlas_farm.compare(runs, args.before, args.after), indent=2, allow_nan=False))
+        if bool(args.before) != bool(args.after):
+            compare.error("--before and --after must be used together")
+        try:
+            runs = [json.loads(p.read_text()) for p in args.reports]
+            result = atlas_farm.compare(runs, args.before, args.after, single=args.single, controls=args.controls)
+        except (ValueError, KeyError, TypeError) as exc:
+            compare.error(str(exc))
+        print(json.dumps(result, indent=2, allow_nan=False))
     elif args.action == "stage":
-        stage(args.folder, args.nro, args.member, args.city, args.variant, args.smoke, runtime=args.runtime, farm=args.farm)
+        if args.variant in atlas_farm.ATLAS and not args.member:
+            prepare.error(f"{args.variant} requires the instrumented World Atlas package")
+        try:
+            stage(args.folder, args.nro, args.member, args.city, args.variant, args.smoke,
+                  runtime=args.runtime, farm=args.farm)
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+            prepare.error(str(exc))
     else:
         if args.farm:
             result = farm_report(args)

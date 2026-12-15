@@ -16,6 +16,8 @@ class ScreenMouseDraggedHookTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("rustc"), "requires Rust")
     def test_drag_lifecycle_delta_and_cancelled_cursor(self):
         source = (ROOT / "crates/horizon-client/src/game.rs").read_text(encoding="utf-8")
+        pad = (ROOT / "crates/horizon-client/src/game/interface/pad_menu.rs").read_text(encoding="utf-8")
+        gate = method(pad, "screen_pointer_hooks_allowed")
         hooks = native_hook_sources()
         hooks = hooks.replace("pub(super) fn", "fn").replace("super::glfw_", "glfw_")
         track = method(hooks, "track_drag_button")
@@ -55,10 +57,13 @@ struct Point { x: f64, y: f64 }
 struct Batch { scale: f32 }
 enum WindowEvent { Focused(bool) }
 struct Game { drag_button: Option<i32>, physical_buttons: HashSet<i32>, physical_keys: HashSet<i32>,
-    cursor: (f32, f32), modifiers: ModifiersState, synthetic: bool, open: bool, cancel: bool, handled: usize, posts: usize,
+    cursor: (f32, f32), modifiers: ModifiersState, synthetic: bool, switch_mod: bool,
+    open: bool, cancel: bool, handled: usize, posts: Vec<(i32, [f32; 2])>,
     calls: RefCell<Vec<(i32, [f32; 2], (f32, f32))>> }
 impl Game {
     fn pad_synthetic_input(&self) -> bool { self.synthetic }
+    fn switch_mod_pointer_screen(&self) -> bool { self.switch_mod }
+    GATE
     fn screen_view_now(&self) -> Option<View> { self.open.then_some(View { mouse: self.cursor }) }
     fn native_screen_mouse_dragged_pre(&self, view: &View, button: i32, delta: [f32; 2], modifiers: u32, canceled: &mut bool) {
         assert_eq!(modifiers, 5);
@@ -70,17 +75,21 @@ impl Game {
         let b = Batch { scale: 2.0 };
         let mut mouse_post = None;
         CURSOR
-        self.posts += usize::from(mouse_post.is_some());
+        if let Some(ScreenMousePost::Drag { button, delta }) = mouse_post {
+            self.posts.push((button, delta));
+        }
         self.handled += 1; Ok(())
     }
     fn focus(&mut self, event: WindowEvent) { FOCUS }
 }
 #[test]
 fn lifecycle_and_cancellation() {
-    for cancel in [false, true] {
+    for (synthetic, switch_mod, cancel) in [
+        (false, false, false), (false, false, true), (true, true, false), (true, true, true),
+    ] {
         let mut game = Game { drag_button: None, physical_buttons: HashSet::from([0, 1]),
-            physical_keys: HashSet::from([10]), cursor: (10.0, 10.0), modifiers: ModifiersState(5), synthetic: false,
-            open: true, cancel, handled: 0, posts: 0, calls: RefCell::new(vec![]) };
+            physical_keys: HashSet::from([10]), cursor: (10.0, 10.0), modifiers: ModifiersState(5), synthetic, switch_mod,
+            open: true, cancel, handled: 0, posts: vec![], calls: RefCell::new(vec![]) };
         game.track_drag_button(0, true);
         game.track_drag_button(1, true);
         game.track_drag_button(0, false);
@@ -91,11 +100,13 @@ fn lifecycle_and_cancellation() {
         game.pointer(Point { x: 54.0, y: 34.0 }).unwrap();
         assert_eq!(game.cursor, (27.0, 17.0));
         assert_eq!(game.handled, if cancel { 0 } else { 2 });
-        assert_eq!(game.posts, if cancel { 0 } else { 2 });
+        assert_eq!(game.posts, if cancel { vec![] } else { vec![(1, [15.0, 5.0]), (1, [2.0, 2.0])] });
+        game.posts.clear();
         assert_eq!(*game.calls.borrow(), [(1, [15.0, 5.0], (25.0, 15.0)), (1, [2.0, 2.0], (27.0, 17.0))]);
         game.calls.borrow_mut().clear();
         game.pointer(Point { x: 54.0, y: 34.0 }).unwrap();
         game.synthetic = true;
+        game.switch_mod = false;
         game.pointer(Point { x: 56.0, y: 36.0 }).unwrap();
         game.synthetic = false; game.open = false;
         game.pointer(Point { x: 58.0, y: 38.0 }).unwrap();
@@ -112,9 +123,11 @@ fn lifecycle_and_cancellation() {
         assert!(game.physical_buttons.is_empty() && game.physical_keys.is_empty());
         game.pointer(Point { x: 62.0, y: 42.0 }).unwrap();
         assert!(game.calls.borrow().is_empty());
+        assert!(game.posts.is_empty());
     }
 }
-""".replace("TRACK", track).replace("DISPATCH", dispatch).replace("CURSOR", cursor).replace("FOCUS", focus)
+""".replace("GATE", gate).replace("TRACK", track).replace("DISPATCH", dispatch)
+        fixture = fixture.replace("CURSOR", cursor).replace("FOCUS", focus)
         with tempfile.TemporaryDirectory() as folder:
             src, exe = Path(folder) / "drag.rs", Path(folder) / "drag.exe"
             src.write_text(fixture, encoding="utf-8")

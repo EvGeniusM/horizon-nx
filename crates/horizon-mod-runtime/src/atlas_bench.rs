@@ -141,6 +141,18 @@ impl Run {
     }
 }
 
+/// Farm scripts summon entities. Reserve the profile before the first command,
+/// even if this session never reaches the final tick or the CSV writer.
+pub fn claim_farm(script: &Path) -> io::Result<()> {
+    if script.with_extension("done").try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "completed route",
+        ));
+    }
+    std::fs::File::create_new(script.with_extension("started"))?.sync_all()
+}
+
 pub fn start(script: &Path) {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -205,6 +217,30 @@ pub fn finish() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn farm_route_is_single_use_even_after_an_interrupted_run() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("nx-farm-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let script = dir.join("route.json");
+        claim_farm(&script).unwrap();
+        assert_eq!(
+            claim_farm(&script).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        std::fs::remove_file(script.with_extension("started")).unwrap();
+        std::fs::write(script.with_extension("done"), "legacy").unwrap();
+        assert_eq!(
+            claim_farm(&script).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        std::fs::remove_file(script.with_extension("done")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn nested_stop_survives_outer_success_and_a_refusal_is_not_a_stop() {
