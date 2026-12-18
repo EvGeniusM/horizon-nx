@@ -2038,14 +2038,34 @@ impl Loading {
 }
 
 /// The Mods screen before a game exists lists the installed packages as `Game::start_mods`
-/// does, without what loading finds out (refusals, the native mods built in).
+/// does, without what loading finds out (refusals, the native mods built in). A file that
+/// can't be read gets the same row as there, so it doesn't vanish from the list.
 fn list_menu_mods(mods: &mut horizon_client::mod_list::ModList) {
     use horizon_client::mod_list::{DIR, Installed, ModInfo};
     mods.installed.clear();
     mods.info.clear();
-    for path in horizon_mod_package::find(&Game::game_dir().join(DIR)) {
-        let Ok(package) = horizon_mod_package::Package::read(&path) else {
-            continue;
+    let dir = Game::game_dir().join(DIR);
+    let paths = horizon_mod_package::find(&dir);
+    log::info!(
+        "Horizon: Mods screen: {} package(s) in {}",
+        paths.len(),
+        dir.display()
+    );
+    for path in paths {
+        let package = match horizon_mod_package::Package::read(&path) {
+            Ok(package) => package,
+            Err(e) => {
+                log::warn!("Horizon: Mods screen: can't read {}: {e}", path.display());
+                mods.installed.push(Installed {
+                    id: String::new(),
+                    title: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                    description: String::new(),
+                    problem: Some(format!("Can't be read: {e}")),
+                    dev: false,
+                    native: None,
+                });
+                continue;
+            }
         };
         let m = &package.manifest;
         mods.info
