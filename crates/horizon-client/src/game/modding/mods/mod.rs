@@ -1658,13 +1658,17 @@ impl Game<'_> {
         }
         // Native mods' `mod.<id>` lines follow the player's choice as they are
         // (`sync_native_switches`); a content mod with blocks, items or
-        // worldgen keeps the state it loaded with until a restart.
+        // worldgen keeps the state it loaded with until a restart. On the Switch every
+        // content mod does: its live pack reload never finished on the console (the
+        // overlay stayed on "Preparing resources"), so the choice is saved and the next
+        // launch applies it.
+        const RESTART_ONLY: bool = cfg!(target_os = "horizon");
         let content = &self.mods.content_ids;
         let mut next = wanted.clone();
 
         let mut waiting = Vec::new();
         for id in applied.symmetric_difference(&wanted) {
-            if !content.contains(id) || self.mods.live_ids.contains(id) {
+            if !content.contains(id) || (!RESTART_ONLY && self.mods.live_ids.contains(id)) {
                 continue;
             }
             log::info!("Horizon: mod {id} needs a restart to switch");
@@ -1675,8 +1679,13 @@ impl Game<'_> {
                 next.remove(id);
             }
         }
-        self.ui.options.mods_note = (!waiting.is_empty())
-            .then(|| lang::tr("horizon.mods.switch.restart", &[&waiting.join(", ")]));
+        let note = if RESTART_ONLY {
+            "horizon.mods.switch.restart_here"
+        } else {
+            "horizon.mods.switch.restart"
+        };
+        self.ui.options.mods_note =
+            (!waiting.is_empty()).then(|| lang::tr(note, &[&waiting.join(", ")]));
         let changed = applied
             .symmetric_difference(&next)
             .any(|id| content.contains(id));
