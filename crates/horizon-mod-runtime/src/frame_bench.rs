@@ -2,6 +2,7 @@
 pub mod cpu;
 pub mod gpu;
 pub mod spans;
+pub mod wire;
 use cpu::{CpuConfig, CpuDelta, Sample};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,4 +133,14 @@ impl FrameClock {
     pub fn frames(&self) -> &[Frame] {
         &self.frames.rows
     }
+}
+
+/// Exclusions retained on every frame, including skipped draws.
+pub mod flags {
+    pub const PAUSED: u32 = 1;
+    pub const WORLD_CHANGED: u32 = 1 << 1;
+    pub const FOCUS_LOST: u32 = 1 << 2;
+    pub const LOADING: u32 = 1 << 3;
+    pub const FAILED: u32 = 1 << 4;
+    pub const INTERVENTION: u32 = 1 << 5;
 }

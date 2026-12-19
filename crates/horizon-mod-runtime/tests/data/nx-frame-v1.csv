@@ -1,0 +1,13 @@
+run,nx-frame-v1,sample_1,frames,farm-idle-v1,B,1000,20,3,thread_ticks,19200000,2,frame_total,2,5,1,2,1,abababababababababababababababababababababababababababababababab
+frame,0,1000,1010,drawn,0,0,8,ok,
+frame,1,1010,1020,drawn,0,0,10,clamped_jitter,231
+span,main,1,,4,1000,1008,0,0,0,,,,
+span,main,2,1,10,1001,1004,0,0,0,,,,
+span,main,3,,11,1008,1013,0,0,0,,,,
+span,main,4,3,12,1009,1012,0,0,0,,8,9,
+span,main,5,,13,1015,1019,0,0,1,,,,
+span,server,6,,20,1000,1012,1,0,,42,,,
+gpu,0,frame_total,21,7,ok,
+gpu,1,frame_total,22,4,ok,
+check,ready,990,0,1,2,180,45,0,100,100,0,client,,,ok
+end,sample_1,1020,2,6,2,1,0,0,0,0,0,2,5,1,2,1,complete
