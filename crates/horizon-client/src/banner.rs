@@ -43,7 +43,7 @@ fn read_tag(root: &Path, name: &str, depth: u32) -> Vec<Arc<str>> {
         "data/minecraft/tags/banner_pattern/{}.json",
         name.trim_start_matches("minecraft:")
     ));
-    let Some(v) = fs::read(path)
+    let Some(v) = horizon_core::staged_root::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
     else {
@@ -65,13 +65,14 @@ fn read_tag(root: &Path, name: &str, depth: u32) -> Vec<Arc<str>> {
 impl Banners {
     pub fn load(root: &Path, defaults: &horizon_world::item_defaults::ItemDefaults) -> Self {
         let mut banners = Self::default();
-        let mut files: Vec<_> = fs::read_dir(root.join("data/minecraft/banner_pattern"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "json"))
-            .collect();
+        // A sparse staged mod-content root keeps these in its base (#12774).
+        let mut files: Vec<_> = horizon_core::staged_root::read_dir(
+            &root.join("data/minecraft/banner_pattern"),
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
         files.sort();
         for path in files {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -97,21 +98,23 @@ impl Banners {
         banners.no_item_required = read_tag(root, "no_item_required", 0);
         // Every tag, `pattern_item/globe` included, for a component naming one.
         let tags = root.join("data/minecraft/tags/banner_pattern");
+        // `staged_root::read_dir` resolves a base file to the base root, so the
+        // relative name is taken from whichever root holds it (#12774).
+        let tags_base = horizon_core::staged_root::base(&tags);
+        let rel = |path: &Path| -> Option<String> {
+            path.strip_prefix(&tags)
+                .or_else(|_| path.strip_prefix(tags_base.as_deref().unwrap_or(&tags)))
+                .ok()
+                .map(|p| p.with_extension("").to_str().map(|s| s.replace('\\', "/")))
+                .flatten()
+        };
         let mut dirs = vec![tags.clone()];
         while let Some(dir) = dirs.pop() {
-            for path in fs::read_dir(dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| e.path())
-            {
+            for path in horizon_core::staged_root::read_dir(&dir).unwrap_or_default() {
                 if path.is_dir() {
                     dirs.push(path);
                 } else if path.extension().is_some_and(|e| e == "json")
-                    && let Some(name) = path
-                        .strip_prefix(&tags)
-                        .ok()
-                        .and_then(|p| p.with_extension("").to_str().map(|s| s.replace('\\', "/")))
+                    && let Some(name) = rel(&path)
                 {
                     let members = read_tag(root, &name, 0);
                     banners

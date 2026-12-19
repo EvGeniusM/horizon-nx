@@ -593,7 +593,10 @@ impl HealthResources {
         conditions: &horizon_world::conditions::LoadConditions,
     ) -> Result<Self> {
         let read = |name: &str| -> Result<serde_json::Value> {
-            Ok(serde_json::from_slice(&fs::read(root.join(name))?)?)
+            // A sparse staged root keeps this table in its base (#12774).
+            Ok(serde_json::from_slice(&horizon_core::staged_root::read(
+                root.join(name),
+            )?)?)
         };
         let ids = read("player-float-ids.json")?;
         let id = |name: &str| -> Result<u8> {

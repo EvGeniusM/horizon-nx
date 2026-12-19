@@ -149,7 +149,44 @@ fn prepared(dir: &Path) -> Option<Vec<File>> {
         .collect();
     // In `list`'s order: by id, not by file name.
     files.sort_by(|a, b| a.name.cmp(&b.name));
+    // A sparse staged root's own files shadow the base bundle's.
+    if horizon_core::staged_root::base(dir).is_some() {
+        let own = walk(dir);
+        files.retain(|f| !own.iter().any(|o| o.name == f.name));
+        files.extend(own);
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+    }
     Some(files)
+}
+
+/// `dir`'s own `.json` files, named inside it as `prepared` names the bundle's.
+fn walk(dir: &Path) -> Vec<File> {
+    let mut out = Vec::new();
+    let mut stack = match fs::read_dir(dir) {
+        Ok(read) => vec![read],
+        Err(_) => return out,
+    };
+    while let Some(entries) = stack.pop() {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Ok(read) = fs::read_dir(&path) {
+                    stack.push(read);
+                }
+            } else if path.extension().is_some_and(|e| e == "json") {
+                let Ok(inside) = path.strip_prefix(dir) else { continue };
+                let name: Vec<_> = inside.iter().map(|c| c.to_string_lossy()).collect();
+                let Some(name) = name.join("/").strip_suffix(".json").map(str::to_owned) else {
+                    continue;
+                };
+                let bytes = fs::read(&path)
+                    .map(Vec::into_boxed_slice)
+                    .map_err(|e| (e.kind(), e.to_string()));
+                out.push(File { name, path, bytes });
+            }
+        }
+    }
+    out
 }
 
 /// The namespace folders under a `data` folder, sorted: those on the disk and
@@ -180,6 +217,24 @@ pub fn namespaces(data: &Path) -> Vec<String> {
 /// can't be is warned and skipped, as vanilla's `PathPackResources` keeps
 /// what it found.
 pub fn list(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    // A sparse staged mod-content root lists its own files plus the base's;
+    // see `horizon_core::staged_root`.
+    if let Some(base) = horizon_core::staged_root::base(dir) {
+        // The staged folder may not exist at all: what it holds wins, the
+        // base supplies the rest.
+        let mut named = list_here(dir).unwrap_or_default();
+        for entry in list_here(&base)? {
+            if !named.iter().any(|(n, _)| *n == entry.0) {
+                named.push(entry);
+            }
+        }
+        named.sort_by(|a, b| a.0.cmp(&b.0));
+        return Ok(named);
+    }
+    list_here(dir)
+}
+
+fn list_here(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
     let mut files = Vec::new();
     let mut stack = vec![fs::read_dir(dir)?];
     while let Some(entries) = stack.pop() {

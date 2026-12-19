@@ -7537,3 +7537,54 @@ fn structure_modifiers_bundle_spawns_without_modifier_preserve_individual_files(
     );
     fs::remove_dir_all(base.parent().unwrap()).unwrap();
 }
+
+/// The Switch's staged root is sparse: it holds only the build's own files and
+/// the marker, and every base file resolves through `staged_root` — the 23k-file
+/// copy libnx forces otherwise (#12774).
+#[test]
+fn a_sparse_overlay_holds_only_its_own_files() {
+    let scratch = std::env::temp_dir().join(format!("horizon-mod-sparse-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    let (base, out) = (scratch.join("base"), scratch.join("root"));
+    small_base(&base);
+    let overlay = Overlay::with_sparse(&base, &out, true).unwrap();
+    overlay.write("items.json", b"{\"mod\": 1}").unwrap();
+    overlay
+        .write("data/minecraft/tags/block/logs.json", b"{\"values\": [\"mod:log\"]}")
+        .unwrap();
+    overlay.write(SPARSE_MARKER, b"1").unwrap();
+    // Only the build's own files: nothing linked or copied from the base.
+    let staged = tree(&out);
+    assert!(
+        staged.keys().all(|name| name == "items.json"
+            || name == "data/minecraft/tags/block/logs.json"
+            || name == SPARSE_MARKER
+            || staged[name].is_none()),
+        "the sparse root carried base files: {staged:?}"
+    );
+    // As `build_with_conditions` does for a built or reused sparse root.
+    horizon_core::staged_root::register(&out, &base);
+    assert!(horizon_core::staged_root::is_sparse(&out.join("items.json")));
+    assert_eq!(
+        horizon_core::staged_root::read(out.join("assets/minecraft/lang/en_us.json")).unwrap(),
+        b"{\"a\": 1}",
+        "a base file must read through the staged path"
+    );
+    assert_eq!(
+        horizon_core::staged_root::read(out.join("items.json")).unwrap(),
+        b"{\"mod\": 1}",
+        "the staged write wins over the base"
+    );
+    assert!(horizon_core::staged_root::exists(&out.join("empty.log")));
+    // `json_folder` merges: the staged file shadows the base's, the base's other
+    // files stay listed.
+    let folder =
+        horizon_world::json_folder::read(&out.join("data/minecraft/tags/block")).unwrap();
+    assert_eq!(folder.files.len(), 1);
+    assert_eq!(folder.files[0].name, "logs");
+    assert_eq!(folder.files[0].bytes().unwrap(), b"{\"values\": [\"mod:log\"]}");
+    // A folder the staged root doesn't hold at all lists from the base.
+    let folder = horizon_world::json_folder::read(&out.join("assets/minecraft/lang")).unwrap();
+    assert_eq!(folder.files[0].bytes().unwrap(), b"{\"a\": 1}");
+    fs::remove_dir_all(&scratch).unwrap();
+}

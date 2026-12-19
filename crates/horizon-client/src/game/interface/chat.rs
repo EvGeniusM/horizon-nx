@@ -461,10 +461,10 @@ static RESOURCE_IDS: Mutex<Vec<(PathBuf, Arc<ResourceIds>)>> = Mutex::new(Vec::n
 
 /// The `minecraft:` ids of the `.json` files directly in `dir`, sorted.
 fn json_ids_in(dir: &Path) -> Vec<String> {
-    let mut out: Vec<String> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
+    // A sparse staged root's folder is in its base (#12774).
+    let mut out: Vec<String> = horizon_core::staged_root::read_dir(dir)
+        .unwrap_or_default()
+        .iter()
         .filter_map(|e| {
             e.file_name()
                 .to_str()?
@@ -473,6 +473,7 @@ fn json_ids_in(dir: &Path) -> Vec<String> {
         })
         .collect();
     out.sort();
+    out.dedup();
     out
 }
 
@@ -483,9 +484,9 @@ fn overworld_timelines(root: &Path) -> (Vec<(String, Option<i64>)>, Vec<(String,
     let (mut timelines, mut markers) = (Vec::new(), Vec::new());
     for name in json_ids_in(&dir) {
         let path = dir.join(format!("{}.json", name.trim_start_matches("minecraft:")));
-        let Ok(v) =
-            serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap_or_default())
-        else {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(
+            &horizon_core::staged_root::read(path).unwrap_or_default(),
+        ) else {
             continue;
         };
         if v["clock"].as_str() != Some("minecraft:overworld") {
@@ -601,13 +602,8 @@ pub(super) fn command_export(dir: &Path, keep: bool) -> Option<Arc<Registries>> 
 /// namespace of `root` (vanilla's and the content mods'), sorted.
 fn json_ids_of_every_namespace(root: &Path, kind: &str) -> Vec<String> {
     let data = root.join("data");
-    let mut namespaces: std::collections::BTreeSet<String> = std::fs::read_dir(&data)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
+    let mut namespaces: std::collections::BTreeSet<String> =
+        crate::json_folder::namespaces(&data).into_iter().collect();
     // A prepared root's namespaces live in its data file, not on the disk.
     if let Some(files) = horizon_core::prepared_files::files_under(&data) {
         namespaces.extend(
@@ -627,15 +623,19 @@ fn json_ids_of_every_namespace(root: &Path, kind: &str) -> Vec<String> {
 /// The templates of every namespace folder under `root` (vanilla's and the
 /// content mods'), as `namespace:path`, sorted.
 fn templates_under(root: &Path) -> Vec<String> {
-    let Ok(namespaces) = std::fs::read_dir(root) else {
+    let Ok(namespaces) = horizon_core::staged_root::read_dir(root) else {
         return Vec::new();
     };
     let mut out: Vec<String> = namespaces
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .flat_map(|e| ids_in(&e.path(), "nbt", &e.file_name().to_string_lossy()))
+        .into_iter()
+        .filter(|p| p.is_dir())
+        .flat_map(|p| {
+            let ns = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            ids_in(&p, "nbt", &ns)
+        })
         .collect();
     out.sort();
+    out.dedup();
     out
 }
 
@@ -655,21 +655,22 @@ fn ids_in(root: &Path, extension: &str, namespace: &str) -> Vec<String> {
     }
     let mut out = Vec::new();
     let mut stack = vec![root.to_owned()];
+    // A sparse staged root holds some of these folders in its base; the merged
+    // listing resolves each file to whichever root has it (#12774).
+    let root_base = horizon_core::staged_root::base(root);
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(paths) = horizon_core::staged_root::read_dir(&dir) else {
             continue;
         };
-        for e in entries.flatten() {
-            let path = e.path();
+        for path in paths {
             // The listing's own type, without another look at each file; a
             // link is followed, as `Path::is_dir` does.
-            let is_dir = e
-                .file_type()
-                .is_ok_and(|t| t.is_dir() || (t.is_symlink() && path.is_dir()));
-            if is_dir {
+            if path.is_dir() {
                 stack.push(path);
             } else if path.extension().and_then(|x| x.to_str()) == Some(extension)
-                && let Ok(rel) = path.strip_prefix(root)
+                && let Ok(rel) = path
+                    .strip_prefix(root)
+                    .or_else(|_| path.strip_prefix(root_base.as_deref().unwrap_or(root)))
             {
                 out.push(format!(
                     "{namespace}:{}",

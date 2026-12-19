@@ -28,7 +28,8 @@ fn read_template_data(
     let saved = std::iter::once_with(|| std::fs::read(saved).ok());
     let resources = std::iter::once_with(|| match resource {
         Some(resource) => resource.read().ok(),
-        None => std::fs::read(prepared).ok(),
+        // A structure template of a sparse staged root lives in its base.
+        None => horizon_core::staged_root::read(prepared).ok(),
     });
     for bytes in saved.chain(resources).flatten() {
         let Ok(raw) = Compression::Gzip.decode(&bytes, 1 << 28) else {

@@ -34,6 +34,7 @@ pub mod position;
 pub mod prepared_files;
 pub mod random;
 pub mod release;
+pub mod staged_root;
 pub mod storage;
 pub mod text;
 pub mod ticks;

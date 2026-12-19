@@ -67,7 +67,8 @@ pub(super) fn load_component_damage_registry(
     overlay: &PackOverlay,
     items: &mut Items,
 ) -> Result<()> {
-    if root.join("damage-catalog.json").exists() {
+    // The catalog is not staged; a sparse root resolves it through its base.
+    if horizon_core::staged_root::exists(&root.join("damage-catalog.json")) {
         let catalog = horizon_world::damage_source::Catalog::load(root, overlay)?;
         items.bind_component_damage_catalog(&catalog);
     }

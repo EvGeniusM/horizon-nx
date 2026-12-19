@@ -2763,29 +2763,54 @@ mod carver_registry;
 #[path = "mod_content_biomes.rs"]
 pub mod biomes;
 
-/// The overlay being written: `out` mirrors `base` through links, and a
-/// directory becomes real only when something inside it is written.
+/// Whether a staged root is built without the base's files: Switch (libnx has
+/// no links; the linked alternative copies ~23k prepared files, ~15 min of SD
+/// writes per mod set and NRO version, #12774) and host tests
+/// (`HORIZON_SPARSE_MOD_ROOT`).
+pub fn sparse_mod_root() -> bool {
+    cfg!(target_os = "horizon")
+        || std::env::var_os("HORIZON_SPARSE_MOD_ROOT").is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+/// In a sparse staged root: readers resolve base files through
+/// `horizon_core::staged_root`; an old root without this marker is a full copy
+/// and registers nothing.
+pub const SPARSE_MARKER: &str = "horizon-mod-content-sparse";
+
+/// The overlay being written: `out` mirrors `base` through links (or, when
+/// [`sparse_mod_root`], only its own files), and a directory becomes real only
+/// when something inside it is written.
 struct Overlay<'a> {
     written: std::sync::Mutex<std::collections::BTreeSet<String>>,
     base: &'a Path,
     out: &'a Path,
+    /// Whether this root is sparse ([`sparse_mod_root`], decided once here so
+    /// the marker and the linking can never disagree mid-build).
+    sparse: bool,
 }
 impl Overlay<'_> {
     fn new<'a>(base: &'a Path, out: &'a Path) -> Result<Overlay<'a>> {
+        Self::with_sparse(base, out, sparse_mod_root())
+    }
+    fn with_sparse<'a>(base: &'a Path, out: &'a Path, sparse: bool) -> Result<Overlay<'a>> {
         if fs::symlink_metadata(out).is_ok() {
             fs::remove_dir_all(out)?;
         }
         fs::create_dir_all(out)?;
-        // The Switch copy progress counts one overlay's files, not the
-        // process's (`link`'s static counter).
-        #[cfg(target_os = "horizon")]
-        COPY_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
         let overlay = Overlay {
             base,
             out,
             written: Default::default(),
+            sparse,
         };
-        overlay.link_children(Path::new(""))?;
+        // A sparse root (Switch, or HORIZON_SPARSE_MOD_ROOT in tests) keeps only
+        // what the build writes; readers fall back to `base` through
+        // `horizon_core::staged_root`. libnx has no links, so the alternative is
+        // copying all ~23k prepared files: 15 min of SD writes per mod set and
+        // NRO version (#12774).
+        if !sparse {
+            overlay.link_children(Path::new(""))?;
+        }
         Ok(overlay)
     }
     fn link_children(&self, rel: &Path) -> Result<()> {
@@ -2803,7 +2828,8 @@ impl Overlay<'_> {
         }
         Ok(())
     }
-    /// Makes `rel`'s directories real, each holding links to the base's.
+    /// Makes `rel`'s directories real, each holding links to the base's (or
+    /// nothing, when [`sparse_mod_root`] skipped the linking).
     fn dir(&self, rel: &Path) -> Result<()> {
         let mut at = PathBuf::new();
         for part in rel.iter() {
@@ -2824,7 +2850,9 @@ impl Overlay<'_> {
                 fs::remove_file(&path)?;
             }
             fs::create_dir(&path)?;
-            self.link_children(&at)?;
+            if !self.sparse {
+                self.link_children(&at)?;
+            }
         }
         Ok(())
     }
@@ -2854,10 +2882,6 @@ fn out_path(overlay: &Overlay<'_>, rel: &str) -> PathBuf {
 fn link(target: &Path, at: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, at)
 }
-/// The files the current overlay has copied, for the Switch's progress log
-/// (reset per [`Overlay::new`]; only `link`'s horizon branch uses it).
-#[cfg(target_os = "horizon")]
-static COPY_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(any(not(unix), target_os = "horizon"))]
 fn link(target: &Path, at: &Path) -> std::io::Result<()> {
     if target.is_dir() {
@@ -2874,24 +2898,12 @@ fn link(target: &Path, at: &Path) -> std::io::Result<()> {
     } else {
         #[cfg(not(target_os = "horizon"))]
         return link_file(target, at, |target, at| fs::hard_link(target, at));
-        // libnx does not expose hard links or symlinks. Only enabled content mods
-        // build a staged root; a plain game continues to use the original resources.
-        // The copy is the Switch's whole mod-content build cost: 23,069 files and
-        // 226 MB to the SD card, measured at 18 min on a console (Ryubing: 5 min).
-        // It says so as it goes: a start that looks frozen in the wordmark for
-        // that long reads as a hang, and a second start with the same mod set
-        // skips it entirely (the stamp names this root: 2 s to the title).
+        // libnx does not expose hard links or symlinks, but a Switch staged
+        // root is sparse: [`sparse_mod_root`] skips the base entirely and the
+        // readers fall back to it (`horizon_core::staged_root`, #12774). This
+        // copy survives only for a staged root built without the sparse flag.
         #[cfg(target_os = "horizon")]
-        {
-            let n = COPY_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n % 4096 == 4095 {
-                log::info!(
-                    "Horizon: mod content root: {} files copied so far",
-                    n + 1
-                );
-            }
-            return fs::copy(target, at).map(|_| ());
-        }
+        return fs::copy(target, at).map(|_| ());
     }
 }
 /// A file of the overlay where symlinks need a privilege: a hard link to the base's file, which costs a name where

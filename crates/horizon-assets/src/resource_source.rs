@@ -741,7 +741,12 @@ impl ResourceSource {
 // their directory walks. Host tests exercise the same branch with a real bundle.
 fn prepared_index(root: &Path) -> Option<Arc<prepared_files::PreparedFiles>> {
     if cfg!(any(target_os = "horizon", test)) {
-        prepared_files::open(root)
+        // A sparse staged mod-content root keeps its files in the base root's
+        // bundle; fall through to it so listing, fingerprints and reads match
+        // the base (#12774).
+        horizon_core::prepared_files::open(root).or_else(|| {
+            horizon_core::staged_root::base(root).and_then(|base| prepared_files::open(&base))
+        })
     } else {
         None
     }
