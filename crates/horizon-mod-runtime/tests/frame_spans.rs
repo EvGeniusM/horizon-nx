@@ -133,3 +133,28 @@ fn losing_a_parent_in_transition_is_explicit() {
     assert!(!t.complete());
     assert_eq!(t.spans()[0].parent_id, Some(6));
 }
+
+#[test]
+fn closing_at_the_same_microsecond_is_order_independent() {
+    for end in [40, 41] {
+        for publish_first in [true, false] {
+            let mut t = Track::new(Lane::Server, LIMITS);
+            edge(&mut t, Edge::Open, 10);
+            t.enter(12, meta(1)).unwrap();
+            t.enter(15, meta(2)).unwrap();
+            t.begin_transition().unwrap();
+            if publish_first {
+                t.publish(Edge::Close, 40).unwrap();
+            }
+            t.leave(2, end).unwrap();
+            t.leave(1, 41).unwrap();
+            if !publish_first {
+                t.publish(Edge::Close, 40).unwrap();
+            }
+            assert_eq!(t.spans().len(), 2);
+            let find = |id| t.spans().iter().find(|s| s.meta.id == id).unwrap();
+            assert_eq!(bounds(find(2)), (15, 40, false, end > 40));
+            assert_eq!(bounds(find(1)), (12, 40, false, true));
+        }
+    }
+}

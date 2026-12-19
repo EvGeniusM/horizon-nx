@@ -12,7 +12,7 @@ WRAPPERS = {1, 2, 3, 4}
 MEASURED = {10, 11, 12, 13, 14}
 SERVER_TICK = 20
 SNAPSHOT = 14
-CPU_MISSING = {"read_error", "thread_changed", "source_changed", "rollback"}
+SAMPLE_ERRORS = {"read_error", "thread_changed", "source_changed"}
 GPU_MISSING = {"unsupported", "busy", "cancelled", "read_error", "invalid_ticks", "pending_at_close"}
 
 
@@ -135,7 +135,8 @@ class Trace:
 
     @property
     def comparable(self):
-        return (self.complete and all(f.draw == "drawn" and not f.flags for f in self.frames)
+        return (self.complete and self.run.duration_us > 0
+                and all(f.draw == "drawn" and not f.flags for f in self.frames)
                 and all(c.status == "ok" and not c.flags for c in self.checks))
 
     def issue(self, code, line):
@@ -237,7 +238,7 @@ def validate_cpu(f, run):
     if run.mode == "performance":
         require((status, value, ticks) == ("disabled", None, None), "cpu_value")
         return
-    if status in CPU_MISSING:
+    if status in SAMPLE_ERRORS or status == "rollback":
         require(value is None and ticks is None, "cpu_value")
         return
     raw = None if ticks is None else ticks * 1_000_000 // run.freq_hz
@@ -255,6 +256,25 @@ def validate_cpu(f, run):
     f.thread_cpu_raw_us = raw
     if value is not None:
         f.off_cpu_us = f.wall_us - value
+
+
+def validate_cpu_boundaries(trace):
+    """Match cpu::pair, which reports the first bad sample, preferring the left."""
+    # A failed left sample hides the right one. Otherwise the pair determines
+    # the next shared sample exactly. None denotes a valid counter reading.
+    any_sample = {None, *SAMPLE_ERRORS}
+    possible = any_sample
+    previous = None
+    for frame in trace.frames:
+        status = frame.cpu_status
+        if status in SAMPLE_ERRORS and status in possible:
+            possible = any_sample
+        else:
+            if None not in possible:
+                trace.issue("cpu_boundary", previous.line)
+            # Even rollback and excessive deltas require two readable samples.
+            possible = {status} if status in SAMPLE_ERRORS else {None}
+        previous = frame
 
 
 def validate_frames(trace, frames):
@@ -279,6 +299,8 @@ def validate_frames(trace, frames):
             trace.issue("missing_gpu", f.line)
     if cursor != run.end_us:
         trace.issue("frame_boundary", trace.frames[-1].line if frames else 1)
+    if run.mode != "performance":
+        validate_cpu_boundaries(trace)
     for gpu in trace.gpus.values():
         if gpu.frame_id not in frames:
             trace.issue("gpu_key", gpu.line)

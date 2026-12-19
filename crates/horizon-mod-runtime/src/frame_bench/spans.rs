@@ -144,6 +144,19 @@ impl Track {
         }
         self.event(at_us)?;
         let mut span = self.stack.rows.pop().expect("checked stack top");
+        // A leave delivered after publication can still round to the exact
+        // close time. Only the active stack was appended at finalization.
+        if self.end_us == Some(at_us)
+            && let Some(saved) = self
+                .output
+                .rows
+                .iter_mut()
+                .rev()
+                .take(self.stack.rows.capacity())
+                .find(|s| s.meta.id == id)
+        {
+            saved.clipped_end = false;
+        }
         if self.end_us.is_some() || self.timed_out || span.start_us == at_us {
             return Ok(());
         }

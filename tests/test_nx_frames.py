@@ -144,6 +144,26 @@ class Reader(unittest.TestCase):
             rows[0][col] = value
             self.assert_invalid(rows, "cpu_config")
 
+    def test_cpu_errors_must_share_a_boundary(self):
+        for status in ("read_error", "thread_changed", "source_changed"):
+            rows = synthetic([10, 20, 10])
+            rows[2][7:] = ["", status, ""]
+            t = self.assert_invalid(rows, "cpu_boundary")
+            self.assertIn(("cpu_boundary", 3), [(i.code, i.line) for i in t.issues])
+            rows[1][7:] = ["", status, ""]
+            self.assertTrue(load(rows).complete)
+        rows = synthetic([10] * 5)
+        for i, status in [(2, "read_error"), (3, "read_error"), (4, "thread_changed")]:
+            rows[i][7:] = ["", status, ""]
+        self.assertTrue(load(rows).complete)
+        rows[3][8] = "thread_changed"
+        self.assert_invalid(rows, "cpu_boundary")
+        for value, status, ticks in [("", "rollback", ""), ("", "out_of_range", 31),
+                                     (20, "clamped_jitter", 21)]:
+            rows = synthetic([10, 20, 10])
+            rows[2][7:] = [value, status, ticks]
+            self.assertTrue(load(rows).complete)
+
     def test_gpu_and_exclusions(self):
         for status, value in [("ok", 0), ("busy", None), ("pending_at_close", None)]:
             rows = sample()
@@ -162,6 +182,12 @@ class Reader(unittest.TestCase):
         self.assertTrue(load(rows).comparable)
         rows.insert(2, sample()[9])
         self.assert_invalid(rows, "performance_details")
+
+    def test_zero_window_can_be_inspected_but_not_compared(self):
+        t = load(synthetic([0, 0], mode="performance"))
+        self.assertTrue(t.complete)
+        self.assertFalse(t.comparable)
+        self.assertTrue(load(synthetic([0, 1], mode="performance")).comparable)
 
     def test_snapshots(self):
         rows = sample()
