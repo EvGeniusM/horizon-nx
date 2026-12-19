@@ -168,8 +168,14 @@ def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None)
             (settings / key).write_text(value)
     (game / "horizon-mods.txt").write_text(mod_settings(variant))
     distance = 4 if smoke else 8
-    (game / "options.txt").write_text(
-        f"renderDistance:{distance}\nsimulationDistance:6\nmaxFps:60\nenableVsync:true\nfov:0.625\n")
+    options = f"renderDistance:{distance}\nsimulationDistance:6\nmaxFps:60\nenableVsync:true\nfov:0.625\n"
+    if not smoke:
+        options += (
+            "horizonSwitchCpuHigh:true\n"
+            "horizonSwitchGpuHigh:true\n"
+            "horizonSwitchMemoryHigh:true\n"
+        )
+    (game / "options.txt").write_text(options)
     home = "" if smoke else f"/switch/{FOLDER}"
     resources = "resources" if smoke else "sdmc:/switch/Horizon/resources"
     env = lab.game_env({
