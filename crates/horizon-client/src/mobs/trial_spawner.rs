@@ -188,13 +188,11 @@ pub fn load_registry(root: &Path) {
                         stack.push(path);
                         continue;
                     }
-                    let rel = match path
-                        .with_extension("")
+                    let inside = path.with_extension("");
+                    let rel = match inside
                         .strip_prefix(&base)
-                        .or_else(|_| {
-                            path.with_extension("")
-                                .strip_prefix(base_alt.as_deref().unwrap_or(&base))
-                        }) {
+                        .or_else(|_| inside.strip_prefix(base_alt.as_deref().unwrap_or(&base)))
+                    {
                         Ok(rel) => rel.to_path_buf(),
                         Err(_) => continue,
                     };

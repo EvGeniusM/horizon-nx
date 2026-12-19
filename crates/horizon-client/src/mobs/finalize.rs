@@ -27,7 +27,7 @@ use crate::{enchant::Enchantments, items::Items};
 use horizon_core::equipment_slot::EquipmentSlot;
 use horizon_core::{geometry::Aabb, random::RandomSource};
 use serde_json::Value;
-use std::{fs, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 /// What a level's finalizeSpawn event decided for a mob another mob's
 /// finalizeSpawn created: the rider is dropped, added without its own rolls,

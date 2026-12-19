@@ -192,13 +192,20 @@ fn walk(dir: &Path) -> Vec<File> {
 /// The namespace folders under a `data` folder, sorted: those on the disk and
 /// those a prepared root holds only in its data file.
 pub fn namespaces(data: &Path) -> Vec<String> {
-    let mut out: Vec<String> = fs::read_dir(data)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-        .collect();
+    let here = |dir: &Path| -> Vec<String> {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+            .collect()
+    };
+    let mut out = here(data);
+    // A sparse staged root's namespaces live in its base folder (#12774).
+    if let Some(base) = horizon_core::staged_root::base(data) {
+        out.extend(here(&base));
+    }
     if let Some(files) = horizon_core::prepared_files::files_under(data) {
         out.extend(
             files

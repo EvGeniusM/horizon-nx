@@ -22,7 +22,7 @@ use horizon_world::{
     synced_floats::{FloatValue, Observer, SyncedFloats},
 };
 pub use mod_api::entity::health::{HurtSource, ShieldBlock, Victim};
-use std::{fs, io, path::Path};
+use std::{io, path::Path};
 pub(crate) type Attributes = LiveAttributes<Box<dyn horizon_world::attributes::live::Identities>>;
 pub(crate) type State = HurtState<DamageTypeId>;
 

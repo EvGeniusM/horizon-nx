@@ -466,7 +466,7 @@ fn json_ids_in(dir: &Path) -> Vec<String> {
         .unwrap_or_default()
         .iter()
         .filter_map(|e| {
-            e.file_name()
+            e.file_name()?
                 .to_str()?
                 .strip_suffix(".json")
                 .map(|n| format!("minecraft:{n}"))

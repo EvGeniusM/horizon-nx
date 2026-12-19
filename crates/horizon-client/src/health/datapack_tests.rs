@@ -1,4 +1,5 @@
 use super::*;
+use std::fs;
 
 #[test]
 #[ignore = "daily"]
