@@ -2,6 +2,7 @@ use super::*;
 use crate::DATA_VERSION;
 use serde_json::json;
 use std::{
+    fs,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };

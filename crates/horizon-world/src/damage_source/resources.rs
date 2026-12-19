@@ -5,7 +5,7 @@ use crate::{
     worldgen::tags::{TagDefinitions, identifier},
 };
 use serde_json::Value;
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{collections::BTreeMap, io, path::Path};
 
 /// The resource root's files of one damage registry kind, in every namespace.
 /// `json_folder` also reads prepared vanilla files from horizon-data.bin.
@@ -36,8 +36,9 @@ pub fn resource_tags<T: Clone + Ord>(
 ) -> io::Result<BTreeMap<String, Vec<T>>> {
     let mut files: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
     let exported = root.join("damage-tags.json");
-    if exported.exists() {
-        let value: Value = serde_json::from_slice(&fs::read(exported)?)?;
+    // A sparse staged root holds neither table: they come from its base (#12774).
+    if horizon_core::staged_root::exists(&exported) {
+        let value: Value = serde_json::from_slice(&horizon_core::staged_root::read(exported)?)?;
         for (id, json) in value
             .as_object()
             .ok_or_else(|| invalid("expected damage tags"))?
@@ -169,7 +170,8 @@ impl Catalog {
     /// The exported vanilla definitions plus ordinary resource-root and
     /// enabled world-pack files. No definition is published on codec failure.
     pub fn load(root: &Path, overlay: &PackOverlay<'_>) -> io::Result<Self> {
-        let catalog = serde_json::from_slice(&fs::read(root.join("damage-catalog.json"))?)?;
+        let catalog =
+            serde_json::from_slice(&horizon_core::staged_root::read(root.join("damage-catalog.json"))?)?;
         // Resolve tags only after custom definitions have joined the registry.
         Self::from_json(&catalog, &serde_json::json!({}))?.with_packs(root, overlay)
     }
