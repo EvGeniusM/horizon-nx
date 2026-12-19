@@ -8,7 +8,11 @@ import sys
 import tempfile
 import unittest
 
+from unittest.mock import patch
+
 import atlas_bench
+import nx_profiles
+from test_atlas_bench import ControlFixture
 
 BINARY = Path(sys.argv.pop(1)).resolve() if __name__ == "__main__" else None
 TARGET = atlas_bench.FOLDER
@@ -20,6 +24,143 @@ FAR = "dimensions/minecraft/overworld/region/r.9.9.mca"
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+class FrameLaunch(ControlFixture, unittest.TestCase):
+    def profile(self, smoke, variant):
+        source = self.root / (str(smoke) + variant) / TARGET
+        (self.city / "level.dat").write_bytes(b"seed")
+        member = self.frame_member() if variant != "A" else None
+        atlas_bench.stage(source, self.frame_binary(), member, self.city, variant, smoke, runtime=self.runtime,
+                          scenario="farm-idle-v1", mode="performance")
+        run = source.parent / "run"
+        nx_profiles.new(source, run)
+        boot = run / "boot"
+        nx_profiles.archive(run, boot, reusable=True)
+        root = boot
+        if smoke:
+            root = run / "data"
+            root.mkdir()
+            (boot / "profile.hzb").rename(root / "profile.hzb")
+        nx_profiles.archive(run, root / "world.hzb")
+        return root, boot
+
+    def launch(self, root, boot, success=True):
+        args = ["--launch", root] if root == boot else ["--launch-smoke", root, boot]
+        run = subprocess.run([BINARY, *args], text=True, capture_output=True)
+        self.assertEqual(run.returncode == 0, success, run.stdout + run.stderr)
+        return Path(run.stdout.strip())
+
+    def test_v3_launch_twice(self):
+        for smoke in (False, True):
+            for variant in "ABC":
+                with self.subTest(smoke=smoke, variant=variant):
+                    root, boot = self.profile(smoke, variant)
+                    inputs = [p for d in {root, boot} for p in d.iterdir()]
+                    before_inputs = [digest(p.read_bytes()) for p in inputs]
+                    first = self.launch(root, boot)
+                    (first / "route.started").touch()
+                    before_first = nx_profiles.inventory(first)
+                    world = root / "play/saves" / atlas_bench.WORLD
+                    options = root / "play/options.txt"
+                    original = options.read_bytes()
+                    (world / "level.dat").write_bytes(b"used")
+                    options.write_bytes(b"changed")
+                    second = self.launch(root, boot)
+                    self.assertNotEqual(first.name, second.name)
+                    self.assertEqual(second.parent, root / "results")
+                    meta = json.loads((second / "bench.json").read_bytes())
+                    self.assertEqual(meta["capture"], second.name)
+                    route = (second / "route.json").read_bytes()
+                    self.assertEqual(digest(route), meta["sha256"]["route.json"])
+                    self.assertEqual(route, nx_profiles.scenario(meta))
+                    self.assertEqual((world / "level.dat").read_bytes(), b"seed")
+                    self.assertEqual(options.read_bytes(), original)
+                    self.assertEqual(before_inputs, [digest(p.read_bytes()) for p in inputs])
+                    self.assertEqual(before_first, nx_profiles.inventory(first))
+                    if smoke:
+                        for path in boot.iterdir():
+                            (root / path.name).write_bytes(path.read_bytes())
+                        before = nx_profiles.inventory(root)
+                        self.launch(root, root, False)
+                        self.assertEqual(nx_profiles.inventory(root), before)
+
+    def test_v3_rejects_before_scratch(self):
+        for smoke in (False, True):
+            with self.subTest(smoke=smoke):
+                self.reject_changes(smoke)
+
+    def reject_changes(self, smoke):
+        root, boot = self.profile(smoke, "B")
+        old = self.launch(root, boot)
+        (old / "route.started").touch()
+        (root / "play/options.txt").write_bytes(b"keep")
+        run = root.parent
+        source = run / TARGET
+        meta = json.loads((source / "bench.json").read_bytes())
+        original = (source / "route.json").read_bytes()
+        for case in ("mode", "smoke", "variant", "capture", "command", "nbt", "marker", "extra",
+                     "probes", "world", "nro", "play", "build", "bench/horizon-mods.txt",
+                     *atlas_bench.launch_files(smoke, True), "radar"):
+            with self.subTest(case=case):
+                route = json.loads(original)
+                changed = json.loads(json.dumps(meta))
+                edited = None
+                if case.endswith(".txt"):
+                    edited = (source / case).read_bytes()
+                    data = edited + b"changed"
+                    if case == "bench/horizon-mods.txt":
+                        data = edited.replace(b"mod.world_atlas:true", b"mod.world_atlas:false")
+                    self.assertNotEqual(data, edited)
+                    (source / case).write_bytes(data)
+                    changed["sha256"][case] = digest(data)
+                    if not case.startswith("bench/"):
+                        (boot / case).write_bytes(data)
+                elif case == "command":
+                    route["steps"]["1"] = ["chat /kill @s"]
+                elif case == "nbt":
+                    route["steps"]["6"][0] = route["steps"]["6"][0].replace("NoAI:1b", "NoAI:0b")
+                elif case == "marker":
+                    route["steps"]["5"] = route["steps"][str(route["ticks"])]
+                elif case == "extra":
+                    changed["sha256"]["unexpected"] = digest(b"")
+                elif case == "world":
+                    changed["world_sha256"] = digest(b"other")
+                elif case == "nro":
+                    (boot / "horizon.nro").write_bytes(b"other")
+                elif case == "play":
+                    (root / "play/.atlas-play-v1").unlink()
+                elif case == "build":
+                    del changed["build"]["sha256"], changed["original"]
+                elif case == "radar":
+                    name = next(key for key in changed["sha256"] if key.endswith("/radar_items"))
+                    (source / name).write_bytes(b"true")
+                    changed["sha256"][name] = digest(b"true")
+                else:
+                    changed[case] = dict(mode="frames", smoke=0, variant="M0", capture="dense_B_short",
+                                         probes=True)[case]
+                data = nx_profiles.encode(route)
+                changed["sha256"]["route.json"] = digest(data)
+                (source / "route.json").write_bytes(data)
+                (source / "bench.json").write_bytes(nx_profiles.encode(changed))
+                (run / "manifest.json").write_bytes(nx_profiles.encode(nx_profiles.inventory(source)))
+                # Bypass only the PC policy so the real packer recomputes all archive hashes.
+                with patch.object(nx_profiles, "verified_inputs", return_value=(meta, original)):
+                    nx_profiles.archive(run, run / Path(case).name, reusable=True)
+                (run / Path(case).name / "profile.hzb").replace(root / "profile.hzb")
+                before = nx_profiles.inventory(root)
+                try:
+                    self.launch(root, boot, False)
+                    self.assertEqual(before, nx_profiles.inventory(root))
+                finally:
+                    if edited is not None:
+                        (source / case).write_bytes(edited)
+                        if not case.startswith("bench/"):
+                            (boot / case).write_bytes(edited)
+                if case == "nro":
+                    (boot / "horizon.nro").write_bytes((source / "horizon.nro").read_bytes())
+                if case == "play":
+                    (root / "play/.atlas-play-v1").write_bytes(b"AtlasSpruce263\n")
 
 
 class Restore(unittest.TestCase):

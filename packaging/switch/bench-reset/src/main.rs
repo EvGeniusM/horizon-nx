@@ -437,10 +437,34 @@ fn main() -> io::Result<()> {
     let root = std::env::args_os()
         .nth(1)
         .ok_or_else(|| io::Error::other("expected a simulated switch directory"))?;
-    if root == "--launch" {
+    let smoke = root == "--launch-smoke";
+    if root == "--launch" || smoke {
+        use sha2::{Digest, Sha256};
         let dir = PathBuf::from(std::env::args_os().nth(2).expect("profile"));
-        let session = atlas_session::begin(&dir, &dir.join("world.hzb"))?;
-        for path in std::env::args_os().skip(3) {
+        let session = if smoke {
+            let boot = std::env::args_os().nth(3).expect("boot");
+            atlas_session::begin_smoke(&dir, Path::new(&boot))?
+        } else {
+            atlas_session::begin(&dir, &dir.join("world.hzb"))?
+        };
+        let bytes = fs::read(session.result.join("bench.json"))?;
+        let meta: serde_json::Value = serde_json::from_slice(&bytes)?;
+        if let Some(frame) = atlas_session::frame_launch() {
+            assert_eq!(meta["route_version"], 3);
+            assert_eq!(meta["capture"], frame.capture);
+            assert_eq!(meta["variant"], frame.variant.to_string());
+            assert_eq!(meta["probes"], frame.probes);
+            assert_eq!(frame.smoke, smoke);
+            assert_eq!(frame.result, session.result);
+            assert_eq!(frame.manifest_sha256, Sha256::digest(bytes)[..]);
+            assert_eq!(
+                frame.route_sha256,
+                Sha256::digest(fs::read(frame.result.join("route.json"))?)[..]
+            );
+        } else {
+            assert_eq!(meta["route_version"], 2);
+        }
+        for path in std::env::args_os().skip(if smoke { 4 } else { 3 }) {
             let path = session.game.join(path);
             atlas_session::ensure_region(&path);
         }

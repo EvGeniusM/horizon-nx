@@ -15,6 +15,10 @@ mod pack;
 use crate::pack;
 use pack::Pack;
 
+#[path = "atlas_session/frame_profile.rs"]
+mod frame_profile;
+pub use frame_profile::FrameLaunch;
+
 const MARK: &str = ".atlas-play-v1";
 const SAVE: &str = "saves/AtlasSpruce263";
 static ACTIVE: OnceLock<Session> = OnceLock::new();
@@ -23,6 +27,7 @@ pub struct Session {
     pub game: PathBuf,
     pub result: PathBuf,
     regions: Mutex<Pack>,
+    frame: Option<FrameLaunch>,
 }
 
 fn check(ok: bool, message: &str) -> io::Result<()> {
@@ -134,7 +139,7 @@ fn write_entry(pack: &mut Pack, key: &str, path: &Path) -> io::Result<()> {
 }
 
 impl Session {
-    fn prepare(root: &Path, world: &Path) -> io::Result<Self> {
+    fn prepare(root: &Path, world: &Path, boot: &Path, smoke: bool) -> io::Result<Self> {
         let mut profile = Pack::open(&root.join("profile.hzb"), false)?;
         check(
             profile.index.previous.as_deref() == Some("reusable"),
@@ -145,38 +150,50 @@ impl Session {
         let variant = meta["variant"].as_str().unwrap_or_default();
         let farm = meta["farm"].as_str().unwrap_or_default();
         let prefix = format!("{farm}_{variant}_");
+        let v3 = meta["route_version"] == 3;
         let old = meta["capture"].as_str().unwrap_or_default();
         check(
             matches!(farm, "dense" | "sparse")
                 && matches!(variant, "BASE" | "M0" | "A" | "B" | "C")
-                && meta["route_version"] == 2
-                && meta["smoke"] == false
+                && (v3
+                    || (!smoke
+                        && meta["route_version"] == 2
+                        && meta["smoke"] == false
+                        && ["scenario", "mode", "probes"]
+                            .iter()
+                            .all(|key| meta.get(*key).is_none())))
                 && old.strip_prefix(&prefix).is_some_and(|id| {
                     id.len() == 32.min(43 - prefix.len())
-                        && id.bytes().all(|c| c.is_ascii_hexdigit())
+                        && id
+                            .bytes()
+                            .all(|c| c.is_ascii_hexdigit() && (!v3 || !c.is_ascii_uppercase()))
                 })
                 && meta["world_sha256"] == seed.index.world_sha256
                 && seed.index.world_sha256 == profile.index.world_sha256,
             "incompatible farm, capture or world",
         )?;
         for name in ["horizon.nro", "args.txt", "client.txt", "env.txt"] {
-            let hash = pack::stream(File::open(root.join(name))?, io::sink())?;
+            let hash = pack::stream(File::open(boot.join(name))?, io::sink())?;
             check(
                 meta["sha256"][name] == hash,
                 "installed files differ from profile",
             )?;
         }
         check(
-            profile
-                .index
-                .files
-                .iter()
-                .all(|(name, item)| name == "bench.json" || meta["sha256"][name] == item.sha256),
+            meta["sha256"]
+                .as_object()
+                .is_some_and(|hashes| hashes.len() == profile.index.files.len())
+                && profile.index.files.iter().all(|(name, item)| {
+                    name == "bench.json" || meta["sha256"][name] == item.sha256
+                }),
             "profile differs from passport",
         )?;
         let route = profile.text("route.json")?;
         let mark = format!("chat /profiler mark farm_{old}");
         check(route.matches(&mark).count() == 1, "missing capture marker")?;
+        let frame = v3
+            .then(|| frame_profile::validate(&meta, &profile, smoke, &mark, &route))
+            .transpose()?;
         let game = root.join("play");
         scratch(&game)?;
         for dir in profile.index.dirs.iter().chain(&seed.index.dirs) {
@@ -193,7 +210,7 @@ impl Session {
                 write_entry(&mut profile, &name, &path)?;
             }
         }
-        // All farm v2 viewpoints are within eight chunks of the boundary
+        // All farm viewpoints are within eight chunks of the boundary
         // at (1536, 1024). Materialize the four adjacent regions (including
         // POI and entities) before timing, leaving distant regions lazy.
         for name in seed
@@ -218,14 +235,25 @@ impl Session {
         }
         let (id, result) = reserve(root, &prefix)?;
         let route = route.replace(&mark, &format!("chat /profiler mark farm_{id}"));
-        meta["capture"] = Value::String(id);
-        meta["sha256"]["route.json"] =
-            Value::String(format!("{:x}", Sha256::digest(route.as_bytes())));
-        fs::write(result.join("route.json"), route)?;
-        fs::write(result.join("bench.json"), serde_json::to_vec_pretty(&meta)?)?;
+        let route_hash = Sha256::digest(route.as_bytes());
+        meta["capture"] = Value::String(id.clone());
+        meta["sha256"]["route.json"] = Value::String(format!("{route_hash:x}"));
+        let manifest = serde_json::to_vec_pretty(&meta)?;
+        File::create_new(result.join("route.json"))?.write_all(route.as_bytes())?;
+        File::create_new(result.join("bench.json"))?.write_all(&manifest)?;
+        let frame = frame.map(|(variant, probes)| FrameLaunch {
+            capture: id,
+            variant,
+            smoke,
+            probes,
+            manifest_sha256: Sha256::digest(&manifest).into(),
+            route_sha256: route_hash.into(),
+            result: result.clone(),
+        });
         Ok(Self {
             game,
             result,
+            frame,
             regions: Mutex::new(seed),
         })
     }
@@ -259,8 +287,21 @@ impl Session {
 }
 
 pub fn begin(root: &Path, world: &Path) -> io::Result<&'static Session> {
+    start(root, world, root, false)
+}
+
+pub fn begin_smoke(root: &Path, boot: &Path) -> io::Result<&'static Session> {
+    check(root != boot, "expected separate smoke data")?;
+    start(root, &root.join("world.hzb"), boot, true)
+}
+
+pub fn frame_launch() -> Option<&'static FrameLaunch> {
+    ACTIVE.get()?.frame.as_ref()
+}
+
+fn start(root: &Path, world: &Path, boot: &Path, smoke: bool) -> io::Result<&'static Session> {
     check(ACTIVE.get().is_none(), "Atlas launch already initialized")?;
-    let session = Session::prepare(root, world)?;
+    let session = Session::prepare(root, world, boot, smoke)?;
     ACTIVE
         .set(session)
         .map_err(|_| io::Error::other("duplicate Atlas launch"))?;
