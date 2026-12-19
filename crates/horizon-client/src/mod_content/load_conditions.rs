@@ -558,7 +558,12 @@ pub fn resource_root_with_conditions(
     }
     let mut stamp = stamp(base, jar_store, mods, inventory)?;
     // Code-only roots never read the conditions, so they keep one root per stamp.
-    if has_content && conditions.has_registered() {
+    // Not on the Switch: a root there is a physical copy of the whole prepared
+    // folder (libnx has no links), and 18 minutes of SD-card copies is far more
+    // than a stale root is worth. A Switch mod set that changes its condition
+    // handlers' config between launches gets the root it built first; deleting
+    // `.horizon-cache/mod-content` rebuilds it.
+    if has_content && conditions.has_registered() && !cfg!(target_os = "horizon") {
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         stamp.hash(&mut hash);

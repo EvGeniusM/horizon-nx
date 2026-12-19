@@ -2776,6 +2776,10 @@ impl Overlay<'_> {
             fs::remove_dir_all(out)?;
         }
         fs::create_dir_all(out)?;
+        // The Switch copy progress counts one overlay's files, not the
+        // process's (`link`'s static counter).
+        #[cfg(target_os = "horizon")]
+        COPY_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
         let overlay = Overlay {
             base,
             out,
@@ -2850,6 +2854,10 @@ fn out_path(overlay: &Overlay<'_>, rel: &str) -> PathBuf {
 fn link(target: &Path, at: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, at)
 }
+/// The files the current overlay has copied, for the Switch's progress log
+/// (reset per [`Overlay::new`]; only `link`'s horizon branch uses it).
+#[cfg(target_os = "horizon")]
+static COPY_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(any(not(unix), target_os = "horizon"))]
 fn link(target: &Path, at: &Path) -> std::io::Result<()> {
     if target.is_dir() {
@@ -2868,8 +2876,22 @@ fn link(target: &Path, at: &Path) -> std::io::Result<()> {
         return link_file(target, at, |target, at| fs::hard_link(target, at));
         // libnx does not expose hard links or symlinks. Only enabled content mods
         // build a staged root; a plain game continues to use the original resources.
+        // The copy is the Switch's whole mod-content build cost: 23,069 files and
+        // 226 MB to the SD card, measured at 18 min on a console (Ryubing: 5 min).
+        // It says so as it goes: a start that looks frozen in the wordmark for
+        // that long reads as a hang, and a second start with the same mod set
+        // skips it entirely (the stamp names this root: 2 s to the title).
         #[cfg(target_os = "horizon")]
-        return fs::copy(target, at).map(|_| ());
+        {
+            let n = COPY_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n % 4096 == 4095 {
+                log::info!(
+                    "Horizon: mod content root: {} files copied so far",
+                    n + 1
+                );
+            }
+            return fs::copy(target, at).map(|_| ());
+        }
     }
 }
 /// A file of the overlay where symlinks need a privilege: a hard link to the base's file, which costs a name where
