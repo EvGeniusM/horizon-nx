@@ -558,12 +558,7 @@ pub fn resource_root_with_conditions(
     }
     let mut stamp = stamp(base, jar_store, mods, inventory)?;
     // Code-only roots never read the conditions, so they keep one root per stamp.
-    // Not on the Switch: a root there is a physical copy of the whole prepared
-    // folder (libnx has no links), and 18 minutes of SD-card copies is far more
-    // than a stale root is worth. A Switch mod set that changes its condition
-    // handlers' config between launches gets the root it built first; deleting
-    // `.horizon-cache/mod-content` rebuilds it.
-    if has_content && conditions.has_registered() && !cfg!(target_os = "horizon") {
+    if has_content && conditions.has_registered() {
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         stamp.hash(&mut hash);
@@ -598,6 +593,18 @@ pub fn resource_root_with_conditions(
         return Ok(out);
     }
     if has_content {
+        // The Switch copy of the prepared folder is minutes of SD-card writes with
+        // nothing else on screen but the wordmark, which reads as a hang. Say what
+        // it is doing, and when: a new build happens on a first launch with content
+        // mods and again whenever the stamp's inputs change (a new NRO: the build id
+        // is part of it, or changed mod files).
+        if cfg!(target_os = "horizon") {
+            log::info!(
+                "Horizon: mod content root {}: building: copies the prepared files to the SD card, \
+                 several minutes, once per mod set and NRO version",
+                out.file_name().unwrap_or_default().to_string_lossy()
+            );
+        }
         for warning in build_with_conditions(base, jar_store, mods, &out, inventory, conditions)? {
             log::warn!("Horizon: {warning}");
         }
