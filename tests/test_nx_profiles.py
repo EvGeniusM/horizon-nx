@@ -1,6 +1,8 @@
 """Exercise the local profile CLI against synthetic files only."""
 
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -8,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 if sys.platform != 'linux':
     raise unittest.SkipTest('NX profiles require Linux directory descriptors')
@@ -16,12 +19,96 @@ TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
 try:
     import atlas_bench
+    import nx_profiles
+    from test_atlas_bench import ControlFixture
 finally:
     sys.path.pop(0)
 
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+class FrameProfiles(ControlFixture, unittest.TestCase):
+    def reject(self, *args):
+        with patch.object(sys, "argv", ["nx_profiles.py", *args]), redirect_stdout(io.StringIO()), \
+                redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            nx_profiles.main()
+        self.assertEqual(error.exception.code, 2)
+        self.assertFalse((self.root / args[-1]).exists())
+
+    def test_v3_rechecks_package_after_hash_replacement(self):
+        os.environ["HORIZON_BENCH_ROOT"] = str(self.root)
+        nro = self.frame_binary()
+        for variant in "BC":
+            source = self.root / variant
+            atlas_bench.stage(source, nro, self.frame_member(), self.city, variant, True, runtime=self.runtime,
+                              scenario="farm-idle-v1", mode="performance")
+            run = self.root / ("run" + variant)
+            nx_profiles.new(source, run)
+            nx_profiles.archive(run, run / "boot", reusable=True)
+            profile = run / atlas_bench.FOLDER
+            replacement = b"" if variant == "B" else self.frame_member(malformed=True).read_bytes()
+            for folder in (source, profile):
+                member = next((folder / "bench/horizon-mods").glob("world_atlas-*.hmod"))
+                member.write_bytes(replacement)
+                meta = json.loads((folder / "bench.json").read_text())
+                meta["sha256"][str(member.relative_to(folder))] = sha(replacement)
+                (folder / "bench.json").write_bytes(nx_profiles.encode(meta))
+            (run / "bench.json").write_bytes((profile / "bench.json").read_bytes())
+            (run / "manifest.json").write_bytes(nx_profiles.encode(nx_profiles.inventory(profile)))
+            with self.subTest(variant=variant, action="new"):
+                self.reject("new", source.name, "new" + variant)
+            with self.subTest(variant=variant, action="reusable"):
+                self.reject("reusable", run.name, "out" + variant)
+
+    def test_v3_rejects_repeated_id_before_creating_run(self):
+        os.environ["HORIZON_BENCH_ROOT"] = str(self.root)
+        source = self.root / "template"
+        atlas_bench.stage(source, self.frame_binary(), None, self.city, "A", True, runtime=self.runtime,
+                          scenario="farm-idle-v1", mode="performance")
+        capture = json.loads((source / "bench.json").read_text())["capture"]
+        with patch.object(atlas_bench, "capture_id", return_value=capture):
+            self.reject("new", source.name, "run")
+
+    def test_v3_reusable_only(self):
+        nro = self.frame_binary()
+        template = self.root / atlas_bench.FOLDER
+        for smoke in (False, True):
+            with self.subTest(smoke=smoke):
+                source = self.root / str(smoke) / template.name
+                atlas_bench.stage(source, nro, None, self.city, "A", smoke, runtime=self.runtime,
+                                  scenario="farm-idle-v1", mode="performance")
+                before = nx_profiles.inventory(source)
+                run = source.parent / "run"
+                nx_profiles.new(source, run)
+                profile = run / template.name
+                self.assertEqual(nx_profiles.check(run / "manifest.json", profile)[0], 0)
+                nx_profiles.archive(run, run / "seed.hzb")
+                nx_profiles.archive(run, run / "boot", reusable=True)
+                self.assertTrue((run / "boot/profile.hzb").is_file())
+                self.assertEqual(nx_profiles.inventory(source), before)
+                old = json.loads((source / "bench.json").read_text())
+                new = json.loads((run / "bench.json").read_text())
+                self.assertNotEqual(old["capture"], new["capture"])
+                self.assertNotEqual(old["sha256"]["route.json"], new["sha256"]["route.json"])
+                route = (source / "route.json").read_text()
+                self.assertEqual(route.count(old["capture"]), 1)
+                self.assertEqual(route.replace(old["capture"], new["capture"]), (run / "route.json").read_text())
+                self.assertEqual(old["world_sha256"], new["world_sha256"])
+                other = source.parent / "v2"
+                atlas_bench.stage(other / template.name, nro, None, self.city, "A", False,
+                                  runtime=self.runtime, farm="dense")
+                legacy = source.parent / "legacy"
+                nx_profiles.new(other / template.name, legacy)
+                for current, previous in ((run, legacy), (legacy, run)):
+                    with self.assertRaisesRegex(ValueError, "v3"):
+                        nx_profiles.archive(current, run / "request.hzb", previous)
+                for change in (dict(route_version=2), dict(capture="dense_A_short"), dict(mode="frames"),
+                               dict(smoke=1), dict(probes=True), dict(variant="B")):
+                    (source / "bench.json").write_text(json.dumps(old | change))
+                    with self.assertRaises(ValueError):
+                        nx_profiles.new(source, run / "bad")
 
 
 class Profiles(unittest.TestCase):

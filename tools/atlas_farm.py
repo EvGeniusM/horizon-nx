@@ -27,7 +27,8 @@ def build_info(build, variant, revision, original):
             or not all(isinstance(s, str) and re.fullmatch("[0-9a-f]{64}", s)
                        for s in [original, *build["inputs"].values()])):
         raise ValueError(f"{variant} requires a matching build.json")
-    return {key: build[key] for key in ("features", "revision", "sha256", "inputs", "capture_log") if key in build}
+    keys = ("features", "revision", "sha256", "inputs", "capture_log", "frame_route_version")
+    return {key: build[key] for key in keys if key in build}
 
 
 def camera(steps, ticks, *, city):
@@ -43,6 +44,32 @@ def camera(steps, ticks, *, city):
         steps.setdefault(str(tick), []).append(f"look {yaw:.3f} {pitch:.3f}")
 
 
+PLATFORM = (
+    "chat /tp @s 1456.5 205 1068.5 180 45",
+    "chat /gamerule minecraft:max_entity_cramming 0",
+    "chat /fill 1444 199 1056 1468 199 1080 minecraft:glass",
+    "chat /fill 1455 200 1067 1457 201 1069 minecraft:glass",
+    "chat /fill 1456 200 1068 1456 201 1068 minecraft:air")
+
+
+def summons(density):
+    for i in range(100):
+        x, _, z = POSITION
+        if density == "sparse":
+            x += 2 * (i % 10 - 5)
+            z += 2 * (i // 10 - 5)
+        yield (
+            f"chat /summon minecraft:cow {x} 200 {z} "
+            "{NoAI:1b,PersistenceRequired:1b,Invulnerable:1b,Silent:1b}")
+
+
+def idle_route(capture: str, smoke: bool) -> dict:
+    """Each action waits for server acknowledgement before advancing."""
+    actions = ["chat /gamemode spectator", *PLATFORM, *summons("dense"), f"chat /profiler mark farm_{capture}"]
+    return {"name": "atlas-farm-dense-v3" + ("-smoke" if smoke else ""), "ticks": len(actions) - 1,
+            "steps": {str(i): [action] for i, action in enumerate(actions)}}
+
+
 def schedule(scene, steps, density, version):
     """Raise the platform above the city's radar volume. Constrain the centre cow
     in both layouts so that the same geometry also holds a crowded cell."""
@@ -55,20 +82,10 @@ def schedule(scene, steps, density, version):
     scene("city", 8, 8 if version >= 2 else 4, "chat /tp @s 1456.5 107 1069.5 180 10")
     if version >= 2:
         camera(steps, scene("city_look", 12, 4), city=True)
-    scene("platform", 4, 3, "chat /tp @s 1456.5 205 1068.5 180 45",
-          "chat /gamerule minecraft:max_entity_cramming 0",
-          "chat /fill 1444 199 1056 1468 199 1080 minecraft:glass",
-          "chat /fill 1455 200 1067 1457 201 1069 minecraft:glass",
-          "chat /fill 1456 200 1068 1456 201 1068 minecraft:air")
+    scene("platform", 4, 3, *PLATFORM)
     start = scene("stock", 6, 6).start
-    for i in range(100):
-        x, _, z = POSITION
-        if density == "sparse":
-            x += 2 * (i % 10 - 5)
-            z += 2 * (i // 10 - 5)
-        steps[str(start + i + 1)] = [
-            f"chat /summon minecraft:cow {x} 200 {z} "
-            "{NoAI:1b,PersistenceRequired:1b,Invulnerable:1b,Silent:1b}"]
+    for i, action in enumerate(summons(density)):
+        steps[str(start + i + 1)] = [action]
     scene("warmup", 15, 5)
     # Leave margin for the frame between two scene markers at 20 client ticks/s.
     scene("farm", 62, 6)
@@ -184,6 +201,8 @@ def compare_three(series, variants, member, version):
 
 def compare(runs, before=None, after=None, *, single=None, controls=False):
     """Match three repetitions of one build, three controls, or two Atlas builds."""
+    if any(run.get("route_version") == 3 for run in runs):
+        raise ValueError("compare does not support frame route v3")
     if single or controls:
         if before or after or (single and controls):
             raise ValueError("choose a single comparison mode")

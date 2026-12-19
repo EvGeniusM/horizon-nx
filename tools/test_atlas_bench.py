@@ -1,4 +1,6 @@
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+import zipfile
 import gzip
 import io
 import json
@@ -140,7 +142,7 @@ class AtlasBenchTest(unittest.TestCase):
         self.assertEqual(bench.paired_delta([20, 20, 20], [18, 17, 16]), -3)
 
 
-class ControlProfileTest(unittest.TestCase):
+class ControlFixture:
     def setUp(self):
         self.enterContext(patch.dict(os.environ))
         os.environ.pop("HORIZON_BENCH_ROOT", None)
@@ -184,6 +186,103 @@ class ControlProfileTest(unittest.TestCase):
                          features=["switch-mods"] if version.endswith("M") else [])
             (folder / "build.json").write_text(json.dumps(build))
         return nro
+
+    def frame_binary(self):
+        mods = bench.ryujinx.MODS.copy()
+        for name in bench.atlas_farm.common_mods():
+            (self.root / name).touch()
+            mods[name] = bench.digest(self.root / name)
+        self.enterContext(patch.object(bench.ryujinx, "MODS", mods))
+        nro = self.binary("0.3.6M")
+        path = nro.parent / "build.json"
+        build = json.loads(path.read_text())
+        path.write_text(json.dumps(dict(build, frame_route_version=3, capture_log=True)))
+        return nro
+
+    def frame_member(self, *, malformed=False):
+        member = self.root / "probe.hmod"
+        wasm = b"atlasbench"
+        with zipfile.ZipFile(member, "w") as z:
+            z.writestr("mod.wasm", wasm)
+            info = 'wasm="invalid"' if malformed else f'[wasm]\nsha512="{hashlib.sha512(wasm).hexdigest()}"'
+            z.writestr("horizon-mod.toml", f'id="world_atlas"\n{info}')
+        return member
+
+
+class ControlProfileTest(ControlFixture, unittest.TestCase):
+    def stage_idle(self, *args):
+        with redirect_stderr(io.StringIO()) as errors:
+            try:
+                self.cli(*args)
+            except SystemExit:
+                self.fail(errors.getvalue())
+
+    def test_idle_route_round_trip(self):
+        capture = "dense_A_" + "0" * 32
+        digests = {}
+        for v in (1, 2):
+            route = bench.route(False, False, farm="dense", capture=capture, route_version=v)
+            digests[v] = hashlib.sha256(json.dumps(route, indent=2).encode()).hexdigest()
+        self.assertEqual(digests[1], "2aed4333ab286177551269a51a8786c1669f908b514c92d9353fc2c7af53e714")
+        self.assertEqual(digests[2], "992e697ffdd92a24a9fef780a4c41fdff1d0c6aadb2deddfa39aac551dd4146c")
+        folder = self.root / bench.FOLDER
+        self.stage_idle("stage", folder, self.frame_binary(), self.city, "--variant", "A", "--runtime", self.runtime,
+                 "--scenario", "farm-idle-v1", "--mode", "performance")
+        meta = json.loads((folder / "bench.json").read_text())
+        route_bytes = (folder / "route.json").read_bytes()
+        route = json.loads(route_bytes)
+        self.assertEqual((meta["route_version"], meta["scenario"], meta["mode"]), (3, "farm-idle-v1", "performance"))
+        self.assertEqual(meta["probes"], 0)
+        self.assertEqual(route["steps"]["106"], [f"chat /profiler mark farm_{meta['capture']}"])
+        self.assertEqual(json.dumps(bench.route_for_manifest(meta), indent=2).encode(), route_bytes)
+        self.assertNotIn("HORIZON_NX_FRAME_SMOKE", (folder / "env.txt").read_text())
+        bench.validate_manifest(meta)
+        for path in ("bench/options.txt", "env.txt", "args.txt"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                bench.validate_manifest(meta | {"sha256": meta["sha256"] | {path: "0" * 64}})
+
+        for flags in ([], ["--farm", "dense"]):
+            with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
+                self.cli("report", self.runtime, "--log", self.log, "--variant", "A",
+                         "--bench", folder / "bench.json", *flags)
+            self.assertIn("v3", errors.getvalue())
+
+    def test_idle_probes_require_an_instrumented_package(self):
+        nro = self.frame_binary()
+        member = self.frame_member()
+        for variant in "BC":
+            folder = self.root / variant
+            self.stage_idle("stage", folder, nro, member, self.city, "--variant", variant, "--runtime", self.runtime,
+                     "--smoke", "--scenario", "farm-idle-v1", "--mode", "performance")
+            meta = json.loads((folder / "bench.json").read_text())
+            self.assertEqual(meta["probes"], 1)
+            self.assertEqual(bench.validate_manifest(meta)["member"], bench.digest(member))
+            self.assertIn("HORIZON_NX_FRAME_SMOKE=1", (folder / "env.txt").read_text())
+            meta["probes"] = 0
+            with self.assertRaises(ValueError):
+                bench.validate_manifest(meta)
+
+    def test_invalid_idle_inputs_leave_no_directory(self):
+        nro = self.frame_binary()
+        folder = self.root / bench.FOLDER
+        pair = ["--scenario", "farm-idle-v1", "--mode", "performance"]
+
+        def reject(variant, flags, *member):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                self.cli("stage", folder, nro, *member, self.city, "--runtime", self.runtime,
+                         "--variant", variant, *flags)
+            self.assertEqual(error.exception.code, 2)
+            self.assertFalse(folder.exists())
+
+        for flags in (pair[:2], pair[2:], pair + ["--farm", "sparse"], pair[:-1] + ["frames"]):
+            reject("A", flags)
+        for variant in ("BASE", "M0", "B"):
+            reject(variant, pair)
+        reject("C", pair, self.runtime)
+        reject("C", pair, self.frame_member(malformed=True))
+        reject("A", pair, self.runtime)
+        self.binary("0.3.6M")
+        reject("A", pair)
 
     def test_profiles_cannot_be_staged_in_the_checkout_or_through_a_link_to_it(self):
         repo = self.root / "game"

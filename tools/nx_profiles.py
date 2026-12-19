@@ -132,12 +132,10 @@ def check(manifest, copy, source=None):
 
 
 def scenario(meta):
-    return encode(atlas_bench.route(meta["smoke"], meta["variant"] in atlas_farm.ATLAS,
-                                    farm=meta.get("farm"), capture=meta.get("capture"),
-                                    route_version=meta.get("route_version", 1)))
+    return encode(atlas_bench.route_for_manifest(meta))
 
 
-def verified_inputs(source, files):
+def verified_inputs(source, files, *, profile=None):
     """Match staged inputs or the archived bench and route against a profile inventory."""
     with local_file(source / "bench.json") as stream:
         data = stream.read()
@@ -155,6 +153,12 @@ def verified_inputs(source, files):
     if variant not in VARIANTS or not isinstance(meta["smoke"], bool):
         raise ValueError("Invalid staged variant or smoke flag")
 
+    if meta.get("route_version") == 3:
+        farm_capture(meta)
+        if variant in atlas_farm.ATLAS:
+            path = (profile or source) / "bench/horizon-mods" / atlas_bench.atlas_filename()
+            with local_file(path) as member:
+                atlas_bench.check_member(member)
     route = scenario(meta)
     with local_file(source / "route.json") as stream:
         if stream.read(len(route) + 1) != route or hashlib.sha256(route).hexdigest() != actual["route.json"]:
@@ -173,7 +177,10 @@ def new(template, run):
     meta, route = verified_inputs(template, files)
     variant, farm = meta["variant"], meta.get("farm")
     if farm:
-        meta["capture"] = atlas_bench.capture_id(farm, variant)
+        capture = atlas_bench.capture_id(farm, variant)
+        if meta.get("route_version") == 3 and capture == meta["capture"]:
+            raise ValueError("Frame route v3 requires a fresh capture identifier")
+        meta["capture"] = capture
         route = scenario(meta)
         meta["sha256"]["route.json"] = hashlib.sha256(route).hexdigest()
 
@@ -192,6 +199,10 @@ def new(template, run):
 
 
 def farm_capture(meta):
+    if meta.get("route_version") == 3:
+        return atlas_bench.validate_manifest(meta)["capture"]
+    if {"scenario", "mode", "probes"}.intersection(meta):
+        raise ValueError("Frame fields require route v3")
     farm, variant, capture = meta["farm"], meta["variant"], meta["capture"]
     if (farm not in ("dense", "sparse") or variant not in VARIANTS
             or meta.get("smoke") is not False or meta.get("route_version") != 2):
@@ -241,7 +252,7 @@ def archive(run, output, previous=None, *, reusable=False):
     if actual != expected:
         raise ValueError("Profile differs from its original manifest.json")
     files, dirs = actual["files"], actual["dirs"]
-    meta, _ = verified_inputs(run, files)
+    meta, _ = verified_inputs(run, files, profile=profile)
     capture = farm_capture(meta)
     verify_switch_paths(files, dirs)
 
@@ -249,6 +260,8 @@ def archive(run, output, previous=None, *, reusable=False):
     if previous is not None:
         with local_file(previous / "bench.json") as stream:
             old = json.load(stream)
+        if 3 in (meta.get("route_version"), old.get("route_version")):
+            raise ValueError("Frame route v3 requires a reusable profile")
         prior = farm_capture(old)
         if prior == capture or old["world_sha256"] != meta["world_sha256"]:
             raise ValueError("Expected a different previous capture of the same world")

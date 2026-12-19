@@ -6,6 +6,24 @@ import atlas_bench as bench
 
 
 class FarmRouteTest(unittest.TestCase):
+    def test_idle_actions_are_server_paced(self):
+        capture = "dense_A_" + "0" * 32
+        route = bench.atlas_farm.idle_route(capture, True)
+        self.assertEqual((route["name"], route["ticks"]), ("atlas-farm-dense-v3-smoke", 106))
+        steps = route["steps"]
+        self.assertEqual(list(steps), list(map(str, range(107))))
+        self.assertEqual(steps["0"], ["chat /gamemode spectator"])
+        self.assertEqual(steps["1"], ["chat /tp @s 1456.5 205 1068.5 180 45"])
+        self.assertEqual(steps["2"], ["chat /gamerule minecraft:max_entity_cramming 0"])
+        for i in range(3, 6):
+            [action] = steps[str(i)]
+            self.assertTrue(action.startswith("chat /fill "))
+        for i in range(6, 106):
+            self.assertEqual(steps[str(i)], ["chat /summon minecraft:cow 1456.5 200 1068.5 "
+                                             "{NoAI:1b,PersistenceRequired:1b,Invulnerable:1b,Silent:1b}"])
+        with self.assertRaisesRegex(ValueError, "v3"):
+            bench.atlas_farm.compare([{"route_version": 3}], controls=True)
+
     def test_isolated_farms_have_the_same_workload_and_separate_cells(self):
         for density, count in (("dense", 1), ("sparse", 100)):
             steps = bench.route(farm=density)["steps"]

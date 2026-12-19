@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import shutil
 import struct
@@ -125,48 +126,45 @@ def profile_folder(folder):
     return folder
 
 
-def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None):
-    """Never merge a save or replace a user's game, even on a retry."""
-    folder = profile_folder(folder)
-    game = folder / "bench"
-    game.mkdir(parents=True, exist_ok=False)
-    (folder / "perf").mkdir(exist_ok=False)
-    if not smoke and folder.name != FOLDER:
-        raise ValueError(f"SD folder must be {FOLDER}")
-    if not (city / "level.dat").is_file() or not (city / "dimensions").is_dir():
-        raise ValueError("Expected pristine Spruce City with dimensions")
-    if runtime is None:
-        raise ValueError("The Switch WASM runtime is required")
-    ryujinx.check(runtime, RUNTIME_SHA256)
-    shutil.copyfile(runtime, game / "horizon-wasm-std.wasm")
-    packages = {} if variant in atlas_farm.EMPTY else atlas_farm.common_mods()
-    original, release = ryujinx.verify(nro, ryujinx.PACKAGES, version=release_version(variant), mods=packages)
-    passport = nro.parent / "build.json"
-    build = atlas_farm.build_info(json.loads(passport.read_text()) if passport.is_file() else None,
-                                  variant, release["revision"], original)
-    mods = game / "horizon-mods"
-    mods.mkdir()
-    for name in packages:
-        shutil.copyfile(ryujinx.PACKAGES / name, mods / name)
-    if variant in atlas_farm.ATLAS:
-        if member is None:
-            raise ValueError(f"{variant} requires an instrumented World Atlas package")
+def route_for_manifest(meta: dict) -> dict:
+    variant, smoke = meta["variant"], meta["smoke"]
+    farm, capture = meta.get("farm"), meta.get("capture")
+    version = meta.get("route_version", 1)
+    if version == 3:
+        build = meta.get("build") or {}
+        if (type(version) is not int or farm != "dense" or variant not in ("A", *atlas_farm.ATLAS)
+                or meta.get("scenario") != "farm-idle-v1" or meta.get("mode") != "performance"
+                or type(smoke) is not bool or type(meta.get("probes")) is not int
+                or meta["probes"] != int(variant in atlas_farm.ATLAS)
+                or not isinstance(capture, str) or not re.fullmatch(f"dense_{variant}_[0-9a-f]{{32}}", capture)):
+            raise ValueError("Invalid farm-idle-v1 profile")
+        if (not isinstance(build, dict) or type(build.get("frame_route_version")) is not int
+                or build["frame_route_version"] != 3 or build.get("capture_log") is not True):
+            raise ValueError("Frame route v3 requires a matching build.json with capture logging")
+        return atlas_farm.idle_route(capture, smoke)
+    if {"scenario", "mode", "probes"}.intersection(meta):
+        raise ValueError("Frame fields require route v3")
+    return route(smoke, variant in atlas_farm.ATLAS, farm=farm, capture=capture, route_version=version)
+
+
+def atlas_filename():
+    return next(n for n in ryujinx.MODS if n.startswith("world_atlas-"))
+
+
+def check_member(member):
+    try:
         with zipfile.ZipFile(member) as z:
             manifest = tomllib.loads(z.read("horizon-mod.toml").decode())
             wasm = z.read("mod.wasm")
-            if (manifest["id"] != "world_atlas" or b"atlasbench" not in wasm or
-                    hashlib.sha512(wasm).hexdigest() != manifest["wasm"]["sha512"]):
-                raise ValueError("Expected the instrumented World Atlas package")
-        name = next(n for n in ryujinx.MODS if n.startswith("world_atlas-"))
-        shutil.copyfile(member, mods / name)
-        settings = mods / ".horizon-mod-data" / "world_atlas"
-        settings.mkdir(parents=True)
-        values = {"layer": "0", "minimap_size": "72", "show_waypoints": "true", "arrow": "true"}
-        for kind in ("hostile", "passive", "items", "players"):
-            values["radar_" + kind] = str(variant == "C").lower()
-        for key, value in values.items():
-            (settings / key).write_text(value)
-    (game / "horizon-mods.txt").write_text(mod_settings(variant))
+    except (zipfile.BadZipFile, KeyError) as error:
+        raise ValueError("Invalid World Atlas package") from error
+    info = manifest.get("wasm")
+    if (manifest.get("id") != "world_atlas" or b"atlasbench" not in wasm
+            or not isinstance(info, dict) or hashlib.sha512(wasm).hexdigest() != info.get("sha512")):
+        raise ValueError("Expected the instrumented World Atlas package")
+
+
+def launch_files(smoke, idle):
     distance = 4 if smoke else 8
     options = f"renderDistance:{distance}\nsimulationDistance:6\nmaxFps:60\nenableVsync:true\nfov:0.625\n"
     if not smoke:
@@ -175,7 +173,6 @@ def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None)
             "horizonSwitchGpuHigh:true\n"
             "horizonSwitchMemoryHigh:true\n"
         )
-    (game / "options.txt").write_text(options)
     home = "" if smoke else f"/switch/{FOLDER}"
     resources = "resources" if smoke else "sdmc:/switch/Horizon/resources"
     env = lab.game_env({
@@ -186,16 +183,79 @@ def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None)
     })
     if smoke:
         env["HORIZON_NX_SKIP_ROMFS"] = "1"
+        if idle:
+            env["HORIZON_NX_FRAME_SMOKE"] = "1"
     for key, xyz in POINTS.items():
         env[f"HORIZON_NX_TP_{key}"] = WORLD + " " + " ".join(map(str, xyz))
     args = (f"--game-dir bench --resources {resources} --name AtlasBench --world {WORLD}"
             f" --creative --render-distance {distance} --world-frames 24000 --timeout-seconds 600 --smoke-report {home}/report.json")
-    # A and B have no radar positions to identify the layout. Tie the CSV
-    # to this particular manifest, including its world, member and settings.
-    capture = capture_id(farm, variant) if farm else None
-    scenario = route(smoke, variant in atlas_farm.ATLAS, farm=farm, capture=capture)
-    files = {"args.txt": args + "\n", "client.txt": "\n", "route.json": json.dumps(scenario, indent=2),
-             "env.txt": "".join(f"{k}={v}\n" for k, v in env.items())}
+    return {"bench/options.txt": options, "args.txt": args + "\n", "client.txt": "\n",
+            "env.txt": "".join(f"{k}={v}\n" for k, v in env.items())}
+
+
+def create_profile(folder):
+    folder = profile_folder(folder)
+    game = folder / "bench"
+    game.mkdir(parents=True, exist_ok=False)
+    (folder / "perf").mkdir(exist_ok=False)
+    return folder, game
+
+
+def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None, scenario=None, mode=None):
+    """Never merge a save or replace a user's game, even on a retry."""
+    idle = scenario is not None or mode is not None
+    if idle:
+        if (scenario != "farm-idle-v1" or mode != "performance" or farm not in (None, "dense")
+                or variant not in ("A", *atlas_farm.ATLAS) or (variant == "A" and member is not None)):
+            raise ValueError("Expected farm-idle-v1 performance with dense A/B/C and Atlas only for B/C")
+        farm = "dense"
+    else:
+        folder, game = create_profile(folder)
+    if not smoke and folder.name != FOLDER:
+        raise ValueError(f"SD folder must be {FOLDER}")
+    if not (city / "level.dat").is_file() or not (city / "dimensions").is_dir():
+        raise ValueError("Expected pristine Spruce City with dimensions")
+    if runtime is None:
+        raise ValueError("The Switch WASM runtime is required")
+    ryujinx.check(runtime, RUNTIME_SHA256)
+    packages = {} if variant in atlas_farm.EMPTY else atlas_farm.common_mods()
+    original, release = ryujinx.verify(nro, ryujinx.PACKAGES, version=release_version(variant), mods=packages)
+    passport = nro.parent / "build.json"
+    build = atlas_farm.build_info(json.loads(passport.read_text()) if passport.is_file() else None,
+                                  variant, release["revision"], original)
+    if variant in atlas_farm.ATLAS:
+        if member is None:
+            raise ValueError(f"{variant} requires an instrumented World Atlas package")
+        check_member(member)
+    metadata = dict(variant=variant, release=release, original=original, smoke=smoke)
+    if build:
+        metadata["build"] = build
+    if farm:
+        metadata.update(farm=farm, capture=capture_id(farm, variant), route_version=atlas_farm.VERSION)
+    if idle:
+        metadata.update(scenario=scenario, mode=mode, route_version=3, probes=int(variant in atlas_farm.ATLAS))
+    script = route_for_manifest(metadata)
+
+    if idle:
+        folder, game = create_profile(folder)
+    shutil.copyfile(runtime, game / "horizon-wasm-std.wasm")
+    mods = game / "horizon-mods"
+    mods.mkdir()
+    for name in packages:
+        shutil.copyfile(ryujinx.PACKAGES / name, mods / name)
+    if variant in atlas_farm.ATLAS:
+        name = atlas_filename()
+        shutil.copyfile(member, mods / name)
+        settings = mods / ".horizon-mod-data" / "world_atlas"
+        settings.mkdir(parents=True)
+        values = {"layer": "0", "minimap_size": "72", "show_waypoints": "true", "arrow": "true"}
+        for kind in ("hostile", "passive", "items", "players"):
+            values["radar_" + kind] = str(variant == "C").lower()
+        for key, value in values.items():
+            (settings / key).write_text(value)
+    (game / "horizon-mods.txt").write_text(mod_settings(variant))
+    files = launch_files(smoke, idle)
+    files["route.json"] = json.dumps(script, indent=2)
     for filename, content in files.items():
         with (folder / filename).open("x") as f:
             f.write(content)
@@ -209,18 +269,14 @@ def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None)
         binary[start:start + 512] = title.ljust(512, b"\0")
     with (folder / "horizon.nro").open("xb") as f:
         f.write(binary)
-    metadata = {"variant": variant, "release": release, "original": original, "smoke": smoke,
-                "sha256": {str(p.relative_to(folder)): digest(p) for p in
-                           [folder / "horizon.nro", *mods.glob("*.hmod"), game / "options.txt", game / "horizon-mods.txt",
-                            game / "horizon-wasm-std.wasm", *mods.glob(".horizon-mod-data/world_atlas/*"),
-                            *(folder / name for name in files)]}}
-    if build:
-        metadata["build"] = build
+    inputs = [folder / "horizon.nro", *mods.glob("*.hmod"), game / "horizon-mods.txt",
+              game / "horizon-wasm-std.wasm", *mods.glob(".horizon-mod-data/world_atlas/*"),
+              *(folder / name for name in files)]
+    metadata["sha256"] = {str(p.relative_to(folder)): digest(p) for p in inputs}
     if farm:
         world = game / "saves" / WORLD
         files = [(str(p.relative_to(world)), digest(p)) for p in sorted(world.rglob("*")) if p.is_file()]
-        metadata.update(farm=farm, capture=capture, route_version=atlas_farm.VERSION,
-                        world_sha256=hashlib.sha256(json.dumps(files).encode()).hexdigest())
+        metadata["world_sha256"] = hashlib.sha256(json.dumps(files).encode()).hexdigest()
     with (folder / "bench.json").open("x") as f:
         json.dump(metadata, f, indent=2)
 
@@ -524,7 +580,8 @@ def analyse(lines, variant="B", log=None, *, warm=False, farm=None, smoke=False,
 
 def validate_manifest(meta):
     """Check all variant-specific inputs before comparing the remaining hashes."""
-    farm, variant, smoke = meta["farm"], meta["variant"], meta["smoke"]
+    scenario = route_for_manifest(meta)
+    farm, variant = meta["farm"], meta["variant"]
     release = meta["release"]
     if release["version"] != release_version(variant):
         raise ValueError("wrong release version")
@@ -534,11 +591,16 @@ def validate_manifest(meta):
     if not capture.startswith(f"{farm}_{variant}_"):
         raise ValueError("wrong capture identifier")
     route_version = meta.get("route_version", 1)
-    scenario = route(smoke, variant in atlas_farm.ATLAS, farm=farm, capture=capture, route_version=route_version)
     route_hash = hashlib.sha256(json.dumps(scenario, indent=2).encode()).hexdigest()
     if hashes.pop("route.json") != route_hash:
         raise ValueError("unexpected route")
     legacy_coords = LEGACY_COORDS in hashes
+    if route_version == 3:
+        if legacy_coords:
+            raise ValueError("Coordinates HUD is unsupported in v3")
+        for path, content in launch_files(meta["smoke"], True).items():
+            if hashes.get(path) != hashlib.sha256(content.encode()).hexdigest():
+                raise ValueError(f"Unexpected v3 launch settings in {path}")
     if legacy_coords and hashes[LEGACY_COORDS] != LEGACY_COORDS_SHA256:
         raise ValueError("unexpected Coordinates HUD package")
     enabled = mod_settings(variant, legacy_coords=legacy_coords)
@@ -547,7 +609,7 @@ def validate_manifest(meta):
         raise ValueError("wrong enabled mods")
     member = None
     if variant in atlas_farm.ATLAS:
-        name = next(n for n in ryujinx.MODS if n.startswith("world_atlas-"))
+        name = atlas_filename()
         member = hashes.pop("bench/horizon-mods/" + name)
         for key in ("hostile", "passive", "items", "players"):
             path = "bench/horizon-mods/.horizon-mod-data/world_atlas/radar_" + key
@@ -570,11 +632,10 @@ def validate_manifest(meta):
                 revision=release["revision"], capture=capture, route_version=route_version)
 
 
-def farm_report(args):
+def farm_report(args, meta):
     """Bind the capture to the staged hashes and the measured Lite clock profile."""
     if args.warm or not args.bench:
         raise ValueError("farm runs require a fresh profile and its --bench bench.json")
-    meta = json.loads(args.bench.read_text())
     smoke = meta["smoke"]
     if (meta["farm"], meta["variant"]) != (args.farm, args.variant):
         raise ValueError("wrong staged scene or variant")
@@ -606,6 +667,8 @@ def main():
     prepare.add_argument("member", type=Path, nargs="?", help="instrumented World Atlas for B and C")
     prepare.add_argument("city", type=Path)
     prepare.add_argument("--runtime", type=Path, required=True, help="Horizon/horizon-wasm-std.wasm from SD")
+    prepare.add_argument("--scenario", choices=("farm-idle-v1",))
+    prepare.add_argument("--mode", choices=("performance",))
     prepare.add_argument("--smoke", action="store_true", help="short route on an isolated emulator SD")
     report = commands.add_parser("report")
     report.add_argument("file", type=Path)
@@ -643,12 +706,15 @@ def main():
             prepare.error(f"{args.variant} requires the instrumented World Atlas package")
         try:
             stage(args.folder, args.nro, args.member, args.city, args.variant, args.smoke,
-                  runtime=args.runtime, farm=args.farm)
+                  runtime=args.runtime, farm=args.farm, scenario=args.scenario, mode=args.mode)
         except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
             prepare.error(str(exc))
     else:
+        meta = json.loads(args.bench.read_text()) if args.bench else {}
+        if meta.get("route_version") == 3:
+            report.error("report does not support frame route v3")
         if args.farm:
-            result = farm_report(args)
+            result = farm_report(args, meta)
         else:
             with args.file.open() as f:
                 result = analyse(f, args.variant, read_log(args.log), warm=args.warm)
