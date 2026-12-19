@@ -11,6 +11,7 @@ SAMPLE = ROOT / "crates/horizon-mod-runtime/tests/data/nx-frame-v1.csv"
 sys.path.insert(0, str(ROOT / "tools"))
 try:
     from nx_frames import read_trace
+    from nx_frame_timing import breakdown
 finally:
     sys.path.pop(0)
 
@@ -196,3 +197,101 @@ class Reader(unittest.TestCase):
         rows = synthetic([10], mode="performance")
         rows[1][7] = 0
         self.assert_invalid(rows, "cpu_value")
+
+
+def span(key, phase, start, end, parent="", lane="main"):
+    return ["span", lane, key, parent, phase, start, end, 0, 0, "", "", "", "", ""]
+
+
+class Timing(unittest.TestCase):
+    def test_two_frames_end_to_end(self):
+        result = breakdown(read(SAMPLE))
+        first, second = result.frames
+        self.assertEqual([f.wall_us for f in result.frames], [10, 10])
+        self.assertEqual([f.self_us[3] for f in result.frames], [1, 1])
+        self.assertEqual([f.self_us[4] for f in result.frames], [1, 2])
+        self.assertEqual([f.unattributed_us for f in result.frames], [5, 3])
+        self.assertEqual([f.server_us for f in result.frames], [10, 2])
+        self.assertEqual([f.server_starts for f in result.frames], [0, 0])
+        self.assertEqual([(g.start_us, g.end_us, g.before, g.after) for f in result.frames for g in f.gaps],
+                         [(1000, 1001, None, 10), (1004, 1008, 10, 11),
+                          (1013, 1015, 11, 13), (1019, 1020, 13, None)])
+        self.assertEqual([sum(f.phase_us.values()) for f in result.frames], [5, 7])
+        self.assertEqual(result.span_count, 6)
+        self.assertEqual(result.covered_us, 12)
+        self.assertEqual(result.wall_us, 20)
+        self.assertFalse(result.coverage_ok)
+        self.assertEqual(first.parts[3].key, ("sample_1", 0, 3))
+        self.assertTrue(first.parts[3].continues)
+        self.assertTrue(second.parts[3].continued)
+        self.assertEqual([f.parts[3].total_us for f in result.frames], [2, 3])
+        with self.assertRaises(ValueError):
+            breakdown(load(sample()[:-1]))
+
+    def test_accounting_invariants(self):
+        for start in range(6):
+            for stop in range(start + 1, 7):
+                for left in range(start, stop):
+                    for right in range(left + 1, stop + 1):
+                        for child in (4, 11, 12):
+                            spans = [span(1, 11, start, stop), span(2, child, left, right, 1)]
+                            result = breakdown(load(synthetic([3, 3], spans)))
+                            for i, f in enumerate(result.frames):
+                                # Independent oracle: charge the deepest active leaf each microsecond.
+                                ids = [2 if left <= t < right else 1 if start <= t < stop else 0
+                                       for t in range(3 * i, 3 * i + 3)]
+                                self.assertEqual(f.self_us.get(1, 0), ids.count(1))
+                                self.assertEqual(f.self_us.get(2, 0), 0 if child == 4 else ids.count(2))
+                                gaps = ids.count(0) + (ids.count(2) if child == 4 else 0)
+                                self.assertEqual(f.unattributed_us, gaps)
+                                self.assertEqual(sum(f.phase_us.values()) + gaps, 3)
+                                if child == 11:
+                                    self.assertEqual(f.phase_us.get(11, 0), 3 - gaps)
+
+    def test_server_and_gpu_do_not_fill_main_gaps(self):
+        main = [span(1, 10, 0, 2), span(2, 13, 2, 3)]
+        rows = synthetic([4, 4, 4], main + [span(3, 20, 1, 11, lane="server")])
+        rows[-2][4:6] = [9, "ok"]
+        with_server = breakdown(load(rows)).frames
+        without = breakdown(load(synthetic([4, 4, 4], main))).frames
+        self.assertEqual([f.server_us for f in with_server], [3, 4, 3])
+        self.assertEqual([f.server_starts for f in with_server], [1, 0, 0])
+        self.assertEqual([f.unattributed_us for f in with_server], [1, 4, 4])
+        self.assertEqual([(f.phase_us, f.gaps) for f in with_server], [(f.phase_us, f.gaps) for f in without])
+
+    def test_quality(self):
+        spans = [span(1, 10, 0, 2080)]
+        result = breakdown(load(synthetic([100] * 19 + [200], spans)))
+        self.assertEqual(result.p95_us, 100)
+        self.assertEqual(result.long.count, 20)
+        self.assertTrue(result.coverage_ok)
+        rows = synthetic([100] * 19 + [200, 200], spans + [span(2, 10, 2100, 2280)])
+        rows[1][7:] = [100, "clamped_jitter", 101]
+        rows[20][7:] = [200, "clamped_jitter", 201]
+        rows[21][7:] = ["", "read_error", ""]
+        result = breakdown(load(rows))
+        self.assertEqual(result.p95_us, 200)
+        self.assertEqual((result.covered_us, result.wall_us), (2260, 2300))
+        self.assertTrue(result.all_frames.coverage_ok)
+        self.assertEqual(result.long.coverage, 0.9)
+        self.assertFalse(result.coverage_ok)
+        self.assertEqual((result.all_frames.cpu_valid, result.all_frames.clamped_jitter), (20, 2))
+        self.assertEqual((result.long.cpu_valid, result.long.clamped_jitter), (1, 1))
+        self.assertEqual(result.long.missing_cpu, [20])
+        self.assertFalse(result.long.cpu_complete)
+        self.assertEqual([f.id for f in result.frames if f.coverage_warning], [19, 20])
+        exact = breakdown(load(synthetic([20], [span(1, 10, 0, 19)])))
+        self.assertTrue(exact.coverage_ok)
+        self.assertFalse(exact.frames[0].coverage_warning)
+
+    def test_undefined_coverage(self):
+        light = breakdown(load(synthetic([10], mode="performance")))
+        self.assertIsNone(light.covered_us)
+        self.assertIsNone(light.frames[0].self_us)
+        self.assertIsNone(light.frames[0].gaps)
+        self.assertIsNone(light.long.cpu_valid)
+        self.assertIsNone(light.coverage_ok)
+        empty = breakdown(load(synthetic([0, 0])))
+        self.assertIsNone(empty.all_frames.coverage)
+        self.assertIsNone(empty.coverage_ok)
+        self.assertEqual(empty.wall_us, 0)
