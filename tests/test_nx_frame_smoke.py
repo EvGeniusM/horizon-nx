@@ -27,9 +27,10 @@ finally:
     sys.path.pop(0)
 
 
-def emit(run, folder, digit):
+def emit(run, folder, digit, fault=None):
     meta = json.loads((run / "bench.json").read_bytes())
-    capture = meta["capture"] = "dense_A_" + digit * 32
+    variant = meta["variant"]
+    capture = meta["capture"] = f"dense_{variant}_" + digit * 32
     result = folder / "results" / capture
     (result / "logs").mkdir(parents=True)
     (result / "logs/latest.log").write_text(f"Horizon: Atlas Bench capture {capture}\n")
@@ -43,12 +44,33 @@ def emit(run, folder, digit):
     checks = [(890000, "server"), (900000, "client"), (6000010, "client"),
               (12270000, "client"), (12280000, "server")]
     (result / "frames-v1.csv").write_text(
-        f"run,nx-frame-v1,{capture},performance,farm-idle-v1,A,6020000,6230000,0,"
+        f"run,nx-frame-v1,{capture},performance,farm-idle-v1,{variant},6020000,6230000,{meta['probes']},"
         f"disabled,,,disabled,4096,0,0,0,5,{bench.digest(manifest)}\n"
         "frame,0,6020000,12250000,drawn,0,0,,disabled,\n"
         + "".join(f"check,ready,{t},1456.5,205,1068.5,-180,45,0,100,100,0,{side},,,ok\n"
                   for t, side in checks)
         + f"end,{capture},12250000,1,0,0,5,0,0,0,0,0,1,0,0,0,5,complete\n")
+    if "frame_requirements" in meta:
+        req = meta["frame_requirements"]
+        enabled = variant == "B"
+        hooks = {key: dict(calls=int(enabled), replies=int(enabled)) for key in ("tick", "frame", "hud")}
+        if fault == "hooks":
+            del hooks["hud"]
+        record = dict(schema=1, capture="other" if fault == "host" else capture,
+                      manifest_sha256=bench.digest(manifest), variant=variant, mode="performance",
+                      components=req["components"], runtime_sha256=req["runtime_sha256"],
+                      render_path="wgpu", backend="deko3d", input="neutral", camera="first_person",
+                      cpu="disabled", gpu="disabled", gpu_coverage="unmeasured", failure=None,
+                      offline=dict(single_player=True, updates_blocked=True, services_blocked=True),
+                      start_us=6020000, end_us=12250000, activation_us=0 if enabled else None,
+                      ready_us=800000 if enabled else None, hooks=hooks, atlas=None)
+        if enabled:
+            record["atlas"] = dict(auto=True, radar_mask=0, radar_calls=0, queries=0,
+                                   min_entities=None, min_blips=0, max_blips=0, visible_peak=0)
+        (result / "logs/frame-host-v1.jsonl").write_text(json.dumps(record) + "\n")
+    if fault == "window":
+        trace = result / "frames-v1.csv"
+        trace.write_text(trace.read_text().rsplit("end,", 1)[0])
     return result
 
 
@@ -194,7 +216,7 @@ class FrameSmoke(ControlFixture, unittest.TestCase):
                     profile = Path(tempfile.mkdtemp(dir=self.root))
                     (profile / "sdcard").mkdir(parents=True)
                     (profile / "Config.json").write_text(json.dumps(ryujinx.OFFLINE))
-                    prepared = (profile, run / "bench.json", {}, {})
+                    prepared = (profile, run / "bench.json", {}, {}, False)
                     with patch.object(nx_frame_smoke, "prepare", return_value=prepared), redirect_stdout(io.StringIO()):
                         self.assertNotEqual(nx_frame_smoke.main(), 0)
                     self.assertEqual(calls, ["cold"] if phase == "cold" else ["cold", "repeat"])
@@ -207,12 +229,22 @@ class FrameSmoke(ControlFixture, unittest.TestCase):
                         self.assertIn("Config.json", str(record["offline_errors"]))
 
     def test_same_inputs_two_processes(self):
-        nro = self.frame_binary()
+        self.exercise_pair("A", False)
+
+    def test_verified_pair_a(self):
+        self.exercise_pair("A", True)
+
+    def test_verified_pair_b(self):
+        self.exercise_pair("B", True)
+
+    def exercise_pair(self, variant, verified):
+        nro = self.frame_binary(evidence=verified)
         root = self.root / "bench"
         root.mkdir()
         os.environ["HORIZON_BENCH_ROOT"] = str(root)
         source, run = Path("source"), root / "run"
-        bench.stage(source, nro, None, self.city, "A", True, runtime=self.runtime,
+        member = self.frame_member(evidence=True) if variant == "B" else None
+        bench.stage(source, nro, member, self.city, variant, True, runtime=self.runtime,
                     scenario="farm-idle-v1", mode="performance")
         nx_profiles.new(root / source, run)
         private = self.root / "HorizonNX"
@@ -226,7 +258,8 @@ class FrameSmoke(ControlFixture, unittest.TestCase):
         before = nx_profiles.inventory(template)
         exe = self.root / "fake.exe"
         exe.touch()
-        argv = ["smoke", "run", "--nro", str(nro), "--resources", str(self.city), "--exe", str(exe)]
+        nro_arg = os.path.relpath(nro) if verified and variant == "A" else str(nro)
+        argv = ["smoke", "run", "--nro", nro_arg, "--resources", str(self.city), "--exe", str(exe)]
         self.enterContext(patch.object(ryujinx, "profile_root", return_value=private, create=True))
         self.enterContext(patch.object(ryujinx, "windows", str))
         self.enterContext(patch.object(sys, "argv", argv))
@@ -265,7 +298,9 @@ class FrameSmoke(ControlFixture, unittest.TestCase):
                 self.assertEqual({p.name for p in folder.iterdir()}, {"profile.hzb", "world.hzb"})
                 (folder / "play").mkdir()
                 (folder / "play/used").touch()
-                emit(run, folder, "1")
+                emit(run, folder, "1", fault if fail_first else None)
+                if fail_first and fault == "./env.txt":
+                    (sd / fault).write_text("changed")
                 if fault == "reset":
                     config.write_text(json.dumps(dict(flags, check_updates_on_start=True)))
                 if fault == "invalid":
@@ -282,13 +317,13 @@ class FrameSmoke(ControlFixture, unittest.TestCase):
                     (sd / "env.txt").write_text("changed")
                     raise subprocess.TimeoutExpired(command, timeout)
                 if fault != "missing":
-                    result = emit(run, folder, "2")
+                    result = emit(run, folder, "2", fault)
                     if fault == "id":
                         result.rename(result.with_name("wrong"))
                     if fault == "extra":
                         (result.parent / "extra").mkdir()
                     if fault == "first":
-                        (result.parent / ("dense_A_" + "1" * 32) / "extra").touch()
+                        (result.parent / (f"dense_{variant}_" + "1" * 32) / "extra").touch()
                     if fault == "perf":
                         (sd / "perf").mkdir()
                         (sd / "perf/test.hzperf").touch()
@@ -301,6 +336,58 @@ class FrameSmoke(ControlFixture, unittest.TestCase):
             return subprocess.CompletedProcess(command, int(len(calls) == 2 and fault == "exit"))
 
         self.enterContext(patch.object(subprocess, "run", launch))
+        fail_first = False
+        if verified:
+            for fail_first, fault in ((False, None), (True, "host"), (True, "hooks"), (True, "window"),
+                                      (False, "host"), (False, "hooks"), (False, "window"),
+                                      (False, "first"), (True, "./env.txt"), (False, "./env.txt")):
+                calls = []
+                with self.subTest(fault=fault, first=fail_first), redirect_stdout(io.StringIO()) as out:
+                    status = nx_frame_smoke.main()
+                    self.assertEqual(len(calls), 1 if fail_first else 2, out.getvalue())
+                    phase = "cold" if fail_first else "repeat"
+                    record = json.loads((calls[0].profile / phase / "run.json").read_text())
+                    if fault:
+                        self.assertNotEqual(status, 0)
+                        self.assertIn("error", record)
+                    else:
+                        self.assertEqual(status, 0, out.getvalue())
+                        reports = json.loads(out.getvalue())["results"]
+                        self.assertEqual(len(reports), 2)
+                        self.assertNotEqual(reports[0]["capture"], reports[1]["capture"])
+                        self.assertTrue(all(r["valid"] and r["smoke"] and r["evidence_verified"] for r in reports))
+                        self.assertFalse(any(r["eligible"] for r in reports))
+
+            # Even a valid smoke report must retain evidence on the repeat's recheck.
+            check_run = nx_frame_smoke.nx_frame_run.check_run
+
+            def lose_evidence(result, template):
+                report = check_run(result, template)
+                if len(calls) == 2 and result.name.endswith("1" * 32):
+                    self.assertTrue(report["valid"] and report["smoke"])
+                    report["evidence_verified"] = False
+                return report
+
+            calls = []
+            fault = None
+            with patch.object(nx_frame_smoke.nx_frame_run, "check_run", lose_evidence), redirect_stdout(io.StringIO()):
+                self.assertNotEqual(nx_frame_smoke.main(), 0)
+            self.assertEqual(len(calls), 2)
+            repeat = json.loads((calls[0].profile / "repeat/run.json").read_text())
+            self.assertEqual([r["evidence_verified"] for r in repeat["checks"]], [False, True])
+
+            passport = nro.parent / "build.json"
+            build = json.loads(passport.read_text())
+            del build["frame_modes"], build["frame_evidence"]
+            passport.write_text(json.dumps(build))
+            calls = []
+            fault = None
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertNotEqual(nx_frame_smoke.main(), 0)
+            self.assertNotIn("profile", json.loads(out.getvalue()))
+            self.assertFalse(calls)
+            return
+
         for fault in ("reset", "invalid", "changed"):
             calls = []
             with self.subTest(fault=fault), redirect_stdout(io.StringIO()) as out:
@@ -345,6 +432,7 @@ class FrameSmoke(ControlFixture, unittest.TestCase):
                     results = json.loads(out.getvalue())["results"]
                     self.assertNotEqual(results[0]["capture"], results[1]["capture"])
                     self.assertTrue(all(r["smoke"] and r["valid"] for r in results))
+                    self.assertFalse(any(r["evidence_verified"] or r["eligible"] for r in results))
 
         # A self-consistent set of rewritten PC hashes cannot authorize another executable.
         profile = run / bench.FOLDER

@@ -49,6 +49,10 @@ def prepare(args, output):
     original, release = ryujinx.verify(args.nro, ryujinx.PACKAGES, mods=atlas_farm.common_mods())
     if (original, release) != (meta["original"], meta["release"]):
         raise ValueError("Wrong original M build")
+    with nx_profiles.local_file(args.nro.absolute().parent / "build.json") as stream:
+        build = atlas_farm.build_info(json.load(stream), meta["variant"], release["revision"], original)
+    if json.dumps(build, sort_keys=True) != json.dumps(meta["build"], sort_keys=True):
+        raise ValueError("Original M build.json differs from the staged profile")
     expected = hashlib.sha256(atlas_bench.benchmark_nro(args.nro, release)).hexdigest()
     if expected != meta["sha256"]["horizon.nro"]:
         raise ValueError("Staged NRO does not match the retitled original")
@@ -80,7 +84,7 @@ def prepare(args, output):
             nx_profiles.transfer(source.parent, sd / STORE, [name])
         nx_profiles.transfer(boot, sd, BOOT)
         nx_profiles.transfer(resources, sd / "resources", [*assets["dirs"], *assets["files"]])
-    return profile, template, inputs, assets
+    return profile, template, inputs, assets, "frame_evidence" in build
 
 
 def check_inputs(sd, inputs, assets):
@@ -274,7 +278,7 @@ def check_offline_logs(evidence, folder, before, errors):
             errors.append(f"{path.name}: {exc}")
 
 
-def attempt(args, profile, template, inputs, assets, phase, previous):
+def attempt(args, profile, template, inputs, assets, require_evidence, phase, previous):
     sd = profile / "sdcard"
     folder = sd / STORE / "results"
     evidence = profile / phase
@@ -340,7 +344,8 @@ def attempt(args, profile, template, inputs, assets, phase, previous):
         reports = [dict(nx_frame_run.check_run(folder / name, template), path=str(folder / name))
                    for name in previous]
         record["checks"] = reports
-        if not all(r["valid"] and r["smoke"] for r in reports):
+        if not all(r["valid"] and r["smoke"] and (not require_evidence or r["evidence_verified"])
+                   for r in reports):
             raise ValueError(f"Invalid frame run. See {path}")
         return reports
     except (Exception, KeyboardInterrupt) as exc:
