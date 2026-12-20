@@ -952,7 +952,7 @@ impl ModsScreen {
         separator_at(&mut out, "header", px - FRAME_PAD, py - FRAME_PAD, frame_w);
         separator_at(&mut out, "footer", px - FRAME_PAD, py + view, frame_w);
 
-        self.draw_list(&mut out, m, &g);
+        self.draw_list(&mut out, m, &g, mouse);
 
         // The info panel's contents.
         let selected = self.current();
@@ -1120,7 +1120,7 @@ impl ModsScreen {
     }
 
     /// The sidebar's `ModsList`: an `ObjectSelectionList` of 28 px rows.
-    fn draw_list(&self, out: &mut Vec<Draw>, m: &Measure, g: &Geo) {
+    fn draw_list(&self, out: &mut Vec<Draw>, m: &Measure, g: &Geo, mouse: (i32, i32)) {
         let [x, y, w, h] = g.list;
         let prefix = if self.in_world { "inworld_" } else { "" };
         let amount = self.list.amount as i32;
@@ -1167,6 +1167,12 @@ impl ModsScreen {
                     top + ROW_H - 1,
                     -16777216,
                 );
+            }
+            // The row the pointer sits on shows it: the pad moves its pointer
+            // with the focus, so this is where the crosshair points (the same
+            // translucent wash the pack rows use).
+            if self.selected != Some(i) && d::inside(mouse, left, top, row_w, ROW_H) {
+                d::fill(out, left, top, left + row_w, top + ROW_H, -1601138544);
             }
             let (cx, cy) = (left + 2, top + 2);
             let mut text_left = cx + 2;
@@ -1459,6 +1465,60 @@ mod tests {
         assert!(
             drawn > scrolled.len(),
             "{drawn} rows drawn but {scrolled:?} registered as targets"
+        );
+    }
+
+    /// The row the pad's crosshair (or mouse) sits on is shaded, and only that
+    /// one: a D-pad hop moves the synthetic pointer to the focused row, and this
+    /// is what tells the player which row A will act on.
+    #[test]
+    fn the_row_under_the_crosshair_is_shaded() {
+        let atlas = atlas();
+        let m = Measure(&atlas.font);
+        let list: Vec<(Installed, ModInfo)> = ["alpha", "beta", "gamma"]
+            .map(|id| installed(id, id, None))
+            .to_vec();
+        let mut screen = ModsScreen::new(320, 240, true, &mods(&list));
+        let [lx, ly, lw, lh] = screen.geo().list;
+        let row_w = lw - 6 - i32::from(screen.list_content() > lh) * SCROLLBAR_W;
+        // The second visible row's centre, where a focus hop parks the pointer.
+        let (row0, row1, row2) = (
+            (lx + 3 + row_w / 2, ly + 2 + 0 * ROW_H + ROW_H / 2),
+            (lx + 3 + row_w / 2, ly + 2 + 1 * ROW_H + ROW_H / 2),
+            (lx + 3 + row_w / 2, ly + 2 + 2 * ROW_H + ROW_H / 2),
+        );
+        let shaded = |screen: &ModsScreen, at: (i32, i32)| -> Vec<i32> {
+            screen
+                .draw(&m, at, 0, 0)
+                .iter()
+                .filter_map(|draw| match draw {
+                    Draw::Fill {
+                        y0,
+                        x1,
+                        y1,
+                        color: -1601138544,
+                        ..
+                    } if *x1 <= lx + lw => Some(*y0),
+                    _ => None,
+                })
+                .collect()
+        };
+        let at_row1 = shaded(&screen, row1);
+        assert_eq!(
+            at_row1,
+            vec![ly + 2 + 1 * ROW_H],
+            "the crosshair's row, and only it, is shaded"
+        );
+        // The wash follows the crosshair to the row above.
+        assert_eq!(
+            shaded(&screen, row0),
+            vec![ly + 2],
+            "the row now under the crosshair"
+        );
+        // Away from any row: no wash at all.
+        assert!(
+            shaded(&screen, (lx + 3 + row_w / 2, ly - 4)).is_empty(),
+            "no wash with the crosshair off the list"
         );
     }
 
