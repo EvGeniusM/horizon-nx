@@ -233,6 +233,14 @@ impl Game<'_> {
             self.answer(request, event_loop);
         }
         while let Some(request) = self.control.as_ref().and_then(|c| c.try_recv()) {
+            #[cfg(any(test, target_os = "horizon"))]
+            if let Some(s) = &mut self.frame_session {
+                s.intervention();
+                let _ = request
+                    .reply
+                    .send(r#"{"error":"frame benchmark active"}"#.into());
+                continue;
+            }
             // Once per line received, not once per handler: a deferred `ui`
             // comes back through `ui_wait` and must not be traced twice.
             self.note_socket_line(&request.line);

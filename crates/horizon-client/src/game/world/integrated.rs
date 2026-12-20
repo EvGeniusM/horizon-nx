@@ -1594,6 +1594,9 @@ impl Game<'_> {
         if self.options.split_guest || !horizon_client::crash::server_crashed() {
             return;
         }
+        // process::exit bypasses the window's normal shutdown.
+        #[cfg(any(test, target_os = "horizon"))]
+        self.stop_frame(false);
         // A crash while the world is still loading leaves the server in `integrated_starting`.
         let starting = self
             .integrated_starting

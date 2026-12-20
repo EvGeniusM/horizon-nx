@@ -34,6 +34,10 @@ use std::time::{Duration, Instant};
 /// How often a progress notice is set again so the action bar keeps it until the work is done.
 const PROGRESS_EVERY: Duration = Duration::from_secs(2);
 
+pub(super) fn env_profile(active: bool, dir: Option<&std::ffi::OsStr>) -> bool {
+    !active && dir.is_some_and(|x| !x.is_empty())
+}
+
 /// The folder `HORIZON_PROFILE` names; captures go there instead of the game home's `reports/`.
 const ENV_DIR: &str = "HORIZON_PROFILE";
 /// The file `HORIZON_TRACE` names: a timeline-only capture written there.
@@ -551,6 +555,11 @@ impl Game<'_> {
         options: &StartOptions,
         trigger: Trigger,
     ) -> Result<Started> {
+        #[cfg(any(test, target_os = "horizon"))]
+        if let Some(s) = &mut self.frame_session {
+            s.intervention();
+            return Err("frame benchmark active".into());
+        }
         if self.profile_busy() {
             return Err("a capture is already running or still being saved".into());
         }
@@ -1040,12 +1049,18 @@ impl Game<'_> {
         }
         if !self.profile.env_tried && server_perf::hardware().is_some() {
             self.profile.env_tried = true;
+            #[cfg(any(test, target_os = "horizon"))]
+            let active = self.frame_session.is_some();
+            #[cfg(not(any(test, target_os = "horizon")))]
+            let active = false;
             let named = |var: &str| std::env::var_os(var).filter(|v| !v.is_empty());
             let gpu = client_perf::env_gpu(
                 std::env::var_os(client_perf::ENV_PASS_TIMING).as_deref(),
                 std::env::var_os(client_perf::ENV_PASS_DETAIL).as_deref(),
             );
-            let (var, options) = if named(ENV_DIR).is_some() || gpu != GpuSwitch::Off {
+            let (var, options) = if env_profile(active, named(ENV_DIR).as_deref())
+                || (!active && gpu != GpuSwitch::Off)
+            {
                 (
                     ENV_DIR,
                     StartOptions {
@@ -1053,7 +1068,7 @@ impl Game<'_> {
                         ..StartOptions::default()
                     },
                 )
-            } else if let Some(file) = named(ENV_TRACE) {
+            } else if !active && let Some(file) = named(ENV_TRACE) {
                 let options = StartOptions {
                     samples: false,
                     timeline: true,

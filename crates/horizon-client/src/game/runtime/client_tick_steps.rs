@@ -22,7 +22,7 @@ impl Game<'_> {
                 if let Some(event_loop) = event_loop
                     && self.tick_script.armed()
                 {
-                    self.tick_script_step(event_loop);
+                    self.tick_script_step(event_loop)?;
                 }
                 horizon_client::spans::time("tick", || self.tick())?;
                 // Cave mood (a shader pack's playerMood) samples on a random
@@ -44,6 +44,11 @@ impl Game<'_> {
             self.tick_sound_engine();
             // ClientTickEvent.Post, the tick's work done.
             self.native_client_tick_post();
+            #[cfg(any(test, target_os = "horizon"))]
+            if let Some(s) = &mut self.frame_session {
+                s.tick();
+                self.observe_frame();
+            }
             self.clock.record(started.elapsed());
             if let Some(report) = self.clock.take_sprint_report() {
                 self.sprint_report(&report);

@@ -139,6 +139,15 @@ printf '%s\\n' "$@" > "$ARGS"
             self.assertEqual(Path(os.environ["CARGO_TARGET_DIR"]), existing)
             self.assertEqual((existing / "cached").read_bytes(), b"old")
 
+    def test_frame_route_requires_archived_support_and_mods(self):
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text("[workspace.metadata.switch]\ncapture-log = true\n")
+        self.assertEqual(nx_build.capabilities(self.root, "M"), {"capture_log": True})
+        manifest.write_text(manifest.read_text() + "frame-route-version = 3\n")
+        self.assertEqual(nx_build.capabilities(self.root, "BASE"), {"capture_log": True})
+        self.assertEqual(nx_build.capabilities(self.root, "M"),
+                         {"capture_log": True, "frame_route_version": 3})
+
     def test_controls_differ_by_one_feature(self):
         version, features = nx_build.variant(ROOT, "M")
         standard, base = nx_build.variant(ROOT, "BASE")

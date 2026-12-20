@@ -54,6 +54,16 @@ fn locks_out(origin: input_trace::InputOrigin, scripted: bool, event: &WindowEve
     scripted && origin == input_trace::InputOrigin::User && is_input(event)
 }
 
+#[cfg(any(test, target_os = "horizon"))]
+pub(super) fn frame_input(event: &WindowEvent) -> u32 {
+    use horizon_mod_runtime::frame_bench::flags;
+    match event {
+        WindowEvent::Focused(false) => flags::FOCUS_LOST,
+        _ if is_input(event) => flags::INTERVENTION,
+        _ => 0,
+    }
+}
+
 /// A person clicking into the window or away from it during a scripted run. A replay's look and
 /// clicks act by the focus and the pointer grab, which that would change mid-run: the run keeps
 /// the focus it started with, and the last change applies once it ends (`settle_after_run`).
@@ -168,6 +178,12 @@ impl Game<'_> {
         if let Some(modifiers) = held_modifiers(origin, self.unclaimed_window, &event) {
             self.unclaimed_modifiers = Some(modifiers);
         }
+        #[cfg(any(test, target_os = "horizon"))]
+        if let Some(s) = &mut self.frame_session
+            && origin != input_trace::InputOrigin::Game
+        {
+            s.exclude(frame_input(&event));
+        }
         if locks_out(origin, self.scripted_run(), &event) {
             return;
         }
@@ -261,6 +277,8 @@ impl Game<'_> {
 
     /// The loop ended: close the pads' output, save the world.
     pub(super) fn shut_down(&mut self) {
+        #[cfg(any(test, target_os = "horizon"))]
+        self.stop_frame(false);
         self.client_quit.set(ClientQuit::ShuttingDown);
         if self.error.is_none()
             && let Some(renderer) = &mut self.renderer
@@ -311,6 +329,8 @@ impl Game<'_> {
                 || client_quit == ClientQuit::Queued
                 || horizon_threads::stop_requests() > 0)
         {
+            #[cfg(any(test, target_os = "horizon"))]
+            self.stop_frame(false);
             // A mod hook or a signal requested the normal closing save.
             #[cfg(target_os = "horizon")]
             self.pad_stop_gyro();
@@ -378,9 +398,21 @@ impl Game<'_> {
         if let Some(limit) = self.options.time_limit()
             && self.started.elapsed() > limit
         {
+            #[cfg(any(test, target_os = "horizon"))]
+            self.stop_frame(true);
             self.error = Some(format!("run timed out after {} s", limit.as_secs()).into());
             event_loop.exit();
             return;
+        }
+        #[cfg(any(test, target_os = "horizon"))]
+        if self.frame_session.is_some() {
+            self.observe_frame();
+            if let Err(e) = self.poll_frame(Instant::now()) {
+                self.stop_frame(false);
+                self.error = Some(e);
+                self.exit_on_error(event_loop);
+                return;
+            }
         }
         if let Some(w) = &self.window {
             if self.options.offscreen {

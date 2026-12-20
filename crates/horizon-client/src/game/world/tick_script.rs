@@ -39,6 +39,10 @@ impl TickScript {
                 .filter(|s| !s.is_empty()),
         }
     }
+    #[cfg(test)]
+    pub(super) fn test_playing(&mut self) {
+        self.running = parse(r#"{"name":"test","ticks":1,"steps":{}}"#);
+    }
     /// Whether a scenario is playing.
     pub(super) fn playing(&self) -> bool {
         self.running.is_some()
@@ -71,9 +75,15 @@ fn parse(text: &str) -> Option<Running> {
 
 impl Game<'_> {
     /// Before a client tick: start the scenario the harness handed over, or play this tick's lines.
-    pub(super) fn tick_script_step(&mut self, event_loop: &dyn EventLoopCtl) {
+    pub(super) fn tick_script_step(&mut self, event_loop: &dyn EventLoopCtl) -> crate::Result<()> {
+        #[cfg(any(test, target_os = "horizon"))]
+        if let Some(mut session) = self.frame_session.take() {
+            let result = self.farm_step(&mut session);
+            self.frame_session = Some(session);
+            return result;
+        }
         let Some(path) = self.tick_script.path.clone() else {
-            return;
+            return Ok(());
         };
         let bench = self.tick_script.bench.is_some();
         if let Some(save) = &self.tick_script.bench
@@ -84,12 +94,12 @@ impl Game<'_> {
                     .as_ref()
                     .is_some_and(|s| &s.save_folder == save))
         {
-            return;
+            return Ok(());
         }
         if self.tick_script.running.is_none() {
             let go = path.with_extension("go");
             if self.remote.is_none() || (!bench && !go.exists()) {
-                return;
+                return Ok(());
             }
             if !bench {
                 let _ = std::fs::remove_file(&go);
@@ -99,8 +109,14 @@ impl Game<'_> {
                     self.tick_script.path = None;
                 }
                 log::warn!("Horizon: tick script {} is not a scenario", path.display());
-                return;
+                return Ok(());
             };
+            if matches!(
+                script.name.as_str(),
+                "atlas-farm-dense-v3" | "atlas-farm-dense-v3-smoke"
+            ) {
+                return Err("unverified frame script".into());
+            }
             if bench
                 && script.name.starts_with("atlas-farm-")
                 && let Err(error) = horizon_mod_runtime::atlas_bench::claim_farm(&path)
@@ -108,7 +124,7 @@ impl Game<'_> {
                 self.tick_script.path = None;
                 log::error!("Horizon: cannot reserve farm profile, use a fresh copy: {error}");
                 event_loop.exit();
-                return;
+                return Ok(());
             }
             self.tick_script.running = Some(script);
             if bench {
@@ -118,7 +134,7 @@ impl Game<'_> {
             }
         }
         let Some(running) = self.tick_script.running.as_mut() else {
-            return;
+            return Ok(());
         };
         let tick = running.tick;
         running.tick += 1;
@@ -144,6 +160,44 @@ impl Game<'_> {
             }
             let _ = std::fs::write(path.with_extension("done"), name);
         }
+
+        Ok(())
+    }
+
+    #[cfg(any(test, target_os = "horizon"))]
+    fn farm_step(&mut self, session: &mut super::frame_session::Session) -> crate::Result<()> {
+        use sha2::{Digest, Sha256};
+        if session.armed() {
+            if self.remote.is_none() || self.remote_loading() || self.integrated.is_none() {
+                return Ok(());
+            }
+            let path = self
+                .tick_script
+                .path
+                .as_ref()
+                .ok_or("missing frame script")?;
+            let bytes = std::fs::read(path)?;
+            if <[u8; 32]>::from(Sha256::digest(&bytes)) != session.route_sha256 {
+                return Err("frame script changed".into());
+            }
+            let mut script = parse(std::str::from_utf8(&bytes)?).ok_or("invalid frame script")?;
+            let commands = (0..106)
+                .map(|i| {
+                    script
+                        .steps
+                        .remove(&i)
+                        .and_then(|mut lines| lines.pop())
+                        .ok_or("missing farm action")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            horizon_mod_runtime::atlas_bench::claim_farm(path)?;
+            session.start(commands, script.name.clone());
+            self.tick_script.running = Some(script);
+        }
+        if session.preparing() {
+            session.prepare(self)?;
+        }
+        Ok(())
     }
 }
 

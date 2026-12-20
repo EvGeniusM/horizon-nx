@@ -337,6 +337,32 @@ impl Pads {
         self.devices.switch_rumble = None;
     }
 
+    /// Observe every pad, even before a stick moves far enough to take over.
+    /// Drain short taps without running the UI, device selection or output paths.
+    #[cfg(any(test, target_os = "horizon"))]
+    pub(super) fn frame_input(&mut self, settings: &gamepad::PadSettings) -> bool {
+        // The first idle poll opens the devices before the script begins.
+        self.start();
+        let Some(gilrs) = self.devices.gilrs.as_mut() else {
+            return false;
+        };
+        let mut active = false;
+        while let Some(gilrs::Event { id, event, .. }) = gilrs.next_event() {
+            use gilrs::EventType as E;
+            match event {
+                E::ButtonPressed(..) => active = true,
+                E::AxisChanged(..) | E::ButtonChanged(..) => {
+                    active |= state_of(&gilrs.gamepad(id)).active(settings);
+                }
+                _ => {}
+            }
+        }
+        active
+            || gilrs
+                .gamepads()
+                .any(|(_, pad)| state_of(&pad).active(settings))
+    }
+
     /// Drain gilrs' events and read the active pad (opening gilrs the first time).
     pub(super) fn read(&mut self) -> PadState {
         self.start();

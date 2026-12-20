@@ -85,6 +85,7 @@ resolver = "2"
 # dependencies only in the isolated packaging tree, never in the checkout.
 [workspace.metadata.switch]
 capture-log = true
+frame-route-version = 3
 lock = "Cargo.switch.lock"
 patches = "switch-patches"
 

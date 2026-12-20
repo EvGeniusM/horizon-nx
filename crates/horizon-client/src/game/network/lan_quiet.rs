@@ -125,7 +125,7 @@ impl Game<'_> {
     /// One line as `guest_command` would run it for `conn`, quietly. False
     /// when it is refused or fails. A command that carries a chat message
     /// (`say`, `msg`...) is refused: it would need the player's signature.
-    fn run_quiet_line(&mut self, conn: u32, line: &str) -> bool {
+    pub(in crate::game) fn run_quiet_line(&mut self, conn: u32, line: &str) -> bool {
         let allowed = self.options.dedicated.is_some() || self.allow_commands();
         let Some(host) = self.lan.as_ref() else {
             return false;

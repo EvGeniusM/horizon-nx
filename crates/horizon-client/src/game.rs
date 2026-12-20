@@ -1754,6 +1754,9 @@ struct Game<'a> {
     repro: repro::Repro,
     /// The health history and client captures (game/profile_capture.rs).
     profile: profile_capture::Profile,
+    /// Only the primary client of a verified farm profile owns a frame window.
+    #[cfg(any(test, target_os = "horizon"))]
+    frame_session: Option<Box<frame_session::Session>>,
     /// `HORIZON_TICK_SCRIPT`'s scenario (game/world/tick_script.rs).
     tick_script: tick_script::TickScript,
     /// The overworld's last `sky_darken` and its inputs (time, rain, thunder).
@@ -9346,6 +9349,8 @@ impl Game<'_> {
                         return Ok(());
                     }
                     self.agent_cancel("the game window was closed; the game saves and exits");
+                    #[cfg(any(test, target_os = "horizon"))]
+                    self.stop_frame(false);
                     self.begin_closing_save(true)?;
                 }
                 // Input method composition: the committed text types like a key's text.
@@ -10216,6 +10221,8 @@ impl Game<'_> {
                     self.observe_fullscreen();
                     self.sync_ime();
                     let now = Instant::now();
+                    #[cfg(any(test, target_os = "horizon"))]
+                    self.frame_boundary(now)?;
                     horizon_threads::work::tick_start();
                     let elapsed = now.duration_since(self.previous);
                     self.frame_ticks = elapsed.as_secs_f32() * 20.0;
@@ -10270,6 +10277,10 @@ impl Game<'_> {
                     let ticked = Instant::now();
                     self.flush_immediate_meshes();
                     let rendered = self.render_and_flip(elapsed)?;
+                    #[cfg(any(test, target_os = "horizon"))]
+                    if rendered && let Some(s) = &mut self.frame_session {
+                        s.drawn();
+                    }
                     self.native_frame_end()?;
                     // The frame's spans, taken every frame they are recorded so they never
                     // pile up: the slow-frame line's.
@@ -10463,6 +10474,8 @@ impl Game<'_> {
 
             Ok(())
         })();
+        #[cfg(any(test, target_os = "horizon"))]
+        self.observe_frame();
         if let Some(post) = mouse_post
             && result.is_ok()
         {
@@ -10473,6 +10486,8 @@ impl Game<'_> {
         // open, after the key's own effects (`KeyboardHandler.charTyped`).
         self.screen_chars_typed(typed.as_deref());
         if let Err(e) = result {
+            #[cfg(any(test, target_os = "horizon"))]
+            self.stop_frame(false);
             self.error = Some(e);
             self.exit_on_error(event_loop);
         }
@@ -10524,6 +10539,14 @@ impl<'a> Game<'a> {
         // A scoped hook on this thread asks this game's parts.
         mod_api::__private::mark_game_thread();
         let standalone_geometry = native_block_entity_draw::StandaloneGeometry::new(&pack, &gui);
+        #[cfg(target_os = "horizon")]
+        let frame_session = if options.is_client_start() {
+            frame_session::Session::launch()?
+        } else {
+            None
+        };
+        #[cfg(all(test, not(target_os = "horizon")))]
+        let frame_session = None;
         let loop_side = options.execution_role.loop_side();
         let root = options.resources.clone();
         let mod_sources = options.mods.clone();
@@ -11007,6 +11030,8 @@ impl<'a> Game<'a> {
             input_trace: Default::default(),
             repro: Default::default(),
             profile: profile_capture::Profile::new(slow_frame_ms),
+            #[cfg(any(test, target_os = "horizon"))]
+            frame_session,
             tick_script: tick_script::TickScript::from_env(),
             agent: agent::Agent::default(),
             view_frustum: None,

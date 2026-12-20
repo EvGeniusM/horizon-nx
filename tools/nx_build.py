@@ -81,6 +81,15 @@ def image_id(image):
                                    text=True, stderr=subprocess.PIPE, timeout=20).strip()
 
 
+def capabilities(tree, channel):
+    metadata = tomllib.loads((tree / "Cargo.toml").read_text())["workspace"].get("metadata", {})
+    switch = metadata.get("switch", {})
+    record = {"capture_log": switch.get("capture-log", False)}
+    if channel == "M" and switch.get("frame-route-version") == 3:
+        record["frame_route_version"] = 3
+    return record
+
+
 def package(repo, build, cache, deko, image, revision, channel, compile_nro, mod_inputs):
     rev = subprocess.check_output(["git", "rev-parse", "--verify", "--end-of-options",
                                    revision + "^{commit}"], cwd=repo, text=True).strip()
@@ -99,8 +108,7 @@ def package(repo, build, cache, deko, image, revision, channel, compile_nro, mod
         inputs.update(lock=tree / "Cargo.lock", patches=tree / "switch-patches")
         hashes = {key: digest(path) for key, path in inputs.items()}
         record = dict(revision=rev, version=version, features=features, inputs=hashes)
-        metadata = tomllib.loads((tree / "Cargo.toml").read_text())["workspace"].get("metadata", {})
-        record["capture_log"] = metadata.get("switch", {}).get("capture-log", False)
+        record.update(capabilities(tree, channel))
         if not compile_nro:
             print(json.dumps(record, indent=2))
             return

@@ -151,6 +151,14 @@ impl Session {
         let farm = meta["farm"].as_str().unwrap_or_default();
         let prefix = format!("{farm}_{variant}_");
         let v3 = meta["route_version"] == 3;
+        // Only args.txt is covered by the launch hashes. Check this before scratch().
+        #[cfg(target_os = "horizon")]
+        if v3 {
+            check(
+                std::env::args_os().nth(1).is_none(),
+                "unexpected frame benchmark loader arguments",
+            )?;
+        }
         let old = meta["capture"].as_str().unwrap_or_default();
         check(
             matches!(farm, "dense" | "sparse")

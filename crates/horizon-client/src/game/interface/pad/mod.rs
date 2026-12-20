@@ -206,6 +206,11 @@ mod hardware {
     use serde_json::{Value, json};
 
     impl Pads {
+        #[cfg(any(test, target_os = "horizon"))]
+        pub(super) fn frame_input(&mut self, _: &horizon_client::gamepad::PadSettings) -> bool {
+            false
+        }
+
         pub(super) fn read(&mut self) -> PadState {
             PadState::default()
         }
@@ -418,6 +423,25 @@ impl Game<'_> {
 
     /// Once per loop iteration: read the pads and act on button changes.
     pub(super) fn poll_pads(&mut self, event_loop: &dyn EventLoopCtl) {
+        #[cfg(any(test, target_os = "horizon"))]
+        if let Some(s) = &mut self.frame_session {
+            let settings = &self.settings.controller;
+            let active = if let Some(state) = self.pad.feed {
+                state.active(settings)
+                    || self
+                        .pad
+                        .peaks
+                        .iter()
+                        .zip([settings.move_deadzone, settings.look_deadzone])
+                        .any(|(stick, zone)| gamepad::radial(*stick, zone) != [0.; 2])
+            } else {
+                self.pad.frame_input(settings)
+            };
+            if active || self.pad.injected.active(settings) {
+                s.intervention();
+            }
+            return;
+        }
         self.pad.virtual_input = self.pad.injected != PadState::default();
         let context = self.pad_context();
         if let Some(old) = self.pad.context.filter(|old| *old != context) {

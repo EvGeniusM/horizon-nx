@@ -20,6 +20,78 @@ pub(crate) fn executable_dir() -> crate::Result<std::path::PathBuf> {
     Ok(dir)
 }
 
+#[cfg(any(test, target_os = "horizon"))]
+fn frame_smoke(
+    dir: &std::path::Path,
+    cwd: &std::path::Path,
+    (launch, loader_arg): (&LaunchArguments, Option<&std::ffi::OsStr>),
+    smoke_root: &std::path::Path,
+    frame: Option<&std::ffi::OsStr>,
+    skip: Option<&std::ffi::OsStr>,
+    bench: Option<&std::ffi::OsStr>,
+) -> crate::Result<bool> {
+    let one = Some(std::ffi::OsStr::new("1"));
+    let root = matches!(dir.to_str(), Some("/" | "sdmc:" | "sdmc:/"));
+    let Some(frame) = frame else {
+        // A missing marker on the isolated SD must not start a legacy run.
+        if root && skip == one && smoke_root.join("profile.hzb").try_exists()? {
+            return Err("missing frame smoke marker".into());
+        }
+        return Ok(false);
+    };
+    if frame != "1"
+        || skip != one
+        || !root
+        || !matches!(cwd.to_str(), Some("/" | "sdmc:" | "sdmc:/"))
+        || bench != Some(std::ffi::OsStr::new("AtlasSpruce263"))
+        || launch.context.game_dir != cwd.join("bench")
+        || loader_arg.is_some()
+        || launch.installation_side() != horizon_mod_package::manifest::Side::Client
+    {
+        return Err("invalid frame smoke launch".into());
+    }
+    let single = |name: &str, expected: &str| {
+        let mut values = launch.rest.iter().filter_map(|arg| match arg {
+            Argument::Value(key, value) if key == name => Some(value.as_str()),
+            _ => None,
+        });
+        values.next() == Some(expected) && values.next().is_none()
+    };
+    if !single("--world", "AtlasSpruce263") || !single("--resources", "resources") {
+        return Err("invalid frame smoke world or resources".into());
+    }
+    Ok(true)
+}
+
+#[test]
+fn frame_session_smoke_arguments() {
+    use std::{ffi::OsStr, path::Path};
+    let root = Path::new("/");
+    let args = LaunchArguments::parse(
+        "--game-dir bench --resources resources --world AtlasSpruce263"
+            .split_whitespace()
+            .map(str::to_owned),
+        root,
+        root,
+        None,
+    )
+    .unwrap();
+    let one = Some(OsStr::new("1"));
+    let store = tempfile::tempdir().unwrap();
+    let bench = Some(OsStr::new("AtlasSpruce263"));
+    let smoke = |dir: &Path, frame, skip, bench, extra| {
+        frame_smoke(dir, root, (&args, extra), store.path(), frame, skip, bench)
+    };
+    assert!(!smoke(root, None, one, bench, None).unwrap());
+    std::fs::write(store.path().join("profile.hzb"), []).unwrap();
+    assert!(smoke(root, None, one, bench, None).is_err());
+    assert!(smoke(root, one, None, bench, None).is_err());
+    assert!(smoke(root, one, one, None, None).is_err());
+    assert!(smoke(Path::new("/switch"), one, one, bench, None).is_err());
+    assert!(smoke(Path::new("sdmc:"), one, one, bench, None).unwrap());
+    assert!(smoke(root, one, one, bench, Some(OsStr::new("--headless"))).is_err());
+}
+
 #[cfg(target_os = "horizon")]
 pub(super) fn switch_launch_arguments() -> crate::Result<LaunchArguments> {
     let dir = executable_dir()?;
@@ -47,9 +119,23 @@ pub(super) fn switch_launch_arguments() -> crate::Result<LaunchArguments> {
         std::path::Path::new("."),
         std::env::var_os("HORIZON_HOME").as_deref(),
     )?;
-    // Only the dedicated Lite installation opts into per-launch sessions.
-    // Leave ordinary saves, emulator smoke runs and one-shot profiles alone.
-    if dir == std::path::Path::new("sdmc:/switch/Horizon-036M-Atlas-Bench") {
+    let installed = dir == std::path::Path::new("sdmc:/switch/Horizon-036M-Atlas-Bench");
+    let smoke_root = std::path::Path::new("/switch/Horizon-036M-Atlas-Bench-Smoke");
+    let smoke = frame_smoke(
+        &dir,
+        &cwd,
+        (&launch, std::env::args_os().nth(1).as_deref()),
+        smoke_root,
+        std::env::var_os("HORIZON_NX_FRAME_SMOKE").as_deref(),
+        std::env::var_os("HORIZON_NX_SKIP_ROMFS").as_deref(),
+        std::env::var_os("HORIZON_ATLAS_BENCH").as_deref(),
+    )?;
+    let session = if smoke {
+        Some(crate::atlas_session::begin_smoke(
+            smoke_root,
+            std::path::Path::new("/"),
+        )?)
+    } else if installed {
         let root = std::path::Path::new("/switch/Horizon-036M-Atlas-Bench");
         if root.join("profile.hzb").try_exists()? {
             if std::env::var("HORIZON_ATLAS_BENCH").as_deref() != Ok("AtlasSpruce263")
@@ -61,26 +147,30 @@ pub(super) fn switch_launch_arguments() -> crate::Result<LaunchArguments> {
             {
                 return Err("invalid Atlas benchmark launch arguments".into());
             }
-            // Existing installations already hold a verified seed alongside
-            // the old helper. Only open that archive for reading.
             let mut world = root.join("world.hzb");
             if !world.try_exists()? {
                 world = "/switch/bench-reset/world.hzb".into();
             }
-            let session = crate::atlas_session::begin(root, &world)?;
-            launch.context.game_dir = session.game.clone();
-            launch.context.home = session.result.clone();
-            for arg in &mut launch.rest {
-                if let Argument::Value(key, value) = arg
-                    && key == "--smoke-report"
-                {
-                    *value = session.result.join("report.json").display().to_string();
-                }
-            }
-            eprintln!("Atlas benchmark results: {}", session.result.display());
+            Some(crate::atlas_session::begin(root, &world)?)
         } else if root.join("play/.atlas-play-v1").try_exists()? {
             return Err("missing Atlas profile.hzb".into());
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if let Some(session) = session {
+        launch.context.game_dir = session.game.clone();
+        launch.context.home = session.result.clone();
+        for arg in &mut launch.rest {
+            if let Argument::Value(key, value) = arg
+                && key == "--smoke-report"
+            {
+                *value = session.result.join("report.json").display().to_string();
+            }
+        }
+        eprintln!("Atlas benchmark results: {}", session.result.display());
     }
     // Use the same parsed argument as explicit --dedicated so installation and
     // hook dispatch see the server role before the game options are validated.
