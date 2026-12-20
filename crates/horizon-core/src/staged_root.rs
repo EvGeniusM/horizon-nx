@@ -125,7 +125,8 @@ pub fn is_file(path: impl AsRef<Path>) -> bool {
 /// then the base folder's entries the staged root doesn't carry, deduplicated
 /// by name (the staged copy wins). An error only when neither folder can be
 /// listed; a base folder that is missing is simply nothing to add.
-pub fn read_dir(path: &Path) -> io::Result<Vec<PathBuf>> {
+pub fn read_dir(path: impl AsRef<Path>) -> io::Result<Vec<PathBuf>> {
+    let path = path.as_ref();
     let mut out: Vec<(OsString, PathBuf)> = Vec::new();
     let staged_ok = match fs::read_dir(path) {
         Ok(read) => {

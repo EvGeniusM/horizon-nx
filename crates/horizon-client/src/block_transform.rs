@@ -6,7 +6,7 @@
 use crate::{Result, items::Items};
 use horizon_world::{chunk::BlockState, registry::BlockRegistry};
 use serde_json::Value;
-use std::{collections::HashMap, fs, path::Path};
+use std::{collections::HashMap, path::Path};
 
 enum Predicate {
     Blocks(Vec<String>),
