@@ -1790,6 +1790,11 @@ pub enum Event {
     /// The Music page opened: fill `music_groups` from the sound registry
     /// (the game owns it).
     ListMusicTracks,
+    /// The Mods page opened: the host lists the installed packages into
+    /// `settings.mods.installed`. Before a game exists, that list is empty
+    /// until asked, and the page would otherwise show only Minecraft and
+    /// Horizon.
+    ListMods,
     /// A Music page row: play this track of this event now.
     PlayMusicTrack(String, String),
     /// Open the recordings folder in the system file browser.
@@ -3505,6 +3510,9 @@ impl OptionsUi {
                             if *p == Page::ModBrowser {
                                 events.push(Event::BrowseMods);
                             }
+                            if *p == Page::Mods {
+                                events.push(Event::ListMods);
+                            }
                             self.push(*p)
                         }
                         Act::Done => events.extend(self.back(s)),
@@ -4552,6 +4560,9 @@ impl OptionsUi {
                             if p == Page::ModBrowser {
                                 events.push(Event::BrowseMods);
                             }
+                            if p == Page::Mods {
+                                events.push(Event::ListMods);
+                            }
                             self.push(p);
                         }
                         Act::Done => {
@@ -5437,6 +5448,45 @@ mod tests {
 
     /// At 480x240, the list starts at (38, 32) and each row is 28 px tall.
     /// The panel buttons start at (190, 182), 84 px apart. The footer starts at y 213.
+    /// The Options screen's Mods row must ask the host to list the installed
+    /// packages: before a game exists its list starts empty, and without the
+    /// event the page shows only the Minecraft and Horizon built-ins.
+    #[test]
+    fn opening_mods_from_the_options_asks_the_host_for_the_list() {
+        let atlas = atlas();
+        let size = (854.0, 480.0);
+        let mut s = Settings::default();
+        let mut ui = OptionsUi::default();
+        ui.show(Page::Main);
+        let mods = ui
+            .layout(&s, size.0, size.1)
+            .0
+            .into_iter()
+            .find(|w| {
+                matches!(
+                    w.kind,
+                    WKind::Button {
+                        active: true,
+                        act: Act::Push(Page::Mods),
+                        ..
+                    }
+                )
+            })
+            .expect("Mods row on the Options main page");
+        let events = ui.click(
+            &mut s,
+            &atlas,
+            mods.x + mods.w / 2.0,
+            mods.y + mods.h / 2.0,
+            size,
+            [854, 480],
+            false,
+            false,
+        );
+        assert!(events.contains(&Event::ListMods), "{events:?}");
+        assert_eq!(ui.page(), Page::Mods);
+    }
+
     #[test]
     fn the_mods_page_opens_the_folder_and_a_native_mods_settings() {
         let atlas = atlas();

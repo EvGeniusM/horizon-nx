@@ -111,12 +111,28 @@ impl Entry {
         Self {
             id: "horizon".into(),
             name: "Horizon".into(),
-            version: horizon_core::release::VERSION.into(),
+            version: horizon_version(),
             authors: "Ludovic Marie and the Horizon contributors".into(),
+            credits: "Nintendo Switch port: John Uzoka".into(),
             license: "MIT".into(),
             description: crate::lang::get("horizon.mods.screen.horizon.description"),
             ..Self::default()
         }
+    }
+}
+
+/// What the Mods screen numbers this build with: the Switch release tag when the NRO
+/// was built from one (`HORIZON_SWITCH_VERSION`, `scripts/hx-release.sh`), a development
+/// Switch build's own commit (`HORIZON_GAME_BUILD_ID`, set by `packaging/switch/build.sh`),
+/// and otherwise the plain release version. The crate version a build from source falls
+/// back to ("0.1.0") says nothing about which build is running.
+fn horizon_version() -> String {
+    if let Some(release) = option_env!("HORIZON_SWITCH_VERSION") {
+        return release.to_owned();
+    }
+    match option_env!("HORIZON_GAME_BUILD_ID") {
+        Some(id) => format!("dev · {}", id.get(..7).unwrap_or(id)),
+        None => horizon_core::release::VERSION.to_owned(),
     }
 }
 
@@ -1128,11 +1144,17 @@ impl ModsScreen {
         let scrollable = Scroll::max(content, h) > 0;
         let row_w = w - 6 - if scrollable { SCROLLBAR_W } else { 0 };
         let left = x + 3;
+        let mark = crate::widgets::targets_mark();
         for (position, &i) in self.shown.iter().enumerate() {
             let top = y + 2 - amount + position as i32 * ROW_H;
             if top + ROW_H < y || top > y + h {
                 continue;
             }
+            // A control for the pad's crosshair to glide onto and its D-pad to
+            // hop to: the row is the only thing here a controller can select.
+            crate::widgets::target(
+                [left as f32, top as f32, row_w as f32, ROW_H as f32],
+            );
             let e = &self.entries[i];
             if self.selected == Some(i) {
                 let border = if self.list_focused { -1 } else { -8355712 };
@@ -1169,6 +1191,8 @@ impl ModsScreen {
                 d::string_widget(out, m, &version, text_left, cy + 4 + 9, room);
             }
         }
+        // The pad hops only onto rows the list shows whole.
+        crate::widgets::clip_targets(mark, y as f32, (y + h) as f32);
         out.push(Draw::NoScissor);
         d::blit(
             out,
@@ -1354,6 +1378,88 @@ mod tests {
         screen.type_text(&m, "x");
         assert!(names(&screen).is_empty());
         assert!(screen.current().is_none());
+    }
+
+    /// The D-pad reaches a mod by hopping between list rows: each row shown whole
+    /// is a focus target, and a row the list has scrolled partly out is not.
+    #[test]
+    fn the_pad_hops_onto_the_mod_rows_it_can_see() {
+        let atlas = atlas();
+        let m = Measure(&atlas.font);
+        let list: Vec<(Installed, ModInfo)> = ["alpha", "beta", "gamma", "delta", "epsilon"]
+            .map(|id| installed(id, id, None))
+            .to_vec();
+        let mut screen = ModsScreen::new(320, 240, true, &mods(&list));
+        let [lx, ly, lw, lh] = screen.geo().list;
+
+        // Which rows the list shows whole, from its own geometry and scroll.
+        let whole = |screen: &ModsScreen| -> Vec<[f32; 4]> {
+            let row_w = lw - 6 - i32::from(screen.list_content() > lh) * SCROLLBAR_W;
+            screen
+                .shown
+                .iter()
+                .enumerate()
+                .map(|(position, _)| {
+                    [
+                        (lx + 3) as f32,
+                        (ly + 2 + position as i32 * ROW_H) as f32 - screen.list.amount as f32,
+                        row_w as f32,
+                        ROW_H as f32,
+                    ]
+                })
+                .filter(|r| r[1] >= ly as f32 && r[1] + r[3] <= (ly + lh) as f32)
+                .collect()
+        };
+
+        let rows = |screen: &mut ModsScreen| -> Vec<[f32; 4]> {
+            screen.draw(&m, (0, 0), 0, 0);
+            crate::widgets::end_frame(crate::widgets::generation() + 1);
+            crate::widgets::last_targets()
+                .into_iter()
+                .map(|t| t.rect)
+                .filter(|r| {
+                    (r[3] - ROW_H as f32).abs() < 0.5 && (r[0] - (lx + 3) as f32).abs() < 0.5
+                })
+                .collect()
+        };
+
+        let at_rest = rows(&mut screen);
+        assert!(
+            !at_rest.is_empty() && at_rest == whole(&screen),
+            "every visible row is a target: {at_rest:?}"
+        );
+        // And a D-pad press moves from one to the next.
+        assert_eq!(
+            crate::gamepad::focus_step_strict(
+                at_rest[0],
+                crate::gamepad::Button::DPadDown,
+                &at_rest
+            ),
+            Some(1),
+            "DOWN hops to the row below"
+        );
+
+        // Half a row's scroll: rows overhang the list's top and bottom edges;
+        // the pad must hop only onto rows the list shows whole.
+        screen.scroll(f64::from(lx + 20), f64::from(ly + 1), -10.0);
+        assert!(screen.list.amount > 0.0, "the list scrolled");
+        let scrolled = rows(&mut screen);
+        assert_eq!(scrolled, whole(&screen), "only the rows shown whole");
+        // The same scroll still draws rows clipped at the edges: those were the
+        // ones the clip dropped, and they are the ones the pad must not reach.
+        let drawn = screen
+            .shown
+            .iter()
+            .enumerate()
+            .filter(|(p, _)| {
+                let top = ly + 2 - screen.list.amount as i32 + *p as i32 * ROW_H;
+                top + ROW_H >= ly && top <= ly + lh
+            })
+            .count();
+        assert!(
+            drawn > scrolled.len(),
+            "{drawn} rows drawn but {scrolled:?} registered as targets"
+        );
     }
 
     #[test]

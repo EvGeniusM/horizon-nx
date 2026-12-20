@@ -498,6 +498,10 @@ impl Game<'_> {
                     use horizon_client::clipboard::Clipboard;
                     self.clipboard.set(&text);
                 }
+                Event::ListMods => {
+                    // In a running game the rows were listed when it loaded
+                    // (`start_mods`), and installs re-list; nothing to do.
+                }
                 Event::BrowseMods => {
                     let ui = &mut self.ui.options.mod_browser;
                     self.mod_jobs.browse(ui, Self::game_dir());

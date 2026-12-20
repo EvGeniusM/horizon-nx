@@ -1165,6 +1165,12 @@ impl Loading {
                     let _ = std::fs::create_dir_all(&dir);
                     packs::open_folder(&dir);
                 }
+                Event::ListMods => {
+                    // The Options screen's Mods row pushes the page without the
+                    // title's own scan; ask for it so the installed packages are
+                    // listed, not just Minecraft and Horizon.
+                    list_menu_mods(&mut self.settings.mods);
+                }
                 Event::BrowseMods => {
                     let ui = &mut self.menu.options.mod_browser;
                     self.menu.mod_jobs.browse(ui, Game::game_dir());
