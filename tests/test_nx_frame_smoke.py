@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
@@ -140,6 +141,70 @@ class FrameSmoke(ControlFixture, unittest.TestCase):
                     self.assertEqual(len(requests), 1)
                 else:
                     self.assertEqual(nx_frame_smoke.launch_smoke(*args).returncode, 1)
+
+    def test_offline_evidence_per_attempt(self):
+        root = self.root / "bench"
+        root.mkdir()
+        os.environ["HORIZON_BENCH_ROOT"] = str(root)
+        source, run = root / bench.FOLDER, root / "run"
+        bench.stage(source, self.frame_binary(), None, self.city, "A", True, runtime=self.runtime,
+                    scenario="farm-idle-v1", mode="performance")
+        nx_profiles.new(source, run)
+        self.enterContext(patch.object(sys, "argv", ["smoke", "run", "--nro", "m", "--resources", "r"]))
+        self.enterContext(patch.object(nx_frame_smoke, "check_inputs"))
+        self.enterContext(patch.object(ryujinx, "reports", return_value=[]))
+
+        def launch(exe, profile, log):
+            calls.append(log.parent.name)
+            sd = profile / "sdcard"
+            game = ryujinx.game_log(profile)
+            game.parent.mkdir(parents=True, exist_ok=True)
+            result = emit(run, sd / nx_frame_smoke.STORE, str(len(calls)))
+            (sd / "startup-trace.jsonl").write_text("{}\n")
+            game.write_text("startup\n")
+            log.write_text("started\n")
+            if calls[-1] == phase:
+                target = {"ryujinx.log": log, "log.txt": game,
+                          "latest.log": result / "logs/latest.log"}[name]
+                if not message:
+                    target.unlink()
+                else:
+                    target.write_text(message + "\n" + "." * 200000 + "\n" + target.read_text())
+                if failed:
+                    (profile / "Config.json").write_text("{}")
+                    raise ValueError("launch failed")
+            return subprocess.CompletedProcess([], 0)
+
+        self.enterContext(patch.object(nx_frame_smoke, "launch_smoke", launch))
+        for phase in ("cold", "repeat"):
+            for name, message, failed in (
+                ("ryujinx.log", "Failed to load config", False),
+                ("ryujinx.log", "Checking for updates", False),
+                ("log.txt", "Horizon update: DNS lookup failed", False),
+                ("log.txt", "Failed to request Minecraft Services public key", False),
+                ("log.txt", "Received malformed Minecraft Services public key data", False),
+                ("latest.log", "Horizon update: checking", False),
+                ("ryujinx.log", "", False),
+                ("log.txt", "", False),
+                ("latest.log", "", False),
+                ("log.txt", "Failed to request Minecraft Services public key", True),
+            ):
+                with self.subTest(phase=phase, name=name, message=message, failed=failed):
+                    calls = []
+                    profile = Path(tempfile.mkdtemp(dir=self.root))
+                    (profile / "sdcard").mkdir(parents=True)
+                    (profile / "Config.json").write_text(json.dumps(ryujinx.OFFLINE))
+                    prepared = (profile, run / "bench.json", {}, {})
+                    with patch.object(nx_frame_smoke, "prepare", return_value=prepared), redirect_stdout(io.StringIO()):
+                        self.assertNotEqual(nx_frame_smoke.main(), 0)
+                    self.assertEqual(calls, ["cold"] if phase == "cold" else ["cold", "repeat"])
+                    record = json.loads((profile / phase / "run.json").read_text())
+                    self.assertTrue(record["offline_config"]["before"])
+                    self.assertIs(record["offline_config"]["after"], not failed)
+                    self.assertIn(name, str(record["offline_errors"]))
+                    if failed:
+                        self.assertEqual(record["error"], "launch failed")
+                        self.assertIn("Config.json", str(record["offline_errors"]))
 
     def test_same_inputs_two_processes(self):
         nro = self.frame_binary()

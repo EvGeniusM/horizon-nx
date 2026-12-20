@@ -161,13 +161,13 @@ impl Options {
         }
         // Switch has no launcher to restore the title screen's saved account.
         #[cfg(target_os = "horizon")]
-        if o.is_client_start()
-            && !o.developer_single_player
-            && horizon_client::auth::current().is_none()
-            && let Ok(dir) = std::env::current_dir()
-        {
-            horizon_client::msa::resume_in_background(dir);
-        }
+        o.resume_account(|| {
+            if horizon_client::auth::current().is_none()
+                && let Ok(dir) = std::env::current_dir()
+            {
+                horizon_client::msa::resume_in_background(dir);
+            }
+        });
         // Vanilla's quick play (Main, QuickPlay.joinSingleplayerWorld): only a
         // world that exists opens; else the title screen. --world also creates one.
         if let Some(world) = o.quick_play.take() {
@@ -184,6 +184,13 @@ impl Options {
         }
         Ok(o)
     }
+    #[cfg(any(target_os = "horizon", test))]
+    fn resume_account(&self, resume: impl FnOnce()) {
+        if self.is_client_start() && !self.developer_single_player {
+            resume();
+        }
+    }
+
     /// Explicit timeouts apply to every run; only frame-limited runs get a default.
     pub(super) fn time_limit(&self) -> Option<Duration> {
         self.timeout
@@ -201,6 +208,13 @@ impl Options {
         )?)
     }
     pub(super) fn from_launch(launch: LaunchArguments) -> Result<Option<Self>> {
+        Self::from_launch_mode(launch, crate::frame_offline::policy())
+    }
+
+    fn from_launch_mode(
+        launch: LaunchArguments,
+        frame: Option<&crate::frame_offline::Policy>,
+    ) -> Result<Option<Self>> {
         let installation_side = launch.installation_side();
         let LaunchArguments { context, rest } = launch;
         let sibling = crate::entry::runtime_environment::executable_dir()?.join("resources");
@@ -405,7 +419,11 @@ impl Options {
         if o.benchmark_profile && o.benchmark.is_none() {
             return Err("--profile needs --benchmark".into());
         }
+        o.developer_single_player |= frame.is_some();
         o.validate_developer_single_player()?;
+        if let Some(policy) = frame {
+            policy.record_single_player();
+        }
         Ok(Some(o))
     }
 }
@@ -413,6 +431,55 @@ impl Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_offline_local_session() {
+        let policy = crate::frame_offline::Policy::default();
+        let parse = |args: &[&str], frame: bool| {
+            let launch = LaunchArguments::parse(
+                args.iter().map(|arg| arg.to_string()),
+                &std::env::current_dir()?,
+                &horizon_client::logging::game_home(),
+                std::env::var_os("HORIZON_HOME").as_deref(),
+            )?;
+            Options::from_launch_mode(launch, frame.then_some(&policy))
+        };
+        for (args, frame, single) in [
+            (&["--world", "Farm"][..], true, true),
+            (
+                &["--world", "Farm", "--smoke-report", "smoke.json"],
+                true,
+                true,
+            ),
+            (&["--world", "Farm"], false, false),
+            (&[], false, false),
+            (&["--developer-single-player"], false, true),
+        ] {
+            let options = parse(args, frame).unwrap().unwrap();
+            let mut calls = 0;
+            options.resume_account(|| calls += 1);
+            assert_eq!(calls, usize::from(!single));
+            assert_eq!(options.developer_single_player, single);
+            if frame {
+                // Even a session injected after validation must stay unconsumed.
+                let mut options = options;
+                options.game_dir = None;
+                options.session_file = Some(String::new());
+                let read = Options::read(options).unwrap();
+                assert_eq!(read.session_file.as_deref(), Some(""));
+            }
+        }
+        assert!(policy.snapshot().single_player);
+        for args in [
+            &["--server", "localhost"][..],
+            &["--quickPlayMultiplayer", "localhost"],
+            &["--session-file", "account.json"],
+            &["--session-stdin"],
+            &["--dedicated"],
+        ] {
+            assert!(parse(args, true).is_err(), "{args:?}");
+        }
+    }
 
     fn limit(args: &[&str]) -> Option<Duration> {
         Options::parse(args.iter().map(|arg| arg.to_string()))

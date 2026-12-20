@@ -10,6 +10,21 @@ from nx_frames import Trace
 HOST_LOG = "logs/frame-host-v1.jsonl"
 
 
+def external_attempts(text: str, *, emulator: bool) -> list[str]:
+    """Report stable diagnostics, never copy arbitrary log lines to the report."""
+    markers = ("Failed to load config", "Checking for updates") if emulator else (
+        "Horizon update:", "Failed to request Minecraft Services public key",
+        "Received malformed Minecraft Services public key data",
+    )
+    lower = text.lower()
+    issues = [marker for marker in markers if marker.lower() in lower]
+    if re.search(r"dns (?:error|lookup|resolution|failure)|failed to lookup address|"
+                 r"no such host|name or service not known|temporary failure in name resolution|"
+                 r"could not resolve host", lower):
+        issues.append("DNS request")
+    return issues
+
+
 def object_fields(pairs):
     fields = dict(pairs)
     if len(fields) != len(pairs):

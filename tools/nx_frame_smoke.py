@@ -14,6 +14,7 @@ import threading
 
 import atlas_bench
 import atlas_farm
+from nx_frame_evidence import external_attempts
 import nx_frame_run
 import nx_profiles
 import ryujinx
@@ -242,6 +243,37 @@ def launch_smoke(exe, profile, log):
     return result
 
 
+def check_offline_config(profile, record, stage):
+    try:
+        ryujinx.offline_config(profile)
+    except (OSError, ValueError) as exc:
+        record["offline_config"][stage] = False
+        record["offline_errors"].append(f"{stage}: {exc}")
+    else:
+        record["offline_config"][stage] = True
+
+
+def check_offline_logs(evidence, folder, before, errors):
+    logs = [evidence / "ryujinx.log", evidence / "log.txt"]
+    try:
+        new = captures(folder) - before
+        if not new:
+            errors.append("missing result logs/latest.log")
+        logs.extend(folder / name / "logs/latest.log" for name in sorted(new))
+    except (OSError, ValueError) as exc:
+        errors.append(f"latest.log: {exc}")
+    for path in logs:
+        try:
+            with nx_profiles.local_file(path) as stream:
+                text = stream.read().decode("utf-8", errors="replace")
+            if not text.strip():
+                raise ValueError("empty log")
+            for issue in external_attempts(text, emulator=path.name == "ryujinx.log"):
+                errors.append(f"{path.name}: {issue}")
+        except (OSError, ValueError) as exc:
+            errors.append(f"{path.name}: {exc}")
+
+
 def attempt(args, profile, template, inputs, assets, phase, previous):
     sd = profile / "sdcard"
     folder = sd / STORE / "results"
@@ -249,7 +281,8 @@ def attempt(args, profile, template, inputs, assets, phase, previous):
     evidence.mkdir()
     log = evidence / "ryujinx.log"
     record = dict(phase=phase, inputs={str(k): v for k, v in inputs.items()}, timeout=660,
-                  resources_sha256=fingerprint(assets), results_sha256=previous)
+                  resources_sha256=fingerprint(assets), results_sha256=previous,
+                  offline_config=dict(before=None, after=None), offline_errors=[])
     path = evidence / "run.json"
     try:
         print(f"{phase}: verifying inputs for {profile}", file=sys.stderr, flush=True)
@@ -261,7 +294,9 @@ def attempt(args, profile, template, inputs, assets, phase, previous):
         check_inputs(sd, inputs, assets)
         if previous:
             check_first(folder, previous)
-        ryujinx.offline_config(profile)
+        check_offline_config(profile, record, "before")
+        if record["offline_errors"]:
+            raise ValueError(record["offline_errors"][0])
         crashes = ryujinx.reports(profile)
         print(f"{phase}: launching Ryujinx", file=sys.stderr, flush=True)
         cleanup = []
@@ -273,10 +308,7 @@ def attempt(args, profile, template, inputs, assets, phase, previous):
         finally:
             # Preserve the process error even if evidence collection fails too.
             # Let Windows release its file handles during the required SD verification.
-            try:
-                ryujinx.offline_config(profile)
-            except (OSError, ValueError) as exc:
-                cleanup.append(str(exc))
+            check_offline_config(profile, record, "after")
             try:
                 check_inputs(sd, inputs, assets)
             except (OSError, ValueError) as exc:
@@ -288,6 +320,8 @@ def attempt(args, profile, template, inputs, assets, phase, previous):
                     src.rename(evidence / src.name)
                 except (OSError, ValueError) as exc:
                     cleanup.append(str(exc))
+            check_offline_logs(evidence, folder, before, record["offline_errors"])
+            cleanup.extend(record["offline_errors"])
             if cleanup:
                 record["cleanup_errors"] = cleanup
         if cleanup:
@@ -311,11 +345,6 @@ def attempt(args, profile, template, inputs, assets, phase, previous):
         return reports
     except (Exception, KeyboardInterrupt) as exc:
         record["error"] = str(exc) or type(exc).__name__
-        try:
-            with log.open("a") as stream:
-                print(f"\n{phase}: {record['error']}", file=stream)
-        except OSError as error:
-            record["log_error"] = str(error)
         raise
     finally:
         try:

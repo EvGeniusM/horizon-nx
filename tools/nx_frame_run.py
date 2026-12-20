@@ -9,7 +9,7 @@ from pathlib import Path
 import atlas_bench as bench
 import nx_profiles
 from nx_frame_evidence import (
-    HOST_LOG, identity_errors, object_fields, read_evidence, valid_failure, validate_evidence,
+    HOST_LOG, external_attempts, identity_errors, object_fields, read_evidence, valid_failure, validate_evidence,
 )
 from nx_frames import read_trace
 
@@ -172,6 +172,8 @@ def check_run(result: Path, template: Path) -> dict:
                 check_window(trace, meta, errors)
 
     if expected and "frame_evidence" in expected["build"]:
+        if log is not None:
+            errors.update(f"latest.log: {issue}" for issue in external_attempts(log, emulator=False))
         record = inspect(HOST_LOG, lambda: read_evidence(result))
         if (record is not None and matches and digest and result.name == meta["capture"]
                 and result.name != expected["capture"]):

@@ -87,6 +87,25 @@ class FrameRun(ControlFixture, unittest.TestCase):
                                    min_blips=int(radar), max_blips=int(radar), visible_peak=int(radar))
         return result, template, record
 
+    def test_offline_logs_require_new_template(self):
+        for evidence in (True, False):
+            result, template, record = self.capture("A", evidence=evidence)
+            if evidence:
+                (result / "logs/frame-host-v1.jsonl").write_text(json.dumps(record) + "\n")
+            log = result / "logs/latest.log"
+            marker = log.read_text()
+            for message in ("Horizon update: check failed: dns error",
+                            "Failed to request Minecraft Services public key",
+                            "Received malformed Minecraft Services public key data",
+                            "dns error: discovery.minecraftservices.com"):
+                with self.subTest(evidence=evidence, message=message):
+                    log.write_text(message + "\n" + marker)
+                    report = check_run(result, template)
+                    self.assertEqual(report["valid"], not evidence, report)
+                    self.assertFalse(report["eligible"])
+                    if evidence:
+                        self.assertIn("latest.log", str(report["errors"]))
+
     def test_frame_evidence_binds_actual_run(self):
         result, template, record = self.capture("B")
         log = result / "logs/latest.log"

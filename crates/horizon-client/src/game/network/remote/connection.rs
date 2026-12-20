@@ -4,6 +4,50 @@ use super::*;
 // The point generator reads a signature's types through named imports only, not the glob.
 use horizon_client::text::Text;
 
+fn check_session(
+    frame: Option<&crate::frame_offline::Policy>,
+    local: Option<&horizon_protocol::connection::Pipe>,
+) -> Result<()> {
+    if frame.is_some() && local.is_none() {
+        return Err(horizon_client::lang::get("horizon.developer_offline.single_player").into());
+    }
+    Ok(())
+}
+
+fn session_keys(
+    frame: Option<&crate::frame_offline::Policy>,
+    spawn: impl FnOnce(Arc<std::sync::Mutex<ServicesKeys>>),
+) -> Arc<std::sync::Mutex<ServicesKeys>> {
+    if let Some(policy) = frame {
+        policy.record_services_blocked();
+        return Arc::new(std::sync::Mutex::new(ServicesKeys::Missing));
+    }
+    let keys = Arc::new(std::sync::Mutex::new(ServicesKeys::Pending));
+    spawn(keys.clone());
+    keys
+}
+
+#[test]
+fn frame_offline_local_session() {
+    for frame in [true, false] {
+        let mut calls = 0;
+        let policy = crate::frame_offline::Policy::default();
+        let (pipe, _server) = horizon_protocol::connection::Pipe::pair();
+        let frame_policy = frame.then_some(&policy);
+        check_session(frame_policy, Some(&pipe)).unwrap();
+        let keys = session_keys(frame_policy, |_| calls += 1);
+        assert_eq!(calls, usize::from(!frame));
+        let keys = keys.lock().unwrap();
+        assert_eq!(check_session(frame_policy, None).is_err(), frame);
+        assert_eq!(policy.snapshot().services_blocked, frame);
+        if frame {
+            assert!(matches!(*keys, ServicesKeys::Missing));
+        } else {
+            assert!(matches!(*keys, ServicesKeys::Pending));
+        }
+    }
+}
+
 impl Game<'_> {
     /// A `Holder<SoundEvent>` off the wire: an inline event's location, or
     /// the name of a registered one.
@@ -142,6 +186,8 @@ impl Game<'_> {
         lan: bool,
         realm: bool,
     ) -> Result<()> {
+        let frame = crate::frame_offline::policy();
+        check_session(frame, local.as_ref())?;
         self.realm_session = realm;
         self.reset_tutorial();
         self.perf.world_opening();
@@ -287,22 +333,22 @@ impl Game<'_> {
         let chat_tree = self.chat_tree_for(None);
         // Minecraft.services() has the keys wherever the game is played, single player's own
         // server included: its guests' chat keys are checked against them.
-        let services_keys = Arc::new(std::sync::Mutex::new(ServicesKeys::Pending));
-        let slot = services_keys.clone();
-        let _ = std::thread::Builder::new()
-            .name("Services keys".into())
-            .spawn(move || {
-                use horizon_server_files::profiles;
-                let keys = profiles::fetch_profile_key_keys(&profiles::discovery_url());
-                *slot.lock().unwrap_or_else(|e| e.into_inner()) = match keys {
-                    Ok(keys) if !keys.is_empty() => ServicesKeys::Ready(keys),
-                    Ok(_) => ServicesKeys::Missing,
-                    Err(why) => {
-                        log::error!("Horizon: {why}");
-                        ServicesKeys::Missing
-                    }
-                };
-            });
+        let services_keys = session_keys(frame, |slot| {
+            let _ = std::thread::Builder::new()
+                .name("Services keys".into())
+                .spawn(move || {
+                    use horizon_server_files::profiles;
+                    let keys = profiles::fetch_profile_key_keys(&profiles::discovery_url());
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = match keys {
+                        Ok(keys) if !keys.is_empty() => ServicesKeys::Ready(keys),
+                        Ok(_) => ServicesKeys::Missing,
+                        Err(why) => {
+                            log::error!("Horizon: {why}");
+                            ServicesKeys::Missing
+                        }
+                    };
+                });
+        });
         self.ui.registries.selector_tokens.clear();
         self.replay.connections += 1;
         self.remote = Some(Remote {

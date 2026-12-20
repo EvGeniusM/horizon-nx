@@ -188,9 +188,15 @@ pub fn download_size() -> Option<u64> {
 /// screen is made.
 pub fn start_check() {
     #[cfg(target_os = "horizon")]
-    {
+    check_if_enabled(crate::frame_offline::policy(), || {
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| spawn("update check", check));
+    });
+}
+
+fn check_if_enabled(frame: Option<&crate::frame_offline::Policy>, start: impl FnOnce()) {
+    if frame.is_none() {
+        start();
     }
 }
 
@@ -690,6 +696,17 @@ fn replace(nro: &Path, new: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn frame_offline_skips_spawn() {
+        let policy = crate::frame_offline::Policy::default();
+        for (frame, expected) in [(Some(&policy), 0), (None, 1)] {
+            let mut calls = 0;
+            check_if_enabled(frame, || calls += 1);
+            assert_eq!(calls, expected);
+            assert!(policy.snapshot().updates_blocked);
+        }
+    }
 
     fn asset(tag: &str, name: &str) -> Value {
         json!({
