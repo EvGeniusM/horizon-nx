@@ -1432,6 +1432,27 @@ fn content_root_loads_with_every_table() {
         let defaults = horizon_world::item_defaults::read(&root).unwrap();
         let items = Items::load(&root, new, &facts, &overlay, &defaults).unwrap();
         item_metadata_tests::assert_metadata(&root, &items, &defaults, ruby, n);
+        // The rest of the world-open chain, the fields a `--world` load unwraps
+        // after the "resources loaded" log. A sparse staged root keeps the
+        // base-only tables (`entity-models.json`) in the base, so the renderer
+        // that reads them must fall back, not crash (#12774).
+        horizon_client_render::block_entity_render::BlockEntityRenderer::load_with_visibility(
+            &resources,
+            new,
+            horizon_world::block_render::FaceVisibility::empty(),
+            &defaults,
+        )
+        .unwrap();
+        // The music tables and biome bundles list base-only folders the sparse
+        // root doesn't hold at all (`data/minecraft/…`): the staged-root pair's
+        // folder listing must fall back to the base, not just single files.
+        assert!(
+            horizon_core::staged_root::read_dir(&root.join("data/minecraft/worldgen/biome"))
+                .map(|entries| !entries.is_empty())
+                .unwrap_or(false),
+            "a sparse root still lists the base's biome folder"
+        );
+        horizon_client::music::MusicTables::load(&root);
         let binding = independent_behaviours.item_binding("ruby:ruby").unwrap();
         assert_eq!(
             binding.block,
