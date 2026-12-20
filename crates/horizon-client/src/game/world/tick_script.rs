@@ -79,6 +79,9 @@ impl Game<'_> {
         #[cfg(any(test, target_os = "horizon"))]
         if let Some(mut session) = self.frame_session.take() {
             let result = self.farm_step(&mut session);
+            if result.is_err() {
+                session.fail_step();
+            }
             self.frame_session = Some(session);
             return result;
         }

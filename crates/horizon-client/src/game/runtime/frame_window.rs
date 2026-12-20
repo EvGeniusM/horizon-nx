@@ -71,19 +71,51 @@ impl FrameWindow {
                 checks: 5,
             },
         );
-        let extra = size_of::<Self>() - size_of::<Capture>();
-        assert!(
-            capture.reserved_bytes() + capture.export_index_bytes() + extra + WRITE_BUFFER_BYTES
-                <= 1024 * 1024
-        );
-        Self {
+        let this = Self {
             capture,
             phase: Phase::ServerReady,
             warmup_us: if smoke { 5_000_000 } else { 15_000_000 },
             duration_us: if smoke { 6_000_000 } else { 30_000_000 },
             last_us: 0,
             outcome: EMPTY,
-        }
+        };
+        assert!(this.reserved_bytes() <= 1024 * 1024);
+        this
+    }
+
+    pub(super) fn reserved_bytes(&self) -> usize {
+        // A v3 route contains 106 fixed commands, each under 256 bytes.
+        // Allow two slots per command, all IDs, paths and three lists of
+        // component descriptors. Dynamic text is accounted separately.
+        const ROUTE: usize = 106 * (256 + 2 * size_of::<String>()) + 100 * size_of::<u32>();
+        const DESCRIPTORS: usize = 3 * 3 * size_of::<super::frame_evidence::Component>();
+        const PATHS: usize = 8 * 4096;
+        // Fixed JSON fields, map nodes and verification buffers, excluding
+        // the component strings themselves.
+        const EXPORT: usize = 64 * 1024;
+        self.capture.reserved_bytes()
+            + self.capture.export_index_bytes()
+            + size_of::<super::frame_session::Session>()
+            - size_of::<Capture>()
+            + horizon_mod_runtime::frame_probes::RESERVED_BYTES
+            + WRITE_BUFFER_BYTES
+            + ROUTE
+            + DESCRIPTORS
+            + PATHS
+            + EXPORT
+    }
+
+    pub(super) fn component_budget(&self) -> usize {
+        // Manifest, expected, observed, registry and JSON values. Escaping
+        // can cost six bytes per byte, Vec can double and readback adds
+        // another copy. Round the total up to 24 bytes per input byte.
+        (1024 * 1024 - self.reserved_bytes()) / 24
+    }
+
+    pub(super) fn interrupted_at(&self) -> Option<u64> {
+        // Recording only accepts boundaries. No later ready check can
+        // replace the last accepted timestamp until after Closed.
+        matches!(self.phase, Phase::Recording(_)).then_some(self.last_us)
     }
 
     pub(super) fn check(&mut self, check: Check) -> Result<(), CaptureError> {

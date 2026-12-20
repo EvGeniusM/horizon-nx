@@ -3,6 +3,7 @@
 //! exclusion updates run during recording.
 use super::{
     Game,
+    frame_evidence::{self, Evidence},
     frame_farm::{self, Farm, FarmError},
     frame_window::{Edge, FrameWindow, WRITE_BUFFER_BYTES},
     pad::PadObservation,
@@ -12,6 +13,7 @@ use horizon_mod_runtime::frame_bench::{
     gpu::RunId,
     wire::{Check, Metadata, Reason},
 };
+use horizon_mod_runtime::frame_probes::{self as probes, ProbeError, Variant};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -24,22 +26,36 @@ use std::{
 enum Stage {
     Armed,
     Server,
+    AwaitSource,
     Client,
     Measuring,
     Final(u64),
     Finished,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum FailureStage {
     Setup,
+    Activation,
+    Export,
     Warmup,
     Window,
     Final,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum FailureCode {
+    Composition,
+    Disabled,
+    Refused,
+    Renderer,
+    Offline,
+    Command,
+    Settings,
+    Source,
+    Write,
     Focus,
     Input,
     Perspective,
@@ -52,13 +68,15 @@ pub(super) enum FailureCode {
     Overflow,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) struct Failure {
     pub(super) stage: FailureStage,
     pub(super) code: FailureCode,
 }
 
 pub(super) struct Session {
+    pub(super) evidence: Option<Evidence>,
     pub(super) input: PadObservation,
     pub(super) failure: Option<Failure>,
     result: PathBuf,
@@ -85,6 +103,7 @@ impl Session {
         route_sha256: [u8; 32],
     ) -> Self {
         Self {
+            evidence: None,
             input: PadObservation::Unavailable,
             failure: None,
             result,
@@ -101,7 +120,6 @@ impl Session {
     }
     #[cfg(target_os = "horizon")]
     pub(super) fn launch() -> crate::Result<Option<Box<Self>>> {
-        use horizon_mod_runtime::frame_bench::wire::Variant;
         let Some(f) = crate::atlas_session::frame_launch() else {
             return Ok(None);
         };
@@ -116,12 +134,56 @@ impl Session {
             probes: f.probes,
             manifest_sha256: f.manifest_sha256,
         };
-        Ok(Some(Box::new(Self::new(
-            meta,
+        let mut session = Self::new(
+            Metadata { ..meta },
             f.smoke,
             f.result.clone(),
             f.route_sha256,
-        ))))
+        );
+        if let Some(req) = &f.requirements {
+            let bytes = req
+                .components
+                .iter()
+                .fold(req.runtime_sha256.len(), |n, c| {
+                    n.saturating_add(
+                        c.id.len() + c.version.len() + c.execution.len() + c.sha256.len(),
+                    )
+                });
+            session.bind_evidence(meta, req.expected_blips.unwrap_or(0), bytes, || {
+                let expected = req
+                    .components
+                    .iter()
+                    .map(|c| frame_evidence::Component {
+                        id: c.id.clone(),
+                        version: c.version.clone(),
+                        execution: c.execution.clone(),
+                        sha256: c.sha256.clone(),
+                        probes: c.probes,
+                    })
+                    .collect();
+                (expected, req.runtime_sha256.clone())
+            })?;
+        }
+        Ok(Some(Box::new(session)))
+    }
+    // Never clone unbounded version strings just to reject the profile.
+    pub(super) fn bind_evidence(
+        &mut self,
+        meta: Metadata,
+        blips: u32,
+        bytes: usize,
+        snapshot: impl FnOnce() -> (Vec<frame_evidence::Component>, String),
+    ) -> io::Result<()> {
+        let limit = self.window.component_budget();
+        if bytes > limit {
+            self.evidence = Some(Evidence::new(meta, Vec::new(), String::new(), blips, limit));
+            self.fail_once(FailureCode::Overflow);
+            self.finish(Reason::Incomplete)?;
+            return Err(failed("component evidence exceeds frame budget"));
+        }
+        let (expected, runtime) = snapshot();
+        self.evidence = Some(Evidence::new(meta, expected, runtime, blips, limit));
+        Ok(())
     }
     pub(super) fn armed(&self) -> bool {
         self.stage == Stage::Armed
@@ -140,7 +202,7 @@ impl Session {
             .and_then(|d| u64::try_from(d.as_micros()).ok())
             .ok_or_else(|| failed("invalid frame time"))?;
         let expired = match self.stage {
-            Stage::Server | Stage::Client => at > 120_000_000,
+            Stage::Server | Stage::Client | Stage::AwaitSource => at > 120_000_000,
             Stage::Final(end) => at.saturating_sub(end) > 10_000_000,
             _ => false,
         };
@@ -150,8 +212,68 @@ impl Session {
         }
         Ok(at)
     }
+    fn reject(&mut self, code: FailureCode) -> io::Error {
+        self.fail_once(code);
+        failed(code)
+    }
+    fn probe_code(error: ProbeError) -> FailureCode {
+        match error {
+            ProbeError::Settings | ProbeError::Radar => FailureCode::Settings,
+            ProbeError::Overflow => FailureCode::Overflow,
+            _ => FailureCode::Source,
+        }
+    }
+    fn pending_probe_error(&self) -> Option<FailureCode> {
+        // ready() only reads fixed state. Never poll a closed or foreign run.
+        if self.evidence.as_ref().is_some_and(|e| e.armed) {
+            probes::ready(self.id).err().map(Self::probe_code)
+        } else {
+            None
+        }
+    }
+    pub(super) fn activate(
+        &mut self,
+        at: u64,
+        command: impl FnOnce(&str) -> bool,
+    ) -> io::Result<bool> {
+        let Some(e) = &mut self.evidence else {
+            return Ok(true);
+        };
+        if !e.armed {
+            if e.observed.as_ref() != Some(&e.expected) {
+                return Err(self.reject(FailureCode::Composition));
+            }
+            if !matches!(e.meta.variant, Variant::A) {
+                self.stage = Stage::AwaitSource;
+            }
+            if let Err(err) = probes::arm(self.id, e.meta.variant, e.blips) {
+                return Err(self.reject(Self::probe_code(err)));
+            }
+            e.armed = true;
+            if !matches!(e.meta.variant, Variant::A) {
+                e.activation_us = Some(at);
+                if !command("atlasbench start") {
+                    return Err(self.reject(FailureCode::Command));
+                }
+                return Ok(false);
+            }
+        }
+        match probes::ready(self.id) {
+            Ok(false) => return Ok(false),
+            Err(err) => return Err(self.reject(Self::probe_code(err))),
+            Ok(true) => {}
+        }
+        if e.activation_us.is_some() {
+            e.ready_us.get_or_insert(at);
+        }
+        self.stage = Stage::Client;
+        Ok(true)
+    }
     pub(super) fn preparing(&self) -> bool {
-        matches!(self.stage, Stage::Server | Stage::Client)
+        matches!(
+            self.stage,
+            Stage::Server | Stage::Client | Stage::AwaitSource
+        )
     }
     pub(super) fn prepare(&mut self, game: &mut Game<'_>) -> io::Result<()> {
         let at = self.time(Instant::now())?;
@@ -159,10 +281,38 @@ impl Session {
             let Some(check) = self.farm.step(game, at).map_err(failed)? else {
                 return Ok(());
             };
-            self.window.check(check).map_err(failed)?;
-            self.stage = Stage::Client;
+            self.server_ready(check)?;
         }
-        match self.farm.client_check(game, at) {
+        if let Some(e) = &mut self.evidence
+            && !e.armed
+        {
+            let Some(server) = game.native_client_server() else {
+                return Ok(());
+            };
+            if !server.integrated_local
+                || server.save_folder.as_deref() != Some("AtlasSpruce263")
+                || game.is_published()
+            {
+                return Err(self.reject(FailureCode::World));
+            }
+            if let Err(code) = e.inspect(game) {
+                return Err(self.reject(code));
+            }
+        }
+        // File verification may take time. Charge it to the same setup deadline.
+        let at = self.time(Instant::now())?;
+        if !self.activate(at, |line| game.client_mod_command(line))? {
+            return Ok(());
+        }
+        self.client_ready(self.farm.client_check(game, at))
+    }
+    pub(super) fn server_ready(&mut self, check: Check) -> io::Result<()> {
+        self.window.check(check).map_err(failed)?;
+        self.stage = Stage::Client;
+        Ok(())
+    }
+    pub(super) fn client_ready(&mut self, check: Result<Check, FarmError>) -> io::Result<()> {
+        match check {
             Ok(check) => {
                 self.window.check(check).map_err(failed)?;
                 self.stage = Stage::Measuring;
@@ -173,8 +323,14 @@ impl Session {
         Ok(())
     }
     pub(super) fn fail_once(&mut self, code: FailureCode) {
+        if self.failure.is_some() {
+            return;
+        }
+        // A guest may already have failed before this input/exit event.
+        let code = self.pending_probe_error().unwrap_or(code);
         let stage = match self.stage {
             Stage::Armed | Stage::Server | Stage::Client => FailureStage::Setup,
+            Stage::AwaitSource => FailureStage::Activation,
             Stage::Measuring if !self.opened => FailureStage::Warmup,
             Stage::Measuring => FailureStage::Window,
             Stage::Final(_) => FailureStage::Final,
@@ -240,6 +396,12 @@ impl Session {
         self.window.tick()
     }
     pub(super) fn drawn(&mut self) {
+        if self.opened
+            && self.stage == Stage::Measuring
+            && let Some(e) = &mut self.evidence
+        {
+            e.drawn = true;
+        }
         self.window.draw(Draw::Drawn)
     }
     fn boundary(&mut self, game: &Game<'_>, now: Instant) -> io::Result<()> {
@@ -255,6 +417,11 @@ impl Session {
         at: u64,
         client_check: impl FnOnce(&Farm) -> Result<Check, FarmError>,
     ) -> io::Result<()> {
+        if !self.opened
+            && let Some(code) = self.pending_probe_error()
+        {
+            return Err(self.reject(code));
+        }
         let edge = self.window.boundary(at).map_err(failed)?;
         if matches!(edge, Edge::Advanced | Edge::Closed) && self.window.overflowed() {
             self.fail_once(FailureCode::Overflow);
@@ -262,13 +429,31 @@ impl Session {
         match edge {
             Edge::CheckBeforeOpen | Edge::Closed => {
                 if edge == Edge::Closed {
+                    if let Some(e) = &mut self.evidence {
+                        e.end_us = Some(at);
+                        e.armed = false;
+                        match probes::close(self.id) {
+                            Ok(counts) => e.counts = Some(counts),
+                            Err(err) => {
+                                self.fail_once(Self::probe_code(err));
+                            }
+                        }
+                    }
                     self.stage = Stage::Final(at);
                 }
                 self.window
                     .check(client_check(&self.farm).map_err(failed)?)
                     .map_err(failed)?;
             }
-            Edge::Opened => self.opened = true,
+            Edge::Opened => {
+                if let Some(e) = &mut self.evidence {
+                    if let Err(err) = probes::open(self.id) {
+                        return Err(self.reject(Self::probe_code(err)));
+                    }
+                    e.start_us = Some(at);
+                }
+                self.opened = true;
+            }
             _ => {}
         }
         Ok(())
@@ -286,9 +471,31 @@ impl Session {
         if let Stage::Final(_) = self.stage {
             let at = self.time(now)?;
             let reply = self.farm.finish(game, at).map_err(failed)?;
+            if reply.is_some()
+                && let Some(e) = &mut self.evidence
+            {
+                let observed = e.inspect(game);
+                self.confirm_final(observed);
+            }
             return self.final_reply(reply);
         }
         Ok(false)
+    }
+    pub(super) fn confirm_final(&mut self, observed: Result<(), FailureCode>) {
+        match observed {
+            Ok(()) => {
+                if let Some(e) = &mut self.evidence {
+                    e.confirmed = true;
+                }
+            }
+            Err(code) => self.fail_once(code),
+        }
+    }
+    pub(super) fn fail_step(&mut self) {
+        self.fail_once(FailureCode::Failed);
+        if let Err(err) = self.finish(Reason::Incomplete) {
+            log::error!("Atlas Bench export failed: {err}");
+        }
     }
     pub(super) fn finish(&mut self, reason: Reason) -> io::Result<()> {
         if self.stage == Stage::Finished {
@@ -300,13 +507,46 @@ impl Session {
             Reason::Incomplete => self.fail_once(FailureCode::Incomplete),
             Reason::Overflow => self.fail_once(FailureCode::Overflow),
         }
+        if let Some(e) = &self.evidence {
+            if e.armed {
+                probes::abort(self.id);
+            }
+            if reason == Reason::Complete && (!e.confirmed || e.counts.is_none() || !e.drawn) {
+                self.fail_once(FailureCode::Incomplete);
+            }
+        }
         self.stage = Stage::Finished;
         if reason != Reason::Complete {
             log::warn!("Atlas Bench {}: {reason:?}", self.id.as_str());
         }
-        if !self.opened {
-            return Ok(());
+        let csv = if self.opened {
+            self.write_csv(reason)
+        } else {
+            Ok(())
+        };
+        if csv.is_err() {
+            self.failure.get_or_insert(Failure {
+                stage: FailureStage::Export,
+                code: FailureCode::Write,
+            });
         }
+        if let Some(e) = &mut self.evidence {
+            if self.opened && e.end_us.is_none() {
+                e.end_us = self.window.interrupted_at();
+            }
+            e.failure = self.failure;
+            e.input = self.input;
+            frame_evidence::write_once(&self.result, e)
+                .inspect_err(|err| log::error!("Atlas Bench host record failed: {err}"))?;
+        }
+        csv?;
+        if self.opened && reason == Reason::Complete && self.failure.is_none() {
+            self.write_done()
+                .inspect_err(|err| log::error!("Atlas Bench route.done failed: {err}"))?;
+        }
+        Ok(())
+    }
+    fn write_csv(&self, reason: Reason) -> io::Result<()> {
         let path = self.result.join("frames-v1.csv");
         let mut out = VerifiedWriter {
             dest: BufWriter::with_capacity(WRITE_BUFFER_BYTES, File::create_new(&path)?),
@@ -322,17 +562,18 @@ impl Session {
         if len != out.len || hash.finalize() != out.hash.finalize() {
             return Err(failed("frame export mismatch"));
         }
-        if reason == Reason::Complete && self.failure.is_none() {
-            let path = self.result.join("route.done");
-            let mut done = File::create_new(&path)?;
-            if let Err(e) = done
-                .write_all(self.name.as_bytes())
-                .and_then(|_| done.sync_all())
-            {
-                drop(done);
-                std::fs::remove_file(path)?;
-                return Err(e);
-            }
+        Ok(())
+    }
+    fn write_done(&self) -> io::Result<()> {
+        let path = self.result.join("route.done");
+        let mut done = File::create_new(&path)?;
+        if let Err(e) = done
+            .write_all(self.name.as_bytes())
+            .and_then(|_| done.sync_all())
+        {
+            drop(done);
+            std::fs::remove_file(path)?;
+            return Err(e);
         }
         Ok(())
     }
@@ -359,6 +600,9 @@ impl Game<'_> {
     pub(super) fn frame_boundary(&mut self, now: Instant) -> crate::Result<()> {
         if let Some(mut s) = self.frame_session.take() {
             let result = s.boundary(self, now);
+            if result.is_err() {
+                s.fail_step();
+            }
             self.frame_session = Some(s);
             result?;
         }
@@ -377,6 +621,9 @@ impl Game<'_> {
     pub(super) fn poll_frame(&mut self, now: Instant) -> crate::Result<()> {
         if let Some(mut s) = self.frame_session.take() {
             let result = s.poll(self, now);
+            if result.is_err() {
+                s.fail_step();
+            }
             self.frame_session = Some(s);
             if result? {
                 self.request_client_quit();
@@ -385,15 +632,23 @@ impl Game<'_> {
         Ok(())
     }
     pub(super) fn stop_frame(&mut self, timeout: bool) {
-        if let Some(s) = &mut self.frame_session
-            && let Err(e) = s.finish(if timeout {
-                Reason::Timeout
-            } else {
-                Reason::Incomplete
-            })
+        let Some(mut s) = self.frame_session.take() else {
+            return;
+        };
+        if matches!(s.stage, Stage::Final(_))
+            && let Some(e) = &mut s.evidence
         {
+            let observed = e.inspect(self);
+            s.confirm_final(observed);
+        }
+        if let Err(e) = s.finish(if timeout {
+            Reason::Timeout
+        } else {
+            Reason::Incomplete
+        }) {
             log::error!("Atlas Bench export failed: {e}");
         }
+        self.frame_session = Some(s);
     }
 }
 

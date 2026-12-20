@@ -59,6 +59,9 @@ enum Stage {
     Window,
     Closed,
 }
+/// Resident probe state including all nested calls, TLS slot, owner and generation.
+pub const RESERVED_BYTES: usize =
+    size_of::<RefCell<Option<Session>>>() + 2 * size_of::<AtomicU64>() + 3 * size_of::<usize>();
 struct Session {
     run: RunId,
     generation: u64,

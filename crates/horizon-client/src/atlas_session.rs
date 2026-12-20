@@ -305,6 +305,11 @@ pub fn begin_smoke(root: &Path, boot: &Path) -> io::Result<&'static Session> {
     start(root, &root.join("world.hzb"), boot, true)
 }
 
+#[cfg(target_os = "horizon")]
+pub fn frame_game() -> Option<&'static Path> {
+    Some(ACTIVE.get()?.game.as_path())
+}
+
 pub fn frame_launch() -> Option<&'static FrameLaunch> {
     ACTIVE.get()?.frame.as_ref()
 }

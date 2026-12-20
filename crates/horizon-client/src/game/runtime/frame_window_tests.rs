@@ -155,3 +155,12 @@ fn interrupt_overflow_and_retry() {
     assert!(trace.ends_with(",overflow\n"));
     assert_eq!(trace, csv(&full, Reason::Timeout));
 }
+
+#[test]
+fn performance_session_fits_one_mib() {
+    let w = prepared(false);
+    let dynamic = w.component_budget();
+    assert!(dynamic > 0);
+    assert!(w.reserved_bytes() + 24 * dynamic <= 1024 * 1024);
+    assert!(w.reserved_bytes() + 24 * (dynamic + 1) > 1024 * 1024);
+}
