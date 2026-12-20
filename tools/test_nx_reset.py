@@ -27,11 +27,11 @@ def digest(data):
 
 
 class FrameLaunch(ControlFixture, unittest.TestCase):
-    def profile(self, smoke, variant):
-        source = self.root / (str(smoke) + variant) / TARGET
+    def profile(self, smoke, variant, *, evidence=False):
+        source = self.root / f"{smoke}-{variant}-{evidence}" / TARGET
         (self.city / "level.dat").write_bytes(b"seed")
-        member = self.frame_member() if variant != "A" else None
-        atlas_bench.stage(source, self.frame_binary(), member, self.city, variant, smoke, runtime=self.runtime,
+        member = self.frame_member(evidence=evidence) if variant != "A" else None
+        atlas_bench.stage(source, self.frame_binary(evidence=evidence), member, self.city, variant, smoke, runtime=self.runtime,
                           scenario="farm-idle-v1", mode="performance")
         run = source.parent / "run"
         nx_profiles.new(source, run)
@@ -50,6 +50,28 @@ class FrameLaunch(ControlFixture, unittest.TestCase):
         run = subprocess.run([BINARY, *args], text=True, capture_output=True)
         self.assertEqual(run.returncode == 0, success, run.stdout + run.stderr)
         return Path(run.stdout.strip())
+
+    def test_frame_requirements_round_trip(self):
+        for smoke in (False, True):
+            for variant in "ABC":
+                with self.subTest(smoke=smoke, variant=variant):
+                    root, boot = self.profile(smoke, variant, evidence=True)
+                    template = json.loads((root.parent.parent / TARGET / "bench.json").read_bytes())
+                    self.assertIn("frame_requirements", template)
+                    req = template["frame_requirements"]
+                    ids = ["appleskin_hzn", "zoom"] if variant == "A" else ["appleskin_hzn", "world_atlas", "zoom"]
+                    self.assertEqual([item["id"] for item in req["components"]], ids)
+                    expected = {"A": (None, None, None), "B": (True, 0, 0), "C": (True, 15, 1)}
+                    self.assertEqual((req["auto"], req["radar_mask"], req["expected_blips"]), expected[variant])
+                    self.assertEqual((req["backend"], req["render_path"]), ("deko3d", "wgpu"))
+                    launch = self.launch(root, boot)
+                    result = json.loads((launch / "bench.json").read_bytes())
+                    self.assertEqual(result["frame_requirements"], req)
+                    self.assertEqual(result["probes"], int(variant in ("B", "C")))
+                    self.assertNotEqual(result["capture"], template["capture"])
+                    reserved = json.loads((root.parent / "bench.json").read_bytes())
+                    self.assertNotEqual(result["capture"], reserved["capture"])
+                    self.assertEqual(reserved["frame_requirements"], req)
 
     def test_v3_launch_twice(self):
         for smoke in (False, True):
@@ -86,20 +108,24 @@ class FrameLaunch(ControlFixture, unittest.TestCase):
                         self.assertEqual(nx_profiles.inventory(root), before)
 
     def test_v3_rejects_before_scratch(self):
-        for smoke in (False, True):
-            with self.subTest(smoke=smoke):
-                self.reject_changes(smoke)
+        for evidence in (False, True):
+            for smoke in (False, True):
+                with self.subTest(smoke=smoke, evidence=evidence):
+                    self.reject_changes(smoke, evidence)
 
-    def reject_changes(self, smoke):
-        root, boot = self.profile(smoke, "B")
+    def reject_changes(self, smoke, evidence):
+        root, boot = self.profile(smoke, "B", evidence=evidence)
         old = self.launch(root, boot)
         (old / "route.started").touch()
         (root / "play/options.txt").write_bytes(b"keep")
         run = root.parent
         source = run / TARGET
         meta = json.loads((source / "bench.json").read_bytes())
+        self.assertEqual("frame_requirements" in meta, evidence)
         original = (source / "route.json").read_bytes()
-        for case in ("mode", "smoke", "variant", "capture", "command", "nbt", "marker", "extra",
+        new_cases = ("no_modes", "no_evidence", "boolean", "unknown", "empty", "wrong_mode", "missing",
+                     "id", "hash", "runtime", "mask", "extra_id") if evidence else ()
+        for case in (*new_cases, "mode", "smoke", "variant", "capture", "command", "nbt", "marker", "extra",
                      "probes", "world", "nro", "play", "build", "bench/horizon-mods.txt",
                      *atlas_bench.launch_files(smoke, True), "radar"):
             with self.subTest(case=case):
@@ -116,6 +142,26 @@ class FrameLaunch(ControlFixture, unittest.TestCase):
                     changed["sha256"][case] = digest(data)
                     if not case.startswith("bench/"):
                         (boot / case).write_bytes(data)
+                elif case == "no_modes":
+                    del changed["build"]["frame_modes"]
+                elif case == "no_evidence":
+                    del changed["build"]["frame_evidence"]
+                elif case in ("boolean", "unknown"):
+                    changed["build"]["frame_evidence"] = True if case == "boolean" else 2
+                elif case in ("empty", "wrong_mode"):
+                    changed["build"]["frame_modes"] = [] if case == "empty" else ["frames"]
+                elif case == "missing":
+                    del changed["frame_requirements"]
+                elif case in ("id", "hash", "runtime", "mask", "extra_id"):
+                    req = changed["frame_requirements"]
+                    if case == "extra_id":
+                        req["components"].append(req["components"][0])
+                    elif case == "mask":
+                        req["radar_mask"] = 15
+                    elif case == "runtime":
+                        req["runtime_sha256"] = digest(b"other")
+                    else:
+                        req["components"][0]["id" if case == "id" else "sha256"] = digest(b"other")
                 elif case == "command":
                     route["steps"]["1"] = ["chat /kill @s"]
                 elif case == "nbt":

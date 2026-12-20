@@ -6,6 +6,8 @@ use std::io;
 use std::path::PathBuf;
 
 pub struct FrameLaunch {
+    #[cfg_attr(not(target_os = "horizon"), allow(dead_code))]
+    pub requirements: Option<super::FrameRequirements>,
     pub capture: String,
     pub variant: char,
     pub smoke: bool,
@@ -13,6 +15,107 @@ pub struct FrameLaunch {
     pub manifest_sha256: [u8; 32],
     pub route_sha256: [u8; 32],
     pub result: PathBuf,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrameRequirements {
+    pub components: Vec<FrameComponent>,
+    pub runtime_sha256: String,
+    pub render_path: String,
+    pub backend: String,
+    pub auto: Option<bool>,
+    pub radar_mask: Option<u32>,
+    pub expected_blips: Option<u32>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrameComponent {
+    pub id: String,
+    pub version: String,
+    pub execution: String,
+    pub sha256: String,
+    pub probes: bool,
+}
+
+pub(super) fn check_capabilities(build: &Value) -> io::Result<()> {
+    if build.get("frame_evidence").is_none() && build.get("frame_modes").is_none() {
+        return Ok(());
+    }
+    check(
+        build["frame_evidence"] == 1
+            && build["frame_modes"] == serde_json::json!(["performance"])
+            && build["frame_route_version"] == 3
+            && build["capture_log"] == true
+            && build["features"].as_array().is_some_and(|features| {
+                features.iter().any(|f| f == "switch-mods")
+                    && features.iter().any(|f| f == "deko3d")
+            }),
+        "invalid frame capabilities",
+    )
+}
+
+fn requirements(
+    meta: &Value,
+    profile: &Pack,
+    variant: char,
+) -> io::Result<Option<FrameRequirements>> {
+    if meta["build"].get("frame_evidence").is_none() {
+        check(
+            meta.get("frame_requirements").is_none(),
+            "unexpected frame requirements",
+        )?;
+        return Ok(None);
+    }
+    let raw = &meta["frame_requirements"];
+    let req: FrameRequirements = serde_json::from_value(raw.clone())?;
+    let map = match variant {
+        'A' => (None, None, None),
+        'B' => (Some(true), Some(0), Some(0)),
+        _ => (Some(true), Some(15), Some(1)),
+    };
+    let files = &profile.index.files;
+    check(
+        // Require explicit nulls for disabled map fields.
+        serde_json::to_value(&req)? == *raw
+            && req.render_path == "wgpu"
+            && req.backend == "deko3d"
+            && (req.auto, req.radar_mask, req.expected_blips) == map
+            && files
+                .get("bench/horizon-wasm-std.wasm")
+                .is_some_and(|entry| entry.sha256 == req.runtime_sha256),
+        "unexpected frame requirements",
+    )?;
+    let mut components = req.components.iter();
+    for (id, name) in packages(variant) {
+        check(
+            components.next().is_some_and(|component| {
+                component.id == id
+                    && !component.version.trim().is_empty()
+                    && component.execution == "wasm"
+                    && component.probes == (id == "world_atlas")
+                    && files
+                        .get(&format!("bench/horizon-mods/{name}"))
+                        .is_some_and(|entry| entry.size > 0 && entry.sha256 == component.sha256)
+            }),
+            "unexpected frame component",
+        )?;
+    }
+    check(components.next().is_none(), "extra frame component")?;
+    Ok(Some(req))
+}
+
+const PACKAGES: [(&str, &str); 3] = [
+    ("appleskin_hzn", "appleskin_hzn-0.2.3.hmod"),
+    ("world_atlas", "world_atlas-0.4.1.hmod"),
+    ("zoom", "zoom-3.0.3.hmod"),
+];
+
+fn packages(variant: char) -> impl Iterator<Item = (&'static str, &'static str)> {
+    PACKAGES
+        .into_iter()
+        .filter(move |(id, _)| variant != 'A' || *id != "world_atlas")
 }
 
 const SETUP: [&str; 6] = [
@@ -117,7 +220,7 @@ pub(super) fn validate(
     smoke: bool,
     marker: &str,
     route: &str,
-) -> io::Result<(char, u32)> {
+) -> io::Result<(char, u32, Option<FrameRequirements>)> {
     let (variant, probes) = match meta["variant"].as_str() {
         Some("A") => ('A', 0),
         Some("B") => ('B', 1),
@@ -150,7 +253,6 @@ pub(super) fn validate(
     let files = &profile.index.files;
     let mods = "bench/horizon-mods/";
     let atlas = "bench/horizon-mods/.horizon-mod-data/world_atlas/";
-    let expected = ["appleskin_hzn-0.2.3.hmod", "zoom-3.0.3.hmod"];
     let radar = if variant == 'C' { "true" } else { "false" };
     let settings = [
         ("layer", "0"),
@@ -162,26 +264,16 @@ pub(super) fn validate(
         ("radar_items", radar),
         ("radar_players", radar),
     ];
-    let count = expected.len()
-        + if variant == 'A' {
-            0
-        } else {
-            1 + settings.len()
-        };
+    let count = packages(variant).count() + if variant == 'A' { 0 } else { settings.len() };
     check(
-        expected
-            .iter()
-            .all(|name| files.contains_key(&format!("{mods}{name}")))
-            && files.keys().filter(|name| name.starts_with(mods)).count() == count,
+        packages(variant).all(|(id, name)| {
+            files
+                .get(&format!("{mods}{name}"))
+                .is_some_and(|entry| id != "world_atlas" || entry.size > 0)
+        }) && files.keys().filter(|name| name.starts_with(mods)).count() == count,
         "unexpected frame packages",
     )?;
     if variant != 'A' {
-        check(
-            files
-                .get(&format!("{mods}world_atlas-0.4.1.hmod"))
-                .is_some_and(|entry| entry.size > 0),
-            "missing frame package",
-        )?;
         for (key, value) in settings {
             let hash = format!("{:x}", Sha256::digest(value.as_bytes()));
             check(
@@ -205,5 +297,5 @@ pub(super) fn validate(
         serde_json::to_string_pretty(&expected)? == route,
         "unexpected frame route",
     )?;
-    Ok((variant, probes))
+    Ok((variant, probes, requirements(meta, profile, variant)?))
 }

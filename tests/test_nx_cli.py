@@ -139,6 +139,30 @@ printf '%s\\n' "$@" > "$ARGS"
             self.assertEqual(Path(os.environ["CARGO_TARGET_DIR"]), existing)
             self.assertEqual((existing / "cached").read_bytes(), b"old")
 
+    def test_frame_capabilities(self):
+        manifest = self.root / "Cargo.toml"
+        header = "[workspace.metadata.switch]\ncapture-log = true\nframe-route-version = 3\n"
+        manifest.write_text(header)
+        old_build = nx_build.capabilities(self.root, "M")
+        self.assertNotIn("frame_evidence", old_build)
+        modes = 'frame-modes = ["performance"]\n'
+        evidence = "frame-evidence = 1\n"
+        manifest.write_text(header + modes + evidence)
+        new_build = nx_build.capabilities(self.root, "M")
+        self.assertEqual(new_build.get("frame_modes"), ["performance"])
+        self.assertEqual(new_build["frame_evidence"], 1)
+        self.assertNotIn("frame_modes", nx_build.capabilities(self.root, "BASE"))
+        for bad_header in (header.replace("true", "false"), header.replace("3", "2"), header.replace("3", "3.0")):
+            manifest.write_text(bad_header + modes + evidence)
+            with self.subTest(header=bad_header), self.assertRaises(ValueError):
+                nx_build.capabilities(self.root, "M")
+        for invalid in (modes, evidence, modes + "frame-evidence = true", modes + "frame-evidence = 2",
+                        evidence + "frame-modes = []", evidence + 'frame-modes = ["frames"]',
+                        evidence + 'frame-modes = ["performance", "performance"]'):
+            manifest.write_text(header + invalid)
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                nx_build.capabilities(self.root, "M")
+
     def test_frame_route_requires_archived_support_and_mods(self):
         manifest = self.root / "Cargo.toml"
         manifest.write_text("[workspace.metadata.switch]\ncapture-log = true\n")

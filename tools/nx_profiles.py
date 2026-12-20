@@ -165,12 +165,23 @@ def verified_inputs(source, files, *, profile=None):
     if variant not in VARIANTS or not isinstance(meta["smoke"], bool):
         raise ValueError("Invalid staged variant or smoke flag")
 
+    build = meta.get("build")
+    if (meta.get("route_version") != 3 and isinstance(build, dict)
+            and {"frame_modes", "frame_evidence"}.intersection(build)):
+        atlas_farm.build_info(build, variant, meta["release"]["revision"], meta["original"])
     if meta.get("route_version") == 3:
         farm_capture(meta)
         if variant in atlas_farm.ATLAS:
             path = (profile or source) / "bench/horizon-mods" / atlas_bench.atlas_filename()
             with local_file(path) as member:
                 atlas_bench.check_member(member)
+        if "frame_requirements" in meta:
+            packages = atlas_bench.frame_packages(variant)
+            for item in meta["frame_requirements"]["components"]:
+                mod = item["id"]
+                with local_file((profile or source) / "bench/horizon-mods" / packages[mod]) as stream:
+                    if atlas_bench.frame_version(stream, mod) != item["version"]:
+                        raise ValueError(f"Unexpected package version for {mod}")
     route = scenario(meta)
     with local_file(source / "route.json") as stream:
         if stream.read(len(route) + 1) != route or hashlib.sha256(route).hexdigest() != actual["route.json"]:
@@ -213,7 +224,7 @@ def new(template, run):
 def farm_capture(meta):
     if meta.get("route_version") == 3:
         return atlas_bench.validate_manifest(meta)["capture"]
-    if {"scenario", "mode", "probes"}.intersection(meta):
+    if {"scenario", "mode", "probes", "frame_requirements"}.intersection(meta):
         raise ValueError("Frame fields require route v3")
     farm, variant, capture = meta["farm"], meta["variant"], meta["capture"]
     if (farm not in ("dense", "sparse") or variant not in VARIANTS

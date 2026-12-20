@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import tomllib
 
+import atlas_farm
 import ryujinx
 
 
@@ -85,8 +86,12 @@ def capabilities(tree, channel):
     metadata = tomllib.loads((tree / "Cargo.toml").read_text())["workspace"].get("metadata", {})
     switch = metadata.get("switch", {})
     record = {"capture_log": switch.get("capture-log", False)}
-    if channel == "M" and switch.get("frame-route-version") == 3:
-        record["frame_route_version"] = 3
+    if channel == "M":
+        if type(switch.get("frame-route-version")) is int and switch["frame-route-version"] == 3:
+            record["frame_route_version"] = 3
+        declared = {name.replace("-", "_"): switch[name]
+                    for name in ("frame-modes", "frame-evidence") if name in switch}
+        record.update(atlas_farm.frame_capabilities(record | declared))
     return record
 
 

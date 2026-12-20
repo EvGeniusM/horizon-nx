@@ -15,6 +15,16 @@ def common_mods():
     return {name: sha for name, sha in ryujinx.MODS.items() if not name.startswith("world_atlas-")}
 
 
+def frame_capabilities(build):
+    if not {"frame_modes", "frame_evidence"}.intersection(build):
+        return {}
+    if (build.get("frame_modes") != ["performance"] or type(build.get("frame_evidence")) is not int
+            or build["frame_evidence"] != 1 or build.get("capture_log") is not True
+            or type(build.get("frame_route_version")) is not int or build["frame_route_version"] != 3):
+        raise ValueError("Invalid frame capabilities")
+    return {"frame_modes": ["performance"], "frame_evidence": 1}
+
+
 def build_info(build, variant, revision, original):
     """Only the Switch mod feature may differ between the two controls."""
     if build is None and variant not in EMPTY:
@@ -28,7 +38,10 @@ def build_info(build, variant, revision, original):
                        for s in [original, *build["inputs"].values()])):
         raise ValueError(f"{variant} requires a matching build.json")
     keys = ("features", "revision", "sha256", "inputs", "capture_log", "frame_route_version")
-    return {key: build[key] for key in keys if key in build}
+    capabilities = frame_capabilities(build)
+    if capabilities and (variant == "BASE" or "deko3d" not in features):
+        raise ValueError("Frame evidence requires a deko3d M build")
+    return {key: build[key] for key in keys if key in build} | capabilities
 
 
 def camera(steps, ticks, *, city):

@@ -187,25 +187,34 @@ class ControlFixture:
             (folder / "build.json").write_text(json.dumps(build))
         return nro
 
-    def frame_binary(self):
+    def frame_binary(self, *, evidence=False, version='1.2.3', override_id=None):
         mods = bench.ryujinx.MODS.copy()
         for name in bench.atlas_farm.common_mods():
-            (self.root / name).touch()
+            if evidence:
+                mod = override_id or name.split("-")[0]
+                with zipfile.ZipFile(self.root / name, "w") as z:
+                    z.writestr("horizon-mod.toml", f'id="{mod}"\nversion="{version}"')
+            else:
+                (self.root / name).touch()
             mods[name] = bench.digest(self.root / name)
         self.enterContext(patch.object(bench.ryujinx, "MODS", mods))
         nro = self.binary("0.3.6M")
         path = nro.parent / "build.json"
         build = json.loads(path.read_text())
+        if evidence:
+            build.update(frame_modes=["performance"], frame_evidence=1)
+            build["features"].append("deko3d")
         path.write_text(json.dumps(dict(build, frame_route_version=3, capture_log=True)))
         return nro
 
-    def frame_member(self, *, malformed=False):
+    def frame_member(self, *, malformed=False, evidence=False):
         member = self.root / "probe.hmod"
         wasm = b"atlasbench"
         with zipfile.ZipFile(member, "w") as z:
             z.writestr("mod.wasm", wasm)
             info = 'wasm="invalid"' if malformed else f'[wasm]\nsha512="{hashlib.sha512(wasm).hexdigest()}"'
-            z.writestr("horizon-mod.toml", f'id="world_atlas"\n{info}')
+            version = 'version="0.4.1"\n' if evidence else ""
+            z.writestr("horizon-mod.toml", f'id="world_atlas"\n{version}{info}')
         return member
 
 
@@ -232,6 +241,8 @@ class ControlProfileTest(ControlFixture, unittest.TestCase):
         route_bytes = (folder / "route.json").read_bytes()
         route = json.loads(route_bytes)
         self.assertEqual((meta["route_version"], meta["scenario"], meta["mode"]), (3, "farm-idle-v1", "performance"))
+        self.assertNotIn("frame_requirements", meta)
+        self.assertNotIn("frame_evidence", meta["build"])
         self.assertEqual(meta["probes"], 0)
         self.assertEqual(route["steps"]["106"], [f"chat /profiler mark farm_{meta['capture']}"])
         self.assertEqual(json.dumps(bench.route_for_manifest(meta), indent=2).encode(), route_bytes)
@@ -262,6 +273,17 @@ class ControlProfileTest(ControlFixture, unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench.validate_manifest(meta)
 
+    def test_frame_capabilities_keep_v2_route(self):
+        folder = self.root / bench.FOLDER
+        bench.stage(folder, self.frame_binary(evidence=True), None, self.city, "A", False,
+                    runtime=self.runtime, farm="dense")
+        meta = json.loads((folder / "bench.json").read_bytes())
+        self.assertEqual(meta["route_version"], 2)
+        self.assertNotIn("frame_requirements", meta)
+        bench.validate_manifest(meta)
+        with self.assertRaises(ValueError):
+            bench.validate_manifest(meta | {"frame_requirements": None})
+
     def test_invalid_idle_inputs_leave_no_directory(self):
         nro = self.frame_binary()
         folder = self.root / bench.FOLDER
@@ -281,6 +303,25 @@ class ControlProfileTest(ControlFixture, unittest.TestCase):
         reject("C", pair, self.runtime)
         reject("C", pair, self.frame_member(malformed=True))
         reject("A", pair, self.runtime)
+        self.frame_binary(evidence=True, version=" ")
+        reject("A", pair)
+        self.frame_binary(evidence=True, override_id="unexpected")
+        reject("A", pair)
+        self.frame_binary(evidence=True)
+        reject("B", pair, self.frame_member())
+        path = nro.parent / "build.json"
+        valid = json.loads(path.read_text())
+        for field, value in (("frame_modes", None), ("frame_evidence", None), ("frame_evidence", True),
+                             ("frame_evidence", 2), ("frame_modes", []), ("frame_modes", ["frames"]),
+                             ("features", ["switch-mods"])):
+            build = valid.copy()
+            if value is None:
+                del build[field]
+            else:
+                build[field] = value
+            path.write_text(json.dumps(build))
+            with self.subTest(field=field, value=value):
+                reject("A", pair)
         self.binary("0.3.6M")
         reject("A", pair)
 

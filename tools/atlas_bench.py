@@ -142,7 +142,7 @@ def route_for_manifest(meta: dict) -> dict:
                 or build["frame_route_version"] != 3 or build.get("capture_log") is not True):
             raise ValueError("Frame route v3 requires a matching build.json with capture logging")
         return atlas_farm.idle_route(capture, smoke)
-    if {"scenario", "mode", "probes"}.intersection(meta):
+    if {"scenario", "mode", "probes", "frame_requirements"}.intersection(meta):
         raise ValueError("Frame fields require route v3")
     return route(smoke, variant in atlas_farm.ATLAS, farm=farm, capture=capture, route_version=version)
 
@@ -162,6 +162,73 @@ def check_member(member):
     if (manifest.get("id") != "world_atlas" or b"atlasbench" not in wasm
             or not isinstance(info, dict) or hashlib.sha512(wasm).hexdigest() != info.get("sha512")):
         raise ValueError("Expected the instrumented World Atlas package")
+
+
+def frame_packages(variant):
+    names = list(atlas_farm.common_mods())
+    if variant in atlas_farm.ATLAS:
+        names.append(atlas_filename())
+    packages = {name.split("-")[0]: name for name in names}
+    expected = {"appleskin_hzn", "zoom"} | ({"world_atlas"} if variant in atlas_farm.ATLAS else set())
+    if set(packages) != expected or len(packages) != len(names):
+        raise ValueError("Unexpected frame package IDs")
+    return packages
+
+
+def frame_version(stream, mod):
+    try:
+        with zipfile.ZipFile(stream) as z:
+            if z.namelist().count("horizon-mod.toml") != 1:
+                raise ValueError("Expected one package manifest")
+            manifest = tomllib.loads(z.read("horizon-mod.toml").decode())
+    except zipfile.BadZipFile as error:
+        raise ValueError(f"Invalid frame package for {mod}") from error
+    version = manifest.get("version")
+    if manifest.get("id") != mod or not isinstance(version, str) or not version.strip():
+        raise ValueError(f"Invalid frame package identity for {mod}")
+    return version
+
+
+def frame_layout(variant, components):
+    atlas = variant in atlas_farm.ATLAS
+    return dict(components=components, runtime_sha256=RUNTIME_SHA256, render_path="wgpu", backend="deko3d",
+                auto=True if atlas else None, radar_mask={"A": None, "B": 0, "C": 15}[variant],
+                expected_blips={"A": None, "B": 0, "C": 1}[variant])
+
+
+def frame_requirements(meta: dict, packages: dict[str, Path]) -> dict:
+    if packages.keys() != frame_packages(meta["variant"]).keys():
+        raise ValueError("Unexpected frame package set")
+    components = []
+    for mod, path in sorted(packages.items()):
+        with path.open("rb") as stream:
+            version = frame_version(stream, mod)
+            stream.seek(0)
+            sha = hashlib.file_digest(stream, "sha256").hexdigest()
+        components.append(dict(id=mod, version=version, execution="wasm", sha256=sha, probes=mod == "world_atlas"))
+    return frame_layout(meta["variant"], components)
+
+
+def validate_requirements(meta, build):
+    if "frame_evidence" not in build:
+        if "frame_requirements" in meta:
+            raise ValueError("Unexpected frame requirements")
+        return
+    req = meta.get("frame_requirements")
+    components = req.get("components") if isinstance(req, dict) else None
+    packages = frame_packages(meta["variant"])
+    if not isinstance(components, list) or len(components) != len(packages):
+        raise ValueError("Invalid frame component count")
+    for item, (mod, name) in zip(components, sorted(packages.items())):
+        version = item.get("version") if isinstance(item, dict) else None
+        sha = meta["sha256"].get("bench/horizon-mods/" + name)
+        if (not isinstance(version, str) or not version.strip() or not isinstance(sha, str)
+                or not re.fullmatch("[0-9a-f]{64}", sha) or item.get("probes") is not (mod == "world_atlas")
+                or item != dict(id=mod, version=version, execution="wasm", sha256=sha, probes=mod == "world_atlas")):
+            raise ValueError(f"Invalid frame component for {mod}")
+    # JSON comparison distinguishes booleans, integers and floats.
+    if json.dumps(req, sort_keys=True) != json.dumps(frame_layout(meta["variant"], components), sort_keys=True):
+        raise ValueError("Invalid frame requirements")
 
 
 def launch_files(smoke, idle):
@@ -249,6 +316,10 @@ def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None,
     script = route_for_manifest(metadata)
 
     if idle:
+        if "frame_evidence" in build:
+            paths = {mod: member if mod == "world_atlas" else ryujinx.PACKAGES / name
+                     for mod, name in frame_packages(variant).items()}
+            metadata["frame_requirements"] = frame_requirements(metadata, paths)
         folder, game = create_profile(folder)
     shutil.copyfile(runtime, game / "horizon-wasm-std.wasm")
     mods = game / "horizon-mods"
@@ -601,6 +672,7 @@ def validate_manifest(meta):
         raise ValueError("unexpected route")
     legacy_coords = LEGACY_COORDS in hashes
     if route_version == 3:
+        validate_requirements(meta, build)
         if legacy_coords:
             raise ValueError("Coordinates HUD is unsupported in v3")
         for path, content in launch_files(meta["smoke"], True).items():

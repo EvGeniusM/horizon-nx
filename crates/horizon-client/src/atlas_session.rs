@@ -17,7 +17,7 @@ use pack::Pack;
 
 #[path = "atlas_session/frame_profile.rs"]
 mod frame_profile;
-pub use frame_profile::FrameLaunch;
+pub use frame_profile::{FrameLaunch, FrameRequirements};
 
 const MARK: &str = ".atlas-play-v1";
 const SAVE: &str = "saves/AtlasSpruce263";
@@ -151,6 +151,7 @@ impl Session {
         let farm = meta["farm"].as_str().unwrap_or_default();
         let prefix = format!("{farm}_{variant}_");
         let v3 = meta["route_version"] == 3;
+        frame_profile::check_capabilities(&meta["build"])?;
         // Only args.txt is covered by the launch hashes. Check this before scratch().
         #[cfg(target_os = "horizon")]
         if v3 {
@@ -167,7 +168,7 @@ impl Session {
                     || (!smoke
                         && meta["route_version"] == 2
                         && meta["smoke"] == false
-                        && ["scenario", "mode", "probes"]
+                        && ["scenario", "mode", "probes", "frame_requirements"]
                             .iter()
                             .all(|key| meta.get(*key).is_none())))
                 && old.strip_prefix(&prefix).is_some_and(|id| {
@@ -249,7 +250,8 @@ impl Session {
         let manifest = serde_json::to_vec_pretty(&meta)?;
         File::create_new(result.join("route.json"))?.write_all(route.as_bytes())?;
         File::create_new(result.join("bench.json"))?.write_all(&manifest)?;
-        let frame = frame.map(|(variant, probes)| FrameLaunch {
+        let frame = frame.map(|(variant, probes, requirements)| FrameLaunch {
+            requirements,
             capture: id,
             variant,
             smoke,

@@ -37,6 +37,52 @@ class FrameProfiles(ControlFixture, unittest.TestCase):
         self.assertEqual(error.exception.code, 2)
         self.assertFalse((self.root / args[-1]).exists())
 
+    def test_v2_rechecks_frame_build_before_new_and_archive(self):
+        template = self.root / atlas_bench.FOLDER
+        atlas_bench.stage(template, self.frame_binary(evidence=True), None, self.city, "A", False,
+                          runtime=self.runtime, farm="dense")
+        run = self.root / "run"
+        nx_profiles.new(template, run)
+        profile = run / atlas_bench.FOLDER
+        meta = json.loads((profile / "bench.json").read_bytes())
+        self.assertEqual(meta["route_version"], 2)
+        meta["build"]["features"].remove("deko3d")
+        for path in (profile, run):
+            (path / "bench.json").write_bytes(nx_profiles.encode(meta))
+        (run / "manifest.json").write_bytes(nx_profiles.encode(nx_profiles.inventory(profile)))
+
+        with self.subTest(action="new"):
+            with self.assertRaisesRegex(ValueError, "deko3d"):
+                nx_profiles.new(profile, self.root / "new")
+            self.assertFalse((self.root / "new").exists())
+        with self.subTest(action="archive"):
+            with self.assertRaisesRegex(ValueError, "deko3d"):
+                nx_profiles.archive(run, self.root / "boot", reusable=True)
+            self.assertFalse((self.root / "boot").exists())
+
+    def test_frame_requirements_recheck(self):
+        source = self.root / "template"
+        atlas_bench.stage(source, self.frame_binary(evidence=True), self.frame_member(evidence=True),
+                          self.city, "B", True, runtime=self.runtime, scenario="farm-idle-v1", mode="performance")
+        path = source / "bench.json"
+        original = path.read_bytes()
+        for case in ("id", "sha256", "version", "radar_mask", "missing", "extra", "runtime_sha256", "probes"):
+            meta = json.loads(original)
+            self.assertIn("frame_requirements", meta)
+            req = meta["frame_requirements"]
+            if case == "missing":
+                del meta["frame_requirements"]
+            elif case == "extra":
+                req["components"].append(req["components"][0])
+            elif case in ("radar_mask", "runtime_sha256"):
+                req[case] = 15 if case == "radar_mask" else "0" * 64
+            else:
+                req["components"][0][case] = 0 if case == "probes" else "0" * 64
+            path.write_bytes(nx_profiles.encode(meta))
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                nx_profiles.new(source, self.root / "run")
+            self.assertFalse((self.root / "run").exists())
+
     def test_v3_rechecks_package_after_hash_replacement(self):
         os.environ["HORIZON_BENCH_ROOT"] = str(self.root)
         nro = self.frame_binary()
