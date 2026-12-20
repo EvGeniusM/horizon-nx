@@ -1152,9 +1152,7 @@ impl ModsScreen {
             }
             // A control for the pad's crosshair to glide onto and its D-pad to
             // hop to: the row is the only thing here a controller can select.
-            crate::widgets::target(
-                [left as f32, top as f32, row_w as f32, ROW_H as f32],
-            );
+            crate::widgets::target([left as f32, top as f32, row_w as f32, ROW_H as f32]);
             let e = &self.entries[i];
             if self.selected == Some(i) {
                 let border = if self.list_focused { -1 } else { -8355712 };
@@ -1478,7 +1476,7 @@ mod tests {
         let list: Vec<(Installed, ModInfo)> = ["alpha", "beta", "gamma"]
             .map(|id| installed(id, id, None))
             .to_vec();
-        let mut screen = ModsScreen::new(320, 240, true, &mods(&list));
+        let screen = ModsScreen::new(320, 240, true, &mods(&list));
         let [lx, ly, lw, lh] = screen.geo().list;
         let row_w = lw - 6 - i32::from(screen.list_content() > lh) * SCROLLBAR_W;
         // The second visible row's centre, where a focus hop parks the pointer.
