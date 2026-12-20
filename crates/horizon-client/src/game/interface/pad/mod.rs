@@ -44,6 +44,67 @@ fn style_named(name: &str) -> Result<GlyphStyle> {
         })
 }
 
+#[cfg(any(test, target_os = "horizon"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PadObservation {
+    Neutral,
+    Active,
+    Unavailable,
+}
+
+#[cfg(any(test, target_os = "horizon"))]
+#[derive(Default)]
+pub(super) struct PadPoll {
+    active: bool,
+    changed: bool,
+}
+
+#[cfg(any(test, target_os = "horizon"))]
+impl PadPoll {
+    pub(super) fn feed(
+        connected: bool,
+        state: PadState,
+        peaks: [[f32; 2]; 2],
+        settings: &gamepad::PadSettings,
+    ) -> PadObservation {
+        let mut poll = Self::default();
+        poll.activity(state.active(settings));
+        for (stick, zone) in peaks
+            .into_iter()
+            .zip([settings.move_deadzone, settings.look_deadzone])
+        {
+            poll.activity(gamepad::radial(stick, zone) != [0.; 2]);
+        }
+        poll.finish(connected, sampler_disconnected())
+    }
+
+    pub(super) fn activity(&mut self, active: bool) {
+        self.active |= active;
+    }
+
+    pub(super) fn connection_changed(&mut self) {
+        self.changed = true;
+    }
+
+    pub(super) fn finish(self, connected: bool, disconnected: bool) -> PadObservation {
+        if self.active {
+            PadObservation::Active
+        } else if !connected || self.changed || disconnected {
+            PadObservation::Unavailable
+        } else {
+            PadObservation::Neutral
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "horizon"))]
+fn sampler_disconnected() -> bool {
+    #[cfg(all(target_os = "horizon", feature = "controllers"))]
+    return gilrs_core::horizon_sampler_disconnected();
+    #[cfg(not(all(target_os = "horizon", feature = "controllers")))]
+    false
+}
+
 /// The controllers and the state the game last acted on.
 #[derive(Default)]
 pub(super) struct Pads {
@@ -207,8 +268,11 @@ mod hardware {
 
     impl Pads {
         #[cfg(any(test, target_os = "horizon"))]
-        pub(super) fn frame_input(&mut self, _: &horizon_client::gamepad::PadSettings) -> bool {
-            false
+        pub(super) fn frame_input(
+            &mut self,
+            _: &horizon_client::gamepad::PadSettings,
+        ) -> super::PadObservation {
+            super::PadObservation::Unavailable
         }
 
         pub(super) fn read(&mut self) -> PadState {
@@ -426,20 +490,21 @@ impl Game<'_> {
         #[cfg(any(test, target_os = "horizon"))]
         if let Some(s) = &mut self.frame_session {
             let settings = &self.settings.controller;
-            let active = if let Some(state) = self.pad.feed {
-                state.active(settings)
-                    || self
-                        .pad
-                        .peaks
-                        .iter()
-                        .zip([settings.move_deadzone, settings.look_deadzone])
-                        .any(|(stick, zone)| gamepad::radial(*stick, zone) != [0.; 2])
+            let observed = if let Some(state) = self.pad.feed {
+                PadPoll::feed(
+                    self.pad.feed_source.is_some(),
+                    state,
+                    self.pad.peaks,
+                    settings,
+                )
             } else {
                 self.pad.frame_input(settings)
             };
-            if active || self.pad.injected.active(settings) {
-                s.intervention();
-            }
+            s.observe_input(if self.pad.injected.active(settings) {
+                PadObservation::Active
+            } else {
+                observed
+            });
             return;
         }
         self.pad.virtual_input = self.pad.injected != PadState::default();

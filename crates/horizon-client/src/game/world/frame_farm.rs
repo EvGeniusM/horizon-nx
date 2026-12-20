@@ -329,6 +329,9 @@ pub(super) fn flags(game: &Game<'_>) -> u32 {
     if client_pose(game).is_some_and(|pose| !pose_ok(pose)) {
         bits |= exclusion::INTERVENTION;
     }
+    if !game.camera_type.is_first_person() || !game.controls_camera() || game.studio.flying() {
+        bits |= exclusion::INTERVENTION;
+    }
     if game.mode != GameMode::Spectator || !game.controls_camera() {
         bits |= exclusion::FAILED;
     }

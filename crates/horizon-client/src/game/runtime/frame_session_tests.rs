@@ -10,8 +10,9 @@ fn v3_suppresses_capture_before_world_entry() {
     assert!(profile_capture::env_profile(false, named));
 }
 
-use frame_session::Session;
+use frame_session::{FailureCode, FailureStage, Session};
 use horizon_mod_runtime::frame_bench::wire::{CheckSource::Server, Reason};
+use pad::{PadObservation, PadPoll};
 use std::fs;
 use tempfile::tempdir;
 
@@ -123,7 +124,12 @@ fn client_input_and_shutdown() {
     }
     native_entity_refs::tests::with_client_game(|game| {
         let dir = tempdir().unwrap();
+        game.settings.extras.splitscreen = true;
+        assert!(game.split_enabled(false));
         game.frame_session = Some(Box::new(Session::opened(dir.path().into())));
+        assert!(!game.split_enabled(false));
+        game.settings.extras.splitscreen = false;
+        assert!(!game.split_enabled(true));
         assert!(!profile_capture::env_profile(
             game.frame_session.is_some(),
             Some(std::ffi::OsStr::new("/perf"))
@@ -149,9 +155,11 @@ fn client_input_and_shutdown() {
         }
         use horizon_client::gamepad::PadState;
         game.settings.controller.enabled = false;
+        // No routed controller. This must not mask focus loss or imply neutrality.
         game.pad.feed_from(None, PadState::default(), [[0.; 2]; 2]);
         game.poll_pads(&TestLoop);
         let s = game.frame_session.as_mut().unwrap();
+        assert_eq!(s.input, PadObservation::Unavailable);
         s.close_test();
         s.final_reply(Some(Session::ready(11200007, Server)))
             .unwrap();
@@ -219,6 +227,15 @@ fn client_input_and_shutdown() {
         }
         let dir = tempdir().unwrap();
         game.frame_session = Some(Box::new(Session::opened(dir.path().into())));
+        use horizon_client::camera::CameraType;
+        game.apply_camera_type(CameraType::ThirdPersonBack);
+        assert_ne!(frame_farm::flags(game) & flags::INTERVENTION, 0);
+        game.apply_camera_type(CameraType::FirstPerson);
+        assert_eq!(
+            game.frame_session.as_ref().unwrap().failure.unwrap().code,
+            FailureCode::Perspective
+        );
+        game.frame_session = Some(Box::new(Session::opened(dir.path().into())));
         game.player =
             Some(PlayerMotion::new(game.motion, Vec3::new(1456.5, 205., 1068.5)).unwrap());
         game.pitch = 45.;
@@ -233,4 +250,143 @@ fn client_input_and_shutdown() {
         assert_ne!(mask(dir.path()) & flags::INTERVENTION, 0);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     });
+}
+
+#[test]
+fn input_requires_observation() {
+    let dir = tempdir().unwrap();
+    let mut s = Session::opened(dir.path().into());
+    assert_eq!(
+        PadPoll::default().finish(true, false),
+        PadObservation::Neutral
+    );
+    assert_eq!(
+        PadPoll::default().finish(false, false),
+        PadObservation::Unavailable
+    );
+    assert_eq!(
+        PadPoll::default().finish(true, true),
+        PadObservation::Unavailable
+    );
+    assert_eq!(s.input, PadObservation::Unavailable);
+    s.observe_input(PadObservation::Neutral);
+    assert_eq!(s.input, PadObservation::Neutral);
+    let mut poll = PadPoll::default();
+    poll.connection_changed();
+    poll.connection_changed();
+    s.observe_input(poll.finish(true, false));
+    s.observe_input(PadObservation::Neutral);
+    assert_eq!(s.input, PadObservation::Unavailable);
+    assert!(s.failure.is_none());
+}
+
+#[test]
+fn transient_pad_activity_wins_over_disconnect() {
+    use horizon_client::gamepad::{PadSettings, PadState};
+    let settings = PadSettings::default();
+    let idle = PadState::default();
+    assert_eq!(
+        PadPoll::feed(true, idle, [[0.; 2]; 2], &settings),
+        PadObservation::Neutral
+    );
+    assert_eq!(
+        PadPoll::feed(false, idle, [[0.; 2], [0.9, 0.]], &settings),
+        PadObservation::Active
+    );
+    for state in [
+        PadState {
+            buttons: 1,
+            ..Default::default()
+        },
+        PadState {
+            right: [0.9, 0.],
+            ..Default::default()
+        },
+    ] {
+        let mut poll = PadPoll::default();
+        poll.activity(state.active(&settings));
+        poll.activity(PadState::default().active(&settings));
+        poll.connection_changed();
+        let mut s = Session::opened(std::path::PathBuf::new());
+        s.observe_input(poll.finish(false, true));
+        s.observe_input(PadObservation::Neutral);
+        assert_eq!(s.input, PadObservation::Active);
+        assert_eq!(s.failure.unwrap().code, FailureCode::Input);
+    }
+}
+
+#[test]
+fn camera_change_is_latched() {
+    let mut s = Session::opened(std::path::PathBuf::new());
+    s.observe_camera(true);
+    s.observe_camera(false);
+    assert_eq!(s.failure.unwrap().code, FailureCode::Perspective);
+}
+
+#[test]
+fn first_failure_survives_shutdown() {
+    for stage in [
+        FailureStage::Setup,
+        FailureStage::Warmup,
+        FailureStage::Window,
+        FailureStage::Final,
+    ] {
+        let dir = tempdir().unwrap();
+        let mut s = Session::preparing_test(dir.path().into());
+        if stage == FailureStage::Warmup {
+            s.warmup_test();
+        } else if stage != FailureStage::Setup {
+            s.open_test();
+        }
+        if stage == FailureStage::Final {
+            s.close_test();
+        }
+        s.exclude(flags::FOCUS_LOST);
+        s.intervention();
+        s.finish(Reason::Incomplete).unwrap();
+        s.finish(Reason::Complete).unwrap();
+        let failure = s.failure.unwrap();
+        assert_eq!(failure.stage, stage);
+        assert_eq!(failure.code, FailureCode::Focus);
+    }
+}
+
+#[test]
+fn overflow_precedes_late_focus() {
+    use horizon_mod_runtime::frame_bench::wire::CheckSource::Client;
+    // Lose the first row either while advancing or on the closing edge itself.
+    for advanced in [4097, 4096] {
+        let dir = tempdir().unwrap();
+        let mut s = Session::opened(dir.path().into());
+        for i in 1..=advanced {
+            s.advance_window(5_000_005 + i, |_| panic!("unexpected check"))
+                .unwrap();
+        }
+        if advanced == 4097 {
+            s.exclude(flags::FOCUS_LOST);
+        } else {
+            assert!(s.failure.is_none());
+        }
+        s.advance_window(11_000_005, |_| Ok(Session::ready(11_000_005, Client)))
+            .unwrap();
+        s.exclude(flags::FOCUS_LOST);
+        s.final_reply(Some(Session::ready(11_000_006, Server)))
+            .unwrap();
+        let csv = fs::read_to_string(dir.path().join("frames-v1.csv")).unwrap();
+        assert!(csv.ends_with(",overflow\n"));
+        assert!(!dir.path().join("route.done").exists());
+        let failure = s.failure.unwrap();
+        assert_eq!(failure.code, FailureCode::Overflow);
+        assert_eq!(failure.stage, FailureStage::Window);
+    }
+}
+
+#[test]
+fn closing_check_failure_belongs_to_final() {
+    let dir = tempdir().unwrap();
+    let mut s = Session::opened(dir.path().into());
+    let result = s.advance_window(11_000_005, |_| Err(frame_farm::FarmError::Herd));
+    assert!(result.is_err());
+    s.finish(Reason::Incomplete).unwrap();
+    assert_eq!(s.failure.unwrap().stage, FailureStage::Final);
 }

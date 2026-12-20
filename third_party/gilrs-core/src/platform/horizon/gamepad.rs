@@ -182,6 +182,15 @@ pub struct Gilrs {
     stop: Arc<AtomicBool>,
 }
 
+thread_local! {
+    static SAMPLER_DISCONNECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the current reader thread observed the sampler channel closing.
+pub fn horizon_sampler_disconnected() -> bool {
+    SAMPLER_DISCONNECTED.get()
+}
+
 impl Gilrs {
     pub(crate) fn new() -> Result<Self, PlatformError> {
         // SAFETY: libnx accepts one to eight players and the standard style set.
@@ -214,6 +223,7 @@ impl Gilrs {
             .stack_size(64 << 10)
             .spawn(move || sample(npads, &sender, &stopped))
             .map_err(|e| PlatformError::Other(Box::new(e)))?;
+        SAMPLER_DISCONNECTED.set(false);
         Ok(Gilrs {
             gamepads,
             samples,
@@ -229,7 +239,11 @@ impl Gilrs {
                         return Some(event);
                     }
                 }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    SAMPLER_DISCONNECTED.set(true);
+                    return None;
+                }
             }
         }
     }

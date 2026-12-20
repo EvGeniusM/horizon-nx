@@ -216,7 +216,12 @@ impl Game<'_> {
             .as_ref()
             .is_some_and(|r| r.entity_id == camera_id);
         if let Some(r) = self.remote.as_mut() {
-            r.camera = camera_after_packet(r.camera, r.entity_id, camera_id, in_level);
+            let next = camera_after_packet(r.camera, r.entity_id, camera_id, in_level);
+            #[cfg(any(test, target_os = "horizon"))]
+            if let Some(s) = &mut self.frame_session {
+                s.observe_camera(r.camera != next);
+            }
+            r.camera = next;
         }
         // Minecraft.setCameraEntity, for an entity the level holds.
         if in_level || player {

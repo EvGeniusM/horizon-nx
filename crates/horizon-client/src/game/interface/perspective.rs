@@ -292,6 +292,10 @@ impl Game<'_> {
         self.requested_camera_type.take();
         let previous = self.camera_type;
         self.camera_type = camera_type;
+        #[cfg(any(test, target_os = "horizon"))]
+        if let Some(s) = &mut self.frame_session {
+            s.observe_camera(previous != camera_type);
+        }
         if previous.is_first_person() != camera_type.is_first_person() {
             self.check_entity_post_effect(camera_type.is_first_person());
         }

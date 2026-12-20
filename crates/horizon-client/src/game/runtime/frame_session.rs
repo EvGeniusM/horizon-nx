@@ -5,6 +5,7 @@ use super::{
     Game,
     frame_farm::{self, Farm, FarmError},
     frame_window::{Edge, FrameWindow, WRITE_BUFFER_BYTES},
+    pad::PadObservation,
 };
 use horizon_mod_runtime::frame_bench::{
     Draw, flags,
@@ -29,7 +30,37 @@ enum Stage {
     Finished,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FailureStage {
+    Setup,
+    Warmup,
+    Window,
+    Final,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FailureCode {
+    Focus,
+    Input,
+    Perspective,
+    Paused,
+    World,
+    Loading,
+    Failed,
+    Timeout,
+    Incomplete,
+    Overflow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Failure {
+    pub(super) stage: FailureStage,
+    pub(super) code: FailureCode,
+}
+
 pub(super) struct Session {
+    pub(super) input: PadObservation,
+    pub(super) failure: Option<Failure>,
     result: PathBuf,
     id: RunId,
     pub(super) route_sha256: [u8; 32],
@@ -39,7 +70,7 @@ pub(super) struct Session {
     farm: Farm,
     window: FrameWindow,
     opened: bool,
-    invalid: bool,
+    input_observed: bool,
 }
 
 fn failed(e: impl std::fmt::Debug) -> io::Error {
@@ -54,6 +85,8 @@ impl Session {
         route_sha256: [u8; 32],
     ) -> Self {
         Self {
+            input: PadObservation::Unavailable,
+            failure: None,
             result,
             id: meta.run_id,
             route_sha256,
@@ -63,7 +96,7 @@ impl Session {
             farm: Farm::new(Vec::new()),
             window: FrameWindow::new(meta, smoke),
             opened: false,
-            invalid: false,
+            input_observed: false,
         }
     }
     #[cfg(target_os = "horizon")]
@@ -139,11 +172,64 @@ impl Session {
         }
         Ok(())
     }
+    pub(super) fn fail_once(&mut self, code: FailureCode) {
+        let stage = match self.stage {
+            Stage::Armed | Stage::Server | Stage::Client => FailureStage::Setup,
+            Stage::Measuring if !self.opened => FailureStage::Warmup,
+            Stage::Measuring => FailureStage::Window,
+            Stage::Final(_) => FailureStage::Final,
+            Stage::Finished => return,
+        };
+        self.failure.get_or_insert(Failure { stage, code });
+    }
+
+    pub(super) fn observe_input(&mut self, state: PadObservation) {
+        if self.stage == Stage::Measuring {
+            // No sample yet is unavailable, but only a real gap sticks.
+            if !self.input_observed
+                || state == PadObservation::Active
+                || self.input == PadObservation::Neutral
+            {
+                self.input = state;
+            }
+            self.input_observed = true;
+        }
+        if state == PadObservation::Active {
+            self.intervention();
+        }
+    }
+
+    pub(super) fn observe_camera(&mut self, changed: bool) {
+        if changed && self.stage == Stage::Measuring {
+            self.fail_once(FailureCode::Perspective);
+            self.exclude(flags::INTERVENTION);
+        }
+    }
+
+    fn exclude_world(&mut self, bits: u32) {
+        // Only camera and pose checks set INTERVENTION in frame_farm.
+        if bits & flags::INTERVENTION != 0 {
+            self.fail_once(FailureCode::Perspective);
+        }
+        self.exclude(bits);
+    }
+
     pub(super) fn exclude(&mut self, bits: u32) {
         // During setup only explicit input/focus events reach this method.
-        // World flags are sampled by observe_frame only once the client is ready.
         if bits != 0 && !matches!(self.stage, Stage::Armed | Stage::Finished) {
-            self.invalid = true;
+            self.fail_once(if bits & flags::FOCUS_LOST != 0 {
+                FailureCode::Focus
+            } else if bits & flags::INTERVENTION != 0 {
+                FailureCode::Input
+            } else if bits & flags::WORLD_CHANGED != 0 {
+                FailureCode::World
+            } else if bits & flags::PAUSED != 0 {
+                FailureCode::Paused
+            } else if bits & flags::LOADING != 0 {
+                FailureCode::Loading
+            } else {
+                FailureCode::Failed
+            });
             self.window.exclude(bits);
         }
     }
@@ -161,15 +247,26 @@ impl Session {
             return Ok(());
         }
         let at = self.time(now)?;
-        self.exclude(frame_farm::flags(game));
-        match self.window.boundary(at).map_err(failed)? {
+        self.exclude_world(frame_farm::flags(game));
+        self.advance_window(at, |farm| farm.client_check(game, at))
+    }
+    pub(super) fn advance_window(
+        &mut self,
+        at: u64,
+        client_check: impl FnOnce(&Farm) -> Result<Check, FarmError>,
+    ) -> io::Result<()> {
+        let edge = self.window.boundary(at).map_err(failed)?;
+        if matches!(edge, Edge::Advanced | Edge::Closed) && self.window.overflowed() {
+            self.fail_once(FailureCode::Overflow);
+        }
+        match edge {
             Edge::CheckBeforeOpen | Edge::Closed => {
-                self.window
-                    .check(self.farm.client_check(game, at).map_err(failed)?)
-                    .map_err(failed)?;
-                if self.opened {
+                if edge == Edge::Closed {
                     self.stage = Stage::Final(at);
                 }
+                self.window
+                    .check(client_check(&self.farm).map_err(failed)?)
+                    .map_err(failed)?;
             }
             Edge::Opened => self.opened = true,
             _ => {}
@@ -197,6 +294,12 @@ impl Session {
         if self.stage == Stage::Finished {
             return Ok(());
         }
+        match reason {
+            Reason::Complete => {}
+            Reason::Timeout => self.fail_once(FailureCode::Timeout),
+            Reason::Incomplete => self.fail_once(FailureCode::Incomplete),
+            Reason::Overflow => self.fail_once(FailureCode::Overflow),
+        }
         self.stage = Stage::Finished;
         if reason != Reason::Complete {
             log::warn!("Atlas Bench {}: {reason:?}", self.id.as_str());
@@ -219,7 +322,7 @@ impl Session {
         if len != out.len || hash.finalize() != out.hash.finalize() {
             return Err(failed("frame export mismatch"));
         }
-        if reason == Reason::Complete && !self.invalid && !self.window.overflowed() {
+        if reason == Reason::Complete && self.failure.is_none() {
             let path = self.result.join("route.done");
             let mut done = File::create_new(&path)?;
             if let Err(e) = done
@@ -267,7 +370,7 @@ impl Game<'_> {
         {
             let bits = frame_farm::flags(self);
             if let Some(s) = &mut self.frame_session {
-                s.exclude(bits)
+                s.exclude_world(bits)
             }
         }
     }
@@ -331,16 +434,20 @@ impl Session {
         s.open_test();
         s
     }
-    pub(super) fn open_test(&mut self) {
+    pub(super) fn warmup_test(&mut self) {
         use horizon_mod_runtime::frame_bench::wire::CheckSource::*;
         self.window.check(Self::ready(1, Server)).unwrap();
         self.window.check(Self::ready(2, Client)).unwrap();
         self.window.boundary(3).unwrap();
+        self.stage = Stage::Measuring;
+    }
+    pub(super) fn open_test(&mut self) {
+        use horizon_mod_runtime::frame_bench::wire::CheckSource::Client;
+        self.warmup_test();
         assert_eq!(self.window.boundary(5000003), Ok(Edge::CheckBeforeOpen));
         self.window.check(Self::ready(5000004, Client)).unwrap();
         assert_eq!(self.window.boundary(5000005), Ok(Edge::Opened));
         self.opened = true;
-        self.stage = Stage::Measuring;
     }
     pub(super) fn close_test(&mut self) {
         use horizon_mod_runtime::frame_bench::wire::CheckSource::Client;

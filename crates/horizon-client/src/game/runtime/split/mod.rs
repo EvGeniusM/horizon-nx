@@ -73,6 +73,16 @@ pub(super) fn options_path() -> Option<PathBuf> {
 }
 
 impl Game<'_> {
+    pub(super) fn split_enabled(&self, forced: bool) -> bool {
+        // The benchmark needs the raw event queue, even with no guests.
+        // Routing first would consume taps and disconnects between polls.
+        #[cfg(any(test, target_os = "horizon"))]
+        if self.frame_session.is_some() {
+            return false;
+        }
+        self.settings.extras.splitscreen || forced
+    }
+
     /// An error stops the event loop, as ever, but not in another splitscreen player's game:
     /// that player drops out (`Split::drop_out`), the others play on.
     pub(in crate::game) fn exit_on_error(&self, event_loop: &dyn super::event_loop::EventLoopCtl) {
@@ -744,7 +754,7 @@ impl ApplicationHandler for Split<'_> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let on = self.host.settings.extras.splitscreen || self.forced;
+        let on = self.host.split_enabled(self.forced);
         // Only splitscreen places windows on monitors. Listing them is a round trip to the
         // window server (macOS: 0.1-0.3 ms, more on a busy machine), so not every frame.
         if (on || !self.surfaces.is_empty())

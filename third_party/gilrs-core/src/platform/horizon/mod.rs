@@ -13,7 +13,7 @@ mod gamepad;
 
 pub use self::ff::Device as FfDevice;
 pub use self::ff::{HorizonRumble, HorizonRumbleStep};
-pub use self::gamepad::{native_ev_codes, EvCode, Gamepad, Gilrs};
+pub use self::gamepad::{horizon_sampler_disconnected, native_ev_codes, EvCode, Gamepad, Gilrs};
 
 // The npad's stick Y axis points up.
 pub const IS_Y_AXIS_REVERSED: bool = false;

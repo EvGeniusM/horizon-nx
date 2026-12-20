@@ -13,7 +13,7 @@ mod platform;
 pub mod utils;
 
 #[cfg(target_os = "horizon")]
-pub use platform::{HorizonRumble, HorizonRumbleStep};
+pub use platform::{horizon_sampler_disconnected, HorizonRumble, HorizonRumbleStep};
 
 /// True, if Y axis of sticks commonly points downwards.
 pub const IS_Y_AXIS_REVERSED: bool = platform::IS_Y_AXIS_REVERSED;

@@ -8135,6 +8135,10 @@ impl Game<'_> {
         } else {
             0.0
         };
+        #[cfg(any(test, target_os = "horizon"))]
+        if let Some(s) = &mut self.frame_session {
+            s.observe_camera(view != vanilla || self.posed_roll != 0.);
+        }
         // What faces the camera (particles, item sprites, block entity text) faces a mod's.
         // A spectated entity's view is not the local player's yaw and pitch
         // (`Camera.setup` reads the camera entity), so it is kept too.
