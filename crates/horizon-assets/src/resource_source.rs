@@ -324,7 +324,21 @@ impl ResourceSource {
                 .filter(|entry| entry.path().is_dir())
                 .map(|entry| entry.file_name().to_string_lossy().into_owned())
                 .collect();
+            // A sparse staged mod-content root holds only its generated tables:
+            // the namespaces (every `assets` one, the sounds among them) live
+            // in its base folder (#12774).
+            if let Some(base) = horizon_core::staged_root::base(root) {
+                names.extend(
+                    fs::read_dir(base.join(top))
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter(|entry| entry.path().is_dir())
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned()),
+                );
+            }
             names.sort();
+            names.dedup();
             return names;
         }
         fn collect<'a>(names: impl Iterator<Item = &'a str>, top: &str) -> Vec<String> {

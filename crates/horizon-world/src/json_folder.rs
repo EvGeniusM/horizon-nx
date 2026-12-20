@@ -67,9 +67,10 @@ fn read_uncached(dir: &Path) -> io::Result<Arc<Folder>> {
         None => list(dir)?
             .into_iter()
             .map(|(name, path)| {
+                // The error replays later, away from the read: name the file.
                 let bytes = fs::read(&path)
                     .map(Vec::into_boxed_slice)
-                    .map_err(|e| (e.kind(), e.to_string()));
+                    .map_err(|e| (e.kind(), format!("{}: {e}", path.display())));
                 File { name, path, bytes }
             })
             .collect(),
@@ -114,7 +115,7 @@ pub fn read(dir: &Path) -> io::Result<Arc<Folder>> {
             .map_err(|(kind, message)| io::Error::new(kind, message));
     }
 
-    let result = read_uncached(dir).map_err(|e| (e.kind(), e.to_string()));
+    let result = read_uncached(dir).map_err(|e| (e.kind(), format!("{}: {e}", dir.display())));
     {
         let mut published = flight.result.lock().unwrap_or_else(|e| e.into_inner());
         *published = Some(result.clone());
@@ -143,7 +144,7 @@ fn prepared(dir: &Path) -> Option<Vec<File>> {
                 path: dir.join(format!("{name}.json")),
                 bytes: bytes
                     .map(Vec::into_boxed_slice)
-                    .map_err(|e| (e.kind(), e.to_string())),
+                    .map_err(|e| (e.kind(), format!("{full}: {e}"))),
             })
         })
         .collect();
@@ -227,12 +228,21 @@ pub fn list(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
     // A sparse staged mod-content root lists its own files plus the base's;
     // see `horizon_core::staged_root`.
     if let Some(base) = horizon_core::staged_root::base(dir) {
-        // The staged folder may not exist at all: what it holds wins, the
-        // base supplies the rest.
-        let mut named = list_here(dir).unwrap_or_default();
-        for entry in list_here(&base)? {
-            if !named.iter().any(|(n, _)| *n == entry.0) {
-                named.push(entry);
+        // Either root may not hold the folder at all (the mod's `c` namespaces
+        // exist only in the staged tree; the vanilla ones only in the base):
+        // a folder one root holds is still a folder. What the staged tree
+        // holds wins, the base supplies the rest.
+        let (mut named, extra) = match (list_here(dir), list_here(&base)) {
+            (Ok(named), Ok(extra)) => (named, Some(extra)),
+            (Ok(named), Err(e)) if e.kind() == std::io::ErrorKind::NotFound => (named, None),
+            (Err(e), Ok(extra)) if e.kind() == std::io::ErrorKind::NotFound => (extra, None),
+            (Err(e), _) | (_, Err(e)) => return Err(e),
+        };
+        if let Some(extra) = extra {
+            for entry in extra {
+                if !named.iter().any(|(n, _)| *n == entry.0) {
+                    named.push(entry);
+                }
             }
         }
         named.sort_by(|a, b| a.0.cmp(&b.0));
