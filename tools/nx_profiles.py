@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
+from itertools import groupby
 import json
 import os
 from pathlib import Path
@@ -40,16 +41,20 @@ def directory(path, create=False):
         os.close(fd)
 
 
+def file_at(parent, path, mode="rb"):
+    def opener(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+
+    stream = open(path.name, mode, opener=opener)
+    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        stream.close()
+        raise ValueError(f"Not a regular file: {path}")
+    return stream
+
+
 def local_file(path, mode="rb"):
     with directory(path.parent, create=mode == "xb") as parent:
-        def opener(name, flags):
-            return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-
-        stream = open(path.name, mode, opener=opener)
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            stream.close()
-            raise ValueError(f"Not a regular file: {path}")
-        return stream
+        return file_at(parent, path, mode)
 
 
 def write(path, data):
@@ -75,7 +80,7 @@ def inventory(folder):
                 dirs.append(str(Path(base) / name) + "/")
             for name in names:
                 relative = str(Path(base) / name)
-                with local_file(folder / relative) as stream:
+                with file_at(fd, folder / relative) as stream:
                     files[relative] = {"size": os.fstat(stream.fileno()).st_size,
                                        "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
     return {"files": dict(sorted(files.items())), "dirs": sorted(dirs)}
@@ -90,18 +95,25 @@ def differences(expected, actual):
 
 
 def transfer(source, target, missing, replacements=None):
+    def destination(name):
+        path = target / name
+        return path if name.endswith("/") else path.parent
+
     copied = []
-    for name in sorted(missing, key=lambda n: (n.lower().endswith(".nro"), n)):
-        if name.endswith("/"):
-            with directory(target / name, create=True):
-                pass
-            continue
-        if replacements and name in replacements:
-            write(target / name, replacements[name])
-        else:
-            with local_file(source / name) as src, local_file(target / name, "xb") as dst:
-                shutil.copyfileobj(src, dst)
-        copied.append(name)
+    ordered = sorted(missing, key=lambda n: (n.lower().endswith(".nro"), n))
+    # Reuse the open directory only for consecutive entries, keeping NROs last.
+    for folder, entries in groupby(ordered, destination):
+        with directory(folder, create=True) as parent:
+            for name in entries:
+                if name.endswith("/"):
+                    continue
+                if replacements and name in replacements:
+                    with file_at(parent, target / name, "xb") as dst:
+                        dst.write(replacements[name])
+                else:
+                    with local_file(source / name) as src, file_at(parent, target / name, "xb") as dst:
+                        shutil.copyfileobj(src, dst)
+                copied.append(name)
     return copied
 
 

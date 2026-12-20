@@ -115,9 +115,14 @@ class FrameRun(ControlFixture, unittest.TestCase):
         reject(ready=checks[:-1] + [(12270000, "server")])
         reject(ready=checks[:3] + [(5899999, "client"), checks[-1]])
         record()
+        log.write_text(log.read_text() + "wasm mod zoom: export 23: initialized\n")
+        self.assertTrue(check()["valid"])
         for path, replacement in [
             (log, "Horizon: Atlas Bench capture other"),
             (log, log.read_text() + "wasm refusal: stopped"),
+            (log, log.read_text() + "WARN wasm mod zoom refused: initialization failed"),
+            (log, log.read_text() + "WARN wasm depth refusal: nested past depth 64"),
+            (log, log.read_text() + "WARN wasm mod zoom export 23: busy"),
             (log, log.read_text() + "wasm mod example stopped its group"),
             (done, done.read_text() + "\n"),
             (route, route.read_text().replace(capture, "other")),

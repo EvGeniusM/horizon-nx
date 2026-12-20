@@ -123,6 +123,73 @@ def windows(path):
     return subprocess.check_output(["wslpath", "-w", str(path)], text=True).strip()
 
 
+def profile_root():
+    local = subprocess.check_output(["powershell.exe", "-NoProfile", "-Command",
+                                     "$env:LOCALAPPDATA"], text=True).strip()
+    root = Path(subprocess.check_output(["wslpath", "-u", local], text=True).strip()) / "HorizonNX"
+    root.mkdir(exist_ok=True)
+    return root
+
+
+def new_profile(root, *, prefix="036M-", offline=False):
+    template = root / "Ryujinx"
+    firmware = Path("bis/system/Contents/registered")
+    if not (template / firmware).is_dir() or not (template / "system/prod.keys").is_file():
+        raise ValueError(f"Configure the private Ryujinx template at {template} first")
+    profile = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
+    (profile / "system").mkdir()
+    (shutil.copyfile if offline else os.link)(template / "system/prod.keys", profile / "system/prod.keys")
+    shutil.copytree(template / firmware, profile / firmware)
+    shutil.copyfile(template / "Config.json", profile / "Config.json")
+    if offline:
+        offline_config(profile, prepare=True)
+    return profile
+
+
+# Ryujinx v73 rejects a string multiplayer mode and restores network-enabled defaults.
+OFFLINE = dict(enable_discord_integration=False, check_updates_on_start=False,
+               update_checker_type="Off", enable_internet_access=False, multiplayer_mode=0,
+               show_confirm_exit=False)
+
+
+def offline_config(profile, *, prepare=False):
+    path = profile / "Config.json"
+    if any(profile.glob("Config.json.*.invalid")):
+        raise ValueError(f"Ryujinx rejected {path}")
+    config = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(config, dict):
+        raise ValueError(f"Expected settings object in {path}")
+    for key, value in OFFLINE.items():
+        if type(config.get(key)) is not type(value):
+            raise ValueError(f"Unexpected {key} in {path}")
+        if not prepare and config[key] != value:
+            raise ValueError(f"Offline setting {key} changed in {path}")
+    if prepare:
+        config.update(OFFLINE)
+        path.write_text(json.dumps(config, indent=2))
+
+
+def launch(exe, profile, log_path, *, timeout=None):
+    env = lab.game_env(
+        HORIZON_HOME=tempfile.mkdtemp(dir=profile),
+        HORIZON_LAUNCHER_HOME=tempfile.mkdtemp(dir=profile),
+        XDG_DATA_HOME=tempfile.mkdtemp(dir=profile),
+        XDG_CONFIG_HOME=tempfile.mkdtemp(dir=profile),
+    )
+    if timeout is not None:
+        # Windows programs launched from WSL only inherit explicitly forwarded variables.
+        # Fallback for HTTP clients if Ryujinx restores its default settings.
+        env.update(dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"), "http://127.0.0.1:1"))
+        env["NO_PROXY"] = "localhost,127.0.0.1"
+        env["WSLENV"] = ("HORIZON_HOME/p:HORIZON_LAUNCHER_HOME/p:XDG_DATA_HOME/p:XDG_CONFIG_HOME/p:"
+                         "HORIZON_NO_AUDIO:HORIZON_LAUNCHER_NO_SELF_UPDATE:HORIZON_TEST_LOOPBACK:"
+                         "HTTP_PROXY:HTTPS_PROXY:ALL_PROXY:NO_PROXY")
+    with log_path.open("ab") as log:
+        return subprocess.run(
+            [exe, "-r", windows(profile), windows(profile / "sdcard/horizon.nro")],
+            cwd=profile, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=timeout)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify", action="store_true")
@@ -141,10 +208,7 @@ def main():
         return
     if not args.exe.is_file():
         parser.error(f"Missing {args.exe}")
-    local = subprocess.check_output(["powershell.exe", "-NoProfile", "-Command",
-                                     "$env:LOCALAPPDATA"], text=True).strip()
-    root = Path(subprocess.check_output(["wslpath", "-u", local], text=True).strip()) / "HorizonNX"
-    root.mkdir(exist_ok=True)
+    root = profile_root()
     if args.resume:
         profile = args.resume.resolve()
         if profile.parent != root or not profile.name.startswith("036M-"):
@@ -155,31 +219,17 @@ def main():
         verify_profile(profile, MODS)
         ensure_client(profile / "sdcard")
     else:
-        template = root / "Ryujinx"
-        firmware = Path("bis/system/Contents/registered")
-        if not (template / firmware).is_dir() or not (template / "system/prod.keys").is_file():
-            parser.error(f"Configure the private Ryujinx template at {template} first")
-        profile = Path(tempfile.mkdtemp(prefix="036M-", dir=root))
-        (profile / "system").mkdir()
-        os.link(template / "system/prod.keys", profile / "system/prod.keys")
-        shutil.copytree(template / firmware, profile / firmware)
-        shutil.copyfile(template / "Config.json", profile / "Config.json")
+        try:
+            profile = new_profile(root)
+        except ValueError as exc:
+            parser.error(str(exc))
         stage(profile, nro, PACKAGES, args.resources)
     print("Ryujinx profile:", windows(profile), flush=True)
-    env = lab.game_env(
-        HORIZON_HOME=tempfile.mkdtemp(dir=profile),
-        HORIZON_LAUNCHER_HOME=tempfile.mkdtemp(dir=profile),
-        XDG_DATA_HOME=tempfile.mkdtemp(dir=profile),
-        XDG_CONFIG_HOME=tempfile.mkdtemp(dir=profile),
-    )
     previous = reports(profile)
     path = game_log(profile)
     if path.exists():
         path.rename(path.with_name(f"log-{path.stat().st_mtime_ns}.txt"))
-    with (profile / "ryujinx.log").open("ab") as log:
-        result = subprocess.run(
-            [args.exe, "-r", windows(profile), windows(profile / "sdcard/horizon.nro")],
-            cwd=profile, env=env, stdout=log, stderr=subprocess.STDOUT)
+    result = launch(args.exe, profile, profile / "ryujinx.log")
     if result.returncode:
         raise SystemExit(f"Ryujinx exited with {result.returncode}. See {profile / 'ryujinx.log'}")
     check_boot(profile, previous)

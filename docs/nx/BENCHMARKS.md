@@ -16,6 +16,68 @@
 Отделяй первый вход от повторного, загрузку и выход от игры, неподвижную камеру от поворотов.
 Для проверки движения по миру нужен отдельный воспроизводимый маршрут с загрузкой чанков.
 
+## Неподвижная ферма v3 в Ryujinx
+
+В Ubuntu проверь два входа в один профиль `farm-idle-v1` в режиме `performance`.
+Нужен приватный шаблон `%LOCALAPPDATA%\HorizonNX\Ryujinx` с прошивкой, ключами и настройками.
+Подготовь сборку M из проверенного коммита с поддержкой v3.
+
+```bash
+./horizon storage
+REV=$(git rev-parse HEAD)
+./horizon prepare --rev "$REV" --variant M
+./horizon build --rev "$REV" --variant M
+```
+
+Укажи в `NRO` исходный файл из выведенного каталога сборки. Сверь ревизию, SHA-256,
+`frame_route_version=3` и `capture_log=true` в `build.json`. Для A используй мир и среду
+из [подготовки v2](#подготовка-a-dense-v2) только для чтения.
+
+```bash
+set -eu
+export HORIZON_BENCH_ROOT="$(realpath -e "$PWD/../horizon-mods/bench")"
+WORLD="$PWD/.local/atlas-sp/switch/Horizon/saves/AtlasSpruce263"
+RUNTIME="$PWD/.local/atlas-sp/auto/v2/Horizon-036M-Atlas-Bench/bench/horizon-wasm-std.wasm"
+RESOURCES="$HOME/horizon-build/resources"
+trial=$(mktemp -d "$HORIZON_BENCH_ROOT/frame-v3-XXXXXXXX")
+trial=$(basename "$trial")
+template="$trial/template/Horizon-036M-Atlas-Bench"
+run="$trial/run"
+./horizon bench stage "$template" "${NRO:?}" "$WORLD" --runtime "$RUNTIME" \
+  --variant A --farm dense --scenario farm-idle-v1 --mode performance --smoke
+./horizon bench new "$template" "$run"
+./horizon bench verify "$run/manifest.json" "$run/Horizon-036M-Atlas-Bench"
+./horizon bench ryujinx-smoke "$run" --nro "$NRO" --resources "$RESOURCES"
+```
+
+Другой путь к эмулятору передай через `--exe`. Для B или C создай отдельный комплект,
+смени вариант и передай инструментированный пакет перед `"$WORLD"`.
+Команда создаёт новый `%LOCALAPPDATA%\HorizonNX\frame-*`, отключает Discord, проверку
+обновлений и доступ игры к интернету в копии настроек. Физическая SD не нужна.
+
+- В `sdcard/` находятся переименованный в NACP `horizon.nro`, `args.txt`, `env.txt`, `client.txt` и `resources/`.
+- В `sdcard/switch/Horizon-036M-Atlas-Bench-Smoke/` игра получает `world.hzb` и `profile.hzb`,
+  восстанавливает `play/` и создаёт `results/<ID>/` для каждой попытки.
+- В `cold/` и `repeat/` рядом с `sdcard/` сохраняются `run.json`, `ryujinx.log`, `log.txt` и `startup-trace.jsonl`.
+  Профиль приватный. При сбое сохраняй только нужные свидетельства, не публикуй его содержимое.
+
+В JSON проверь путь `profile` и два разных `capture` с `valid=true` и `smoke=true`.
+Для каждого `results[].path` повтори проверку, подставив путь в `RESULT`.
+
+```bash
+./horizon bench frames-check "${RESULT:?}" --template "$HORIZON_BENCH_ROOT/$run/bench.json"
+```
+
+Нужны пять успешных проверок сцены, прогрев от 5 с, запись от 6 с до первой границы,
+достигшей срока, включая последний интервал. Число кадров может различаться.
+Изменение входов или первого результата, лишний либо отсутствующий результат, чужой ID,
+неполное окно, параллельный профиль в результате или общем `perf/` исключают приёмку.
+Если игра сообщила о выходе через AM и Ryujinx записал `ServiceAm Exit: Stubbed.`,
+запускатель один раз просит закрыть окно процесса с тем же EXE, профилем и NRO.
+В `cold/close.json` или `repeat/close.json` сохраняются обе строки и результат запроса.
+В копии отключено подтверждение выхода. Для приёмки по-прежнему нужен нулевой код выхода
+эмулятора и успешная проверка данных. При ошибке или таймауте (660 с) автоматического повтора нет.
+
 ## Atlas · маршрут фермы v2
 
 [Подготовка и отчёт](../../tools/atlas_bench.py) · [Сцены и сравнение](../../tools/atlas_farm.py).

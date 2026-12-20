@@ -251,6 +251,8 @@ def bench(args):
             return build_reset()
     os.environ["HORIZON_BENCH_ROOT"] = str(BENCH)
     os.environ["HORIZON_NX_MODS"] = str(MODS)
+    if args[:1] == ["ryujinx-smoke"]:
+        os.execv(sys.executable, [sys.executable, "-B", ROOT / "tools/nx_frame_smoke.py", *args[1:]])
     tool = "atlas_bench.py"
     if args and args[0] in ("new", "manifest", "verify", "resume", "seed", "request", "reusable"):
         tool = "nx_profiles.py"

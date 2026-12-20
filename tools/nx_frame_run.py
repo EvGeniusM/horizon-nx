@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import re
 from pathlib import Path
 
 import atlas_bench as bench
@@ -149,8 +150,9 @@ def check_run(result: Path, template: Path) -> dict:
         if ids != [result.name]:
             errors.add("expected exactly one matching capture in latest.log")
         bench.runtime_errors(log, errors)
-        if "wasm refusal:" in log or any("wasm mod " in line and "stopped its group" in line
-                                        for line in log.splitlines()):
+        # HOST_LOG puts a colon immediately after the module ID.
+        if re.search(r"wasm (?:depth )?refusal:|wasm mod \S+(?<!:) "
+                     r"(?:refused:|export [0-9]+:|stopped its group)", log):
             errors.add("Wasm refusal or stopped mod group in latest.log")
 
     csv = result / "frames-v1.csv"

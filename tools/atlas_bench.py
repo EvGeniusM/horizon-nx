@@ -201,6 +201,18 @@ def create_profile(folder):
     return folder, game
 
 
+def benchmark_nro(nro, release):
+    """Retitle all sixteen localized NACP entries without changing the program."""
+    binary = bytearray(nro.read_bytes())
+    aset, = struct.unpack_from("<I", binary, 24)
+    offset, = struct.unpack_from("<Q", binary, aset + 24)
+    title = f"Horizon {release['version']} - Atlas Bench".encode()
+    for language in range(16):
+        start = aset + offset + 0x300 * language
+        binary[start:start + 512] = title.ljust(512, b"\0")
+    return binary
+
+
 def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None, scenario=None, mode=None):
     """Never merge a save or replace a user's game, even on a retry."""
     idle = scenario is not None or mode is not None
@@ -260,15 +272,8 @@ def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None,
         with (folder / filename).open("x") as f:
             f.write(content)
     shutil.copytree(city, game / "saves" / WORLD)
-    binary = bytearray(nro.read_bytes())
-    aset, = struct.unpack_from("<I", binary, 24)
-    offset, = struct.unpack_from("<Q", binary, aset + 24)
-    title = f"Horizon {release['version']} - Atlas Bench".encode()
-    for language in range(16):
-        start = aset + offset + 0x300 * language
-        binary[start:start + 512] = title.ljust(512, b"\0")
     with (folder / "horizon.nro").open("xb") as f:
-        f.write(binary)
+        f.write(benchmark_nro(nro, release))
     inputs = [folder / "horizon.nro", *mods.glob("*.hmod"), game / "horizon-mods.txt",
               game / "horizon-wasm-std.wasm", *mods.glob(".horizon-mod-data/world_atlas/*"),
               *(folder / name for name in files)]
