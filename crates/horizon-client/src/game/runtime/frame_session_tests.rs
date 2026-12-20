@@ -613,52 +613,92 @@ fn frame_evidence_round_trip() {
         for fault in ["refused", "focus", "host", "csv", "done", "none"] {
             let dir = tempdir().unwrap();
             let path = dir.path();
-            let mut s = synthetic(path);
-            complete_window(&mut s);
-            let record = path.join(host);
-            let done = path.join("route.done");
-            let evidence = s.evidence.as_mut().unwrap();
-            let observed = if fault == "refused" {
-                evidence.verify(Err(FailureCode::Refused))
-            } else {
-                evidence.verify(Ok(evidence.expected.clone()))
-            };
-            s.confirm_final(observed);
-            match fault {
-                "focus" => s.exclude(flags::FOCUS_LOST),
-                "host" => {
-                    fs::create_dir(path.join("logs")).unwrap();
-                    fs::write(&record, b"prior").unwrap();
-                }
-                "csv" => fs::write(path.join("frames-v1.csv"), b"prior").unwrap(),
-                "done" => fs::create_dir(&done).unwrap(),
-                _ => {}
-            }
-            let outcome = s.final_reply(Some(Session::ready(45_200_001, Server)));
-            assert_eq!(outcome.is_err(), matches!(fault, "host" | "csv" | "done"));
-            s.finish(Reason::Incomplete).unwrap();
-            assert_eq!(done.is_file(), fault == "none");
-            let bytes = fs::read(record).unwrap();
-            if fault == "host" {
-                assert_eq!(bytes, b"prior");
-                continue;
-            }
-            let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            if matches!(fault, "focus" | "refused" | "csv") {
-                assert_eq!(
-                    data["failure"]["stage"],
-                    if fault == "csv" { "export" } else { "final" }
-                );
-                assert_eq!(
-                    data["failure"]["code"],
-                    if fault == "csv" { "write" } else { fault }
-                );
-                continue;
-            }
+            check_window_export(path, fault);
+        }
+    });
+}
+
+fn check_window_export(path: &std::path::Path, fault: &str) {
+    let mut s = synthetic(path);
+    complete_window(&mut s);
+    let record = path.join("logs/frame-host-v1.jsonl");
+    let done = path.join("route.done");
+    let evidence = s.evidence.as_mut().unwrap();
+    let observed = if fault == "refused" {
+        evidence.verify(Err(FailureCode::Refused))
+    } else {
+        evidence.verify(Ok(evidence.expected.clone()))
+    };
+    s.confirm_final(observed);
+    match fault {
+        "focus" => s.exclude(flags::FOCUS_LOST),
+        "host" => {
+            fs::create_dir(path.join("logs")).unwrap();
+            fs::write(&record, b"prior").unwrap();
+        }
+        "csv" => fs::write(path.join("frames-v1.csv"), b"prior").unwrap(),
+        "done" => fs::create_dir(&done).unwrap(),
+        _ => {}
+    }
+    let outcome = s.final_reply(Some(Session::ready(45_200_001, Server)));
+    assert_eq!(outcome.is_err(), matches!(fault, "host" | "csv" | "done"));
+    s.finish(Reason::Incomplete).unwrap();
+    assert_eq!(done.is_file(), fault == "none");
+    let bytes = fs::read(record).unwrap();
+    if fault == "host" {
+        assert_eq!(bytes, b"prior");
+        return;
+    }
+    let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    if matches!(fault, "focus" | "refused" | "csv") {
+        assert_eq!(
+            data["failure"]["stage"],
+            if fault == "csv" { "export" } else { "final" }
+        );
+        assert_eq!(
+            data["failure"]["code"],
+            if fault == "csv" { "write" } else { fault }
+        );
+        return;
+    }
+    assert_eq!(bytes.last(), Some(&b'\n'));
+    assert!(!bytes[..bytes.len() - 1].contains(&b'\n'));
+    assert!(!bytes.contains(&b'\r'));
+    assert_eq!(data.get("failure"), Some(&serde_json::Value::Null));
+    assert_eq!(data["capture"], "farm");
+    assert_eq!(data["variant"], "B");
+    assert_eq!(data["manifest_sha256"], "2a".repeat(32));
+    assert_eq!(data["activation_us"], 2);
+    assert_eq!(data["ready_us"], 3);
+    assert_eq!(data["start_us"], 15_000_005);
+    assert_eq!(data["end_us"], 45_200_000);
+    for hook in ["tick", "frame", "hud"] {
+        assert_eq!(
+            data["hooks"][hook],
+            serde_json::json!({"calls": 1, "replies": 1})
+        );
+    }
+    let csv = fs::read_to_string(path.join("frames-v1.csv")).unwrap();
+    assert!(csv.contains("end,farm,45200000,2,0,0,5,"));
+    assert!(csv.ends_with(",complete\n"));
+}
+
+#[test]
+#[ignore = "daily"]
+fn frame_evidence_python_reader() {
+    isolated_owner(|| {
+        let manifest = std::path::PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR")
+                .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
+        );
+        for fault in ["done", "none"] {
+            let dir = tempdir().unwrap();
+            let path = dir.path();
+            check_window_export(path, fault);
             let script = r#"
 from pathlib import Path
 import sys
-sys.path.insert(0,'../../tools')
+sys.path.insert(0, str(Path(sys.argv[2]).parent))
 import nx_frame_evidence as reader, nx_frames
 p=Path(sys.argv[1])
 r=reader.read_evidence(p)
@@ -684,6 +724,7 @@ assert not errors,errors
                 std::process::Command::new("python3")
                     .args(["-B", "-c", script])
                     .arg(path)
+                    .arg(manifest.join("../../tools/nx_frame_evidence.py"))
                     .status()
                     .unwrap()
                     .success()
