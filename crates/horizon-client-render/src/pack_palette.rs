@@ -179,6 +179,8 @@ pub fn sheep_wool(dye: u8) -> u32 {
         return 0xE6E6E6;
     }
     let src = DYES[i].1;
-    let f = |c: u32| ((c as f32 * 0.75).floor() as u32).min(255);
+    // For 8-bit channels, integer division gives exactly floor(c * 0.75)
+    // and avoids a vector float-to-unsigned conversion on AArch64.
+    let f = |c: u32| c * 3 / 4;
     f(src >> 16 & 255) << 16 | f(src >> 8 & 255) << 8 | f(src & 255)
 }
