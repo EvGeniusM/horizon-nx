@@ -2347,3 +2347,112 @@ fn shared_memory_and_atomics_are_refused_and_an_ordinary_member_links() {
         .is_none()
     );
 }
+
+#[test]
+fn frame_probe_dispatch() {
+    use horizon_mod_runtime::{atlas_bench, frame_probes as probes};
+    fn synthetic(name: &str, ptr: i32, len: u32, reply: u32) -> WasmMod {
+        let mut body = String::new();
+        for tag in [10, 3, 4] {
+            body.push_str(&format!(
+                "i32.const 640 i32.const {tag} i32.store
+i32.const 664 i32.const 1 i32.store
+i32.const -144 i32.const {ptr} i32.const {len} i32.const 0 i32.const 0 call $control drop "
+            ));
+        }
+        body.push_str(&format!("i64.const {}", (512u64 << 32) + u64::from(reply)));
+        let bytes = guest(*mod_api::wire::LAYOUT, &body);
+        WasmMod::instantiate(
+            &engine().unwrap(),
+            DEFAULT_GROUP_MEMORY_MIB,
+            &[Member {
+                name,
+                module: &bytes,
+            }],
+            None,
+        )
+        .unwrap()
+        .remove(0)
+    }
+    crate::test_stack::on_guest_stack(|| {
+        const NAME: &str = "libworld_atlas.so";
+        let tick = crate::boundary::export_id("Hooks", "client_tick_post").unwrap();
+        let run = probes::RunId::new("probe").unwrap();
+        let arm = |module: &WasmMod| {
+            crate::PROBE_FIXTURE.with_borrow_mut(|m| *m = Some(module.clone()));
+            probes::arm(run, probes::Variant::B, 0).unwrap();
+        };
+        assert_eq!(call_at(&synthetic(NAME, 640, 48, 4), tick), None);
+        let folder = tempfile::tempdir().unwrap();
+        atlas_bench::start(&folder.path().join("route"));
+        let legacy = call_at(&synthetic(NAME, 640, 48, 4), tick);
+        atlas_bench::finish().unwrap();
+        let good = synthetic(NAME, 640, 48, 4);
+        arm(&good);
+        assert!(!atlas_bench::active());
+        assert_eq!(call_at(&good, tick), Some(42));
+        assert!(probes::ready(run).unwrap());
+        assert_eq!(legacy, Some(42));
+        let path = std::fs::read_dir(folder.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(
+            std::fs::read_to_string(path)
+                .unwrap()
+                .matches(",probe,")
+                .count(),
+            3
+        );
+
+        probes::abort(run);
+        assert_eq!(call_at(&good, tick), Some(42));
+
+        for guest in [
+            synthetic("foreign", 640, 48, 4),
+            synthetic(NAME, 640, 48, 4),
+        ] {
+            arm(&good);
+            assert_eq!(call_at(&guest, tick), None);
+            assert!(probes::ready(run).is_err());
+            probes::abort(run);
+        }
+        // Model the last permitted level. A real nested Other refusal happens
+        // before invoke, so it leaves the dispatch counter unchanged.
+        arm(&good);
+        assert_eq!(call_at(&good, tick), Some(42));
+        probes::open(run).unwrap();
+        assert_eq!(call_at(&good, tick), Some(42));
+        let frame = crate::boundary::export_id("Hooks", "render_frame_pre").unwrap();
+        let other = crate::boundary::export_id("Hooks", "server_stopped").unwrap();
+        let mut pending = frame_probe::Pending::new(&good, frame).unwrap();
+        let parent = pending.enter(64);
+        good.running.group.lock().unwrap().store.data_mut().depth = 64;
+        assert_eq!(call_at(&good, other), None);
+        assert!(take_refusal().contains("nested past depth 64"));
+        good.running.group.lock().unwrap().store.data_mut().depth = 0;
+        assert!(!good.is_stopped());
+        let mut words = [0; 12];
+        words[0] = 6;
+        probes::observe(words).unwrap();
+        parent.finish(true);
+        let hud = probes::enter(probes::Hook::Hud);
+        words[0] = 7;
+        probes::observe(words).unwrap();
+        hud.finish(true);
+        assert!(probes::close(run).is_err());
+
+        for (ptr, len, reply) in [(640, 47, 4), (-1, 48, 4), (640, 48, 5)] {
+            let guest = synthetic(NAME, ptr, len, reply);
+            arm(&guest);
+            assert_eq!(call_at(&guest, tick), None);
+            assert!(probes::ready(run).is_err());
+            if reply == 5 {
+                assert!(!guest.is_stopped());
+            }
+            probes::abort(run);
+        }
+    });
+}

@@ -817,9 +817,164 @@ impl Drop for Resumed {
     }
 }
 
+#[cfg(any(test, target_os = "horizon"))]
+mod frame_probe {
+    use super::*;
+    use horizon_mod_runtime::{
+        atlas_bench,
+        frame_probes::{self as probes, Hook, Variant},
+    };
+
+    #[derive(Clone, Copy)]
+    struct Binding {
+        generation: u64,
+        group: usize,
+        ids: [u32; 3],
+    }
+    #[derive(Clone, Copy)]
+    struct Source {
+        group: usize,
+        export: u32,
+        depth: usize,
+    }
+    thread_local! {
+        static BINDING: Cell<Option<Binding>> = const { Cell::new(None) };
+        static SOURCE: Cell<Option<Source>> = const { Cell::new(None) };
+    }
+
+    impl Binding {
+        fn get(generation: u64) -> Option<Self> {
+            if let Some(b) = BINDING.get().filter(|b| b.generation == generation) {
+                return Some(b);
+            }
+            let module = crate::probe_module()?;
+            if module.mod_id() != ATLAS_MEMBER || module.is_stopped() {
+                return None;
+            }
+            let id = |name| crate::boundary::export_id("Hooks", name);
+            let b = Self {
+                generation,
+                group: Arc::as_ptr(&module.running) as usize,
+                ids: [
+                    id("client_tick_post")?,
+                    id("render_frame_pre")?,
+                    id("render_gui_post")?,
+                ],
+            };
+            BINDING.set(Some(b));
+            Some(b)
+        }
+    }
+
+    // An early return fails the pending call. Its messages are accepted only
+    // after both deferred release queues have drained and the args are ready.
+    pub(super) struct Pending {
+        group: usize,
+        export: u32,
+        kind: Hook,
+        started: bool,
+    }
+    impl Pending {
+        pub(super) fn new(module: &WasmMod, export: u32) -> Option<Self> {
+            if !probes::active() {
+                return None;
+            }
+            let (generation, variant) = probes::owner()?;
+            if atlas_bench::active() {
+                probes::reject_source();
+                return None;
+            }
+            if matches!(variant, Variant::A) {
+                if module.mod_id() == ATLAS_MEMBER {
+                    probes::reject_source();
+                }
+                return None;
+            }
+            let Some(b) = Binding::get(generation) else {
+                probes::reject_source();
+                return None;
+            };
+            if module.mod_id() != ATLAS_MEMBER {
+                return None;
+            }
+            if Arc::as_ptr(&module.running) as usize != b.group {
+                probes::reject_source();
+                return None;
+            }
+            let kind = match b.ids.iter().position(|&id| id == export) {
+                Some(0) => Hook::Tick,
+                Some(1) => Hook::Frame,
+                Some(2) => Hook::Hud,
+                _ => Hook::Other,
+            };
+            Some(Self {
+                group: b.group,
+                export,
+                kind,
+                started: false,
+            })
+        }
+        pub(super) fn enter(&mut self, depth: usize) -> Invocation {
+            self.started = true;
+            let guard = probes::enter(self.kind);
+            let previous = SOURCE.replace(Some(Source {
+                group: self.group,
+                export: self.export,
+                depth,
+            }));
+            Invocation {
+                previous,
+                guard: Some(guard),
+            }
+        }
+    }
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            // Early refusals (e.g. depth 65) need not bump the dispatch
+            // counter. Even an optional child can invalidate its parent.
+            if !self.started && (self.kind != Hook::Other || SOURCE.get().is_some()) {
+                probes::reject_source();
+            }
+        }
+    }
+    pub(super) struct Invocation {
+        previous: Option<Source>,
+        guard: Option<probes::CallGuard>,
+    }
+    impl Invocation {
+        pub(super) fn finish(mut self, success: bool) {
+            self.guard.take().unwrap().finish(success);
+        }
+    }
+    impl Drop for Invocation {
+        fn drop(&mut self) {
+            SOURCE.set(self.previous)
+        }
+    }
+
+    pub(super) fn accept(state: &State, bytes: &[u8]) -> bool {
+        if !probes::active() {
+            return atlas_bench::active() && atlas_bench::probe(bytes);
+        }
+        if atlas_bench::active()
+            || !SOURCE.get().is_some_and(|s| {
+                s.group == state.group
+                    && s.depth == state.path.len()
+                    && state.path.last().is_some_and(|(_, id)| *id == s.export)
+            })
+        {
+            return false;
+        }
+        let words = std::array::from_fn(|i| {
+            u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+        });
+        probes::observe(words).is_ok()
+    }
+}
+
 // WasmMod::id and State::path hold the linked member name, including its
 // shared-object prefix and suffix. The manifest ID alone never reaches control.
-#[cfg(target_os = "horizon")]
+#[cfg(any(test, target_os = "horizon"))]
 const ATLAS_MEMBER: &str = "libworld_atlas.so";
 
 /// `horizon::host`: the transport's own calls, by their reserved ids. Every API call has its
@@ -834,22 +989,23 @@ fn control(
 ) -> WasmResult<u32> {
     // The local diagnostic member sends fixed-size counters through the existing
     // control import. Never extend the control surface of other mods.
-    #[cfg(target_os = "horizon")]
-    if id == 0xffff_ff70
-        && len == 48
-        && horizon_mod_runtime::atlas_bench::active()
-        && caller
-            .data()
-            .path
-            .last()
-            .is_some_and(|(name, _)| name.as_ref() == ATLAS_MEMBER)
-        && let Some(memory) = caller.data().memory
-        && let Some(bytes) = memory
-            .data(&caller)
-            .get(ptr as usize..(ptr as usize).saturating_add(48))
-        && horizon_mod_runtime::atlas_bench::probe(bytes)
-    {
-        return Ok(0);
+    #[cfg(any(test, target_os = "horizon"))]
+    if id == 0xffff_ff70 {
+        if len == 48
+            && caller
+                .data()
+                .path
+                .last()
+                .is_some_and(|(name, _)| name.as_ref() == ATLAS_MEMBER)
+            && let Some(memory) = caller.data().memory
+            && let Some(bytes) = memory
+                .data(&caller)
+                .get(ptr as usize..(ptr as usize).saturating_add(48))
+            && frame_probe::accept(caller.data(), bytes)
+        {
+            return Ok(0);
+        }
+        horizon_mod_runtime::frame_probes::reject_source();
     }
     if id != mod_api::wire::HOST_RELEASE && id != mod_api::wire::HOST_LOG {
         return Err(guest_error(format!(
@@ -1240,6 +1396,8 @@ impl WasmMod {
         args: impl FnOnce(&mut Writer),
         reply: impl FnOnce(&mut Reader<'_>) -> Result<R, WireError>,
     ) -> Result<Option<R>, Busy> {
+        #[cfg(any(test, target_os = "horizon"))]
+        let mut pending = frame_probe::Pending::new(self, id);
         let (class, payload) = match mode {
             CallMode::Ordinary(class) => (class, false),
             CallMode::Payload => (CallClass::Callback, true),
@@ -1451,11 +1609,17 @@ impl WasmMod {
                 w.put(&handler);
             }
             args(&mut w);
+            #[cfg(any(test, target_os = "horizon"))]
+            let invocation = pending.as_mut().map(|p| p.enter(depth));
             self.invoke(&mut store, id, &w, &mut output)?;
             let mut r = Reader::new(&output);
             let value = reply(&mut r)?;
             if !r.rest().is_empty() {
                 return Err(WireError::Trailing.into());
+            }
+            #[cfg(any(test, target_os = "horizon"))]
+            if let Some(invocation) = invocation {
+                invocation.finish(!self.is_stopped());
             }
             Ok(value)
         })();

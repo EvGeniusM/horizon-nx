@@ -722,6 +722,28 @@ impl Loaded {
 
 static MODULES: OnceLock<Vec<(Manifest, WasmMod)>> = OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    static PROBE_FIXTURE: std::cell::RefCell<Option<WasmMod>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(test, target_os = "horizon"))]
+fn probe_module() -> Option<WasmMod> {
+    #[cfg(test)]
+    if let Some(module) = PROBE_FIXTURE.with_borrow(Clone::clone) {
+        return Some(module);
+    }
+    if !INITIALIZED_REFUSALS.get()?.is_empty() {
+        return None;
+    }
+    let mut matching = MODULES
+        .get()?
+        .iter()
+        .filter(|(manifest, _)| manifest.id == "world_atlas");
+    let (_, module) = matching.next()?;
+    matching.next().is_none().then(|| module.clone())
+}
+
 /// Supplies the complete native/content inventory after the game's dispatch order is installed,
 /// before registration. Constructors and subscription queries run before this, as on native.
 pub fn initialize(inventory: &[mod_api::PackageInfo]) {

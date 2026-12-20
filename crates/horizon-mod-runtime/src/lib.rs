@@ -11,6 +11,7 @@ pub mod byte_channel;
 pub mod capability_generations;
 pub mod dispatch_failures;
 pub mod frame_bench;
+pub mod frame_probes;
 /// Load-owned registry names and numeric slots, without game or API key types.
 pub mod registry_keys;
 
