@@ -8,14 +8,10 @@ from pathlib import Path
 
 import atlas_bench as bench
 import nx_profiles
+from nx_frame_evidence import (
+    HOST_LOG, identity_errors, object_fields, read_evidence, valid_failure, validate_evidence,
+)
 from nx_frames import read_trace
-
-
-def object_fields(pairs):
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate JSON field")
-    return fields
 
 
 def read_object(path):
@@ -102,7 +98,8 @@ def check_run(result: Path, template: Path) -> dict:
     result = result.absolute()
     errors = set()
     report = dict(capture=result.name, variant=None, smoke=None, frames=0, duration_us=None,
-                  trace_sha256=None, complete=False)
+                  trace_sha256=None, complete=False, evidence_verified=False, eligible=False,
+                  input=None, failure=None, warnings=[])
 
     # Inspect independent evidence even if the game exited before writing a file.
     def inspect(label, action):
@@ -125,6 +122,7 @@ def check_run(result: Path, template: Path) -> dict:
         if path != "frames-v1.csv" and path.lower().endswith((".hzperf", ".csv", "cpu-profile.txt")):
             errors.add(f"parallel profiling file: {path}")
 
+    matches = False
     meta = inspect("bench.json", lambda: verified_result(manifest))
     if meta:
         report.update(variant=meta["variant"], smoke=meta["smoke"])
@@ -133,7 +131,8 @@ def check_run(result: Path, template: Path) -> dict:
         if expected:
             if expected["capture"] == meta["capture"]:
                 errors.add("reused template capture")
-            if immutable(expected) != inspect("bench.json", lambda: immutable(meta)):
+            matches = immutable(expected) == inspect("bench.json", lambda: immutable(meta))
+            if not matches:
                 errors.add("result inputs differ from template")
         if inspect("route.json", lambda: (result / "route.json").read_bytes()) != nx_profiles.scenario(meta):
             errors.add("route.json differs from expected capture route")
@@ -171,6 +170,33 @@ def check_run(result: Path, template: Path) -> dict:
             report.update(duration_us=trace.run.duration_us, variant=trace.run.variant)
             if meta:
                 check_window(trace, meta, errors)
+
+    if expected and "frame_evidence" in expected["build"]:
+        record = inspect(HOST_LOG, lambda: read_evidence(result))
+        if (record is not None and matches and digest and result.name == meta["capture"]
+                and result.name != expected["capture"]):
+            # A failure can precede the CSV. Attribute it only to its own run.
+            identity = inspect(HOST_LOG, lambda: identity_errors(record, meta, digest))
+            if identity:
+                errors.update(identity)
+            elif identity is not None:
+                if record.get("input") in ("neutral", "active", "unavailable"):
+                    report["input"] = record["input"]
+                if report["input"] == "unavailable":
+                    report["warnings"].append("input unavailable; route diagnostics only")
+                if valid_failure(record.get("failure")):
+                    report["failure"] = record["failure"]
+                issues = inspect(HOST_LOG, lambda: validate_evidence(record, meta, trace, digest))
+                if issues is not None:
+                    errors.update(issues)
+                    report["evidence_verified"] = not issues
+        if not report["evidence_verified"]:
+            errors.add("host evidence not verified")
+    elif HOST_LOG in files:
+        errors.add("host evidence requires a matching template")
+
+    report["eligible"] = (not errors and report["evidence_verified"] and not report["smoke"]
+                          and report["input"] == "neutral")
     return dict(report, valid=not errors, errors=sorted(errors))
 
 
