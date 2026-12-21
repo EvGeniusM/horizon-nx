@@ -56,6 +56,9 @@ impl<T> Buffer<T> {
             lost: 0,
         }
     }
+    fn reserved_bytes(&self) -> usize {
+        self.rows.capacity() * size_of::<T>()
+    }
     fn push(&mut self, row: T) -> Result<(), CaptureError> {
         if self.rows.len() == self.rows.capacity() {
             self.lost = self.lost.saturating_add(1);

@@ -179,7 +179,10 @@ def parse_run(r):
         require(r[9:13] == ["disabled", "", "", "disabled"] and not any(caps[1:4]),
                 "performance_details")
     else:
-        require(r[9] in {"thread_ticks", "deprecated"} and freq and epsilon is not None, "cpu_config")
+        if r[9] == "unavailable":
+            require(freq is None and epsilon is None, "cpu_config")
+        else:
+            require(r[9] in {"thread_ticks", "deprecated"} and freq and epsilon is not None, "cpu_config")
         require(r[12] == "frame_total", "gpu_scheme")
     return Run(r[2], mode, r[5], uint(r[6]), uint(r[7]), uint(r[8], 32), r[9], freq, epsilon,
                r[12], caps, r[18])
@@ -235,8 +238,8 @@ def parse_end(line, r):
 
 def validate_cpu(f, run):
     value, ticks, status = f.thread_cpu_us, f.delta_ticks, f.cpu_status
-    if run.mode == "performance":
-        require((status, value, ticks) == ("disabled", None, None), "cpu_value")
+    if run.cpu_source in {"disabled", "unavailable"}:
+        require((status, value, ticks) == (run.cpu_source, None, None), "cpu_value")
         return
     if status in SAMPLE_ERRORS or status == "rollback":
         require(value is None and ticks is None, "cpu_value")
@@ -299,7 +302,7 @@ def validate_frames(trace, frames):
             trace.issue("missing_gpu", f.line)
     if cursor != run.end_us:
         trace.issue("frame_boundary", trace.frames[-1].line if frames else 1)
-    if run.mode != "performance":
+    if run.cpu_source in {"thread_ticks", "deprecated"}:
         validate_cpu_boundaries(trace)
     for gpu in trace.gpus.values():
         if gpu.frame_id not in frames:

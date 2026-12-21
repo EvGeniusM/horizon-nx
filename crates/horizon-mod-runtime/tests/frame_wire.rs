@@ -35,6 +35,9 @@ const READY: Check = Check::Ready {
 };
 
 fn capture(mode: Mode, caps: Capacities) -> Capture {
+    with_cpu(mode, caps, CPU)
+}
+fn with_cpu(mode: Mode, caps: Capacities, cpu: CpuConfig) -> Capture {
     Capture::new(
         Metadata {
             run_id: RunId::new("sample_1").unwrap(),
@@ -43,7 +46,7 @@ fn capture(mode: Mode, caps: Capacities) -> Capture {
             manifest_sha256: [0xab; 32],
         },
         mode,
-        CPU,
+        cpu,
         caps,
     )
 }
@@ -153,6 +156,7 @@ fn overflow_and_write_failure() {
         c.clock.close(at(1020, 3), DRAW),
         Err(CaptureError::Overflow)
     );
+    assert!(c.has_losses());
     let trace = c.view().unwrap();
     let footer = trace.footer;
     assert_eq!((footer.frames, footer.lost_frames), (2, 1));
@@ -185,7 +189,9 @@ fn losses_preserve_prefix_and_capacity() {
     );
     let bytes = c.reserved_bytes();
     c.check(READY).unwrap();
+    assert!(!c.has_losses());
     assert!(c.check(READY).is_err());
+    assert!(c.has_losses());
     c.clock.open(at(1000, 0)).unwrap();
     c.clock.advance(at(1010, 154), DRAW).unwrap();
     c.clock.close(at(1020, 385), DRAW).unwrap();
@@ -204,7 +210,7 @@ fn losses_preserve_prefix_and_capacity() {
         assert_eq!(t.leave(id + 1, 1003), Err(CaptureError::Overflow));
         edge(t, Edge::Close, 1020);
         assert_eq!(t.spans().len(), 1);
-        assert_eq!(t.spans()[0].meta.id, id);
+        assert_eq!(t.spans().next().unwrap().meta.id, id);
     }
     assert_eq!(c.reserved_bytes(), bytes);
     let f = c.view().unwrap().footer;
@@ -226,23 +232,35 @@ fn byte_budget_and_auxiliary_losses() {
         frames: 4096,
         gpu: 4096,
         main: Limits {
-            spans: 50000,
+            spans: 96_000,
             depth: 64,
             transition: 128,
         },
         server: Limits {
-            spans: 3000,
-            ..MAIN
+            spans: 2048,
+            depth: 16,
+            transition: 128,
         },
         checks: 32,
     };
     let p = capture(Mode::Performance, caps);
     let d = capture(Mode::Diagnostics, caps);
+    eprintln!(
+        "performance={} detailed={} index={} Span={} old row + index={}",
+        p.reserved_bytes(),
+        d.reserved_bytes(),
+        d.export_index_bytes(),
+        size_of::<Span>(),
+        size_of::<Span>() + size_of::<(Lane, &Span)>()
+    );
     assert!(p.reserved_bytes() <= 1024 * 1024);
     assert!(d.reserved_bytes() + d.export_index_bytes() <= 8 * 1024 * 1024);
+    assert!(d.export_index_bytes() <= (96_000 + 2048) * 8);
     assert_eq!(
         d.reserved_bytes() - p.reserved_bytes(),
-        4096 * size_of::<GpuRecord>() + (50000 + 64 + 128 + 3000 + 2 + 2) * size_of::<Span>()
+        4096 * size_of::<GpuRecord>()
+            + (64 + 128 + 16 + 128) * size_of::<Span>()
+            + (96_000 + 2048) * 64
     );
     let mut c = capture(
         Mode::Frames,
@@ -258,7 +276,6 @@ fn byte_budget_and_auxiliary_losses() {
     c.clock.open(at(1000, 0)).unwrap();
     c.clock.close(at(1020, 1), DRAW).unwrap();
     let d = c.details.as_mut().unwrap();
-    d.gpu.seal();
     edge(&mut d.main, Edge::Open, 1000);
     d.main.enter(1001, main_op(1, Phase::Control)).unwrap();
     assert!(d.main.enter(1002, main_op(2, Phase::Events)).is_err());
@@ -266,6 +283,8 @@ fn byte_budget_and_auxiliary_losses() {
     assert!(d.main.leave(1, 1010).is_err());
     d.main.publish(Edge::Close, 1020).unwrap();
     d.server.timeout();
+    assert!(c.has_losses());
+    c.details.as_mut().unwrap().gpu.seal();
     let f = c.view().unwrap().footer;
     assert_eq!((f.lost_main, f.reason), (2, Reason::Overflow));
 }
@@ -309,4 +328,40 @@ fn diagnostics_snapshot_and_timeout() {
             "failed"
         ]
     );
+}
+
+#[test]
+fn unavailable_round_trip() {
+    for mode in [Mode::Frames, Mode::Diagnostics] {
+        let mut c = with_cpu(
+            mode,
+            CAPS,
+            CpuConfig {
+                source: Source::Unavailable,
+                freq_hz: 0,
+                epsilon_us: 0,
+                ..CPU
+            },
+        );
+        let boundary = |at_us| Boundary {
+            at_us,
+            cpu: Sample::Unavailable,
+        };
+        c.clock.open(boundary(1000)).unwrap();
+        c.clock.close(boundary(1010), DRAW).unwrap();
+        let d = c.details.as_mut().unwrap();
+        for t in [&mut d.main, &mut d.server] {
+            edge(t, Edge::Open, 1000);
+            edge(t, Edge::Close, 1010);
+        }
+        d.gpu.issue(0, None).unwrap();
+        d.gpu.seal();
+        let trace = c.view().unwrap();
+        assert_eq!(trace.footer.reason, Reason::Complete);
+        let mut out = Vec::new();
+        write_v1(&mut out, trace).unwrap();
+        let text = std::str::from_utf8(&out).unwrap();
+        assert!(text.contains(",unavailable,,,frame_total,"));
+        assert!(text.contains("frame,0,1000,1010,drawn,0,0,,unavailable,\n"));
+    }
 }

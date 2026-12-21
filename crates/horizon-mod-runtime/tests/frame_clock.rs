@@ -171,3 +171,25 @@ fn rejects_invalid_transitions_and_disables_cpu_in_performance() {
         (CpuStatus::Disabled, None, None)
     );
 }
+
+#[test]
+fn unavailable_source_precedes_sample_errors() {
+    let cpu = CpuConfig {
+        source: Source::Unavailable,
+        freq_hz: 0,
+        epsilon_us: 0,
+        ..CPU
+    };
+    let p = pair(
+        cpu,
+        Boundary {
+            at_us: 0,
+            cpu: Sample::ReadError,
+        },
+        at(1, 0),
+    );
+    assert_eq!(
+        (p.status, p.thread_cpu_us, p.delta_ticks),
+        (CpuStatus::Unavailable, None, None)
+    );
+}

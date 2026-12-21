@@ -4,6 +4,7 @@ use super::Boundary;
 pub enum Source {
     ThreadTicks,
     Deprecated,
+    Unavailable,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct CpuConfig {
@@ -15,6 +16,7 @@ pub struct CpuConfig {
 #[derive(Clone, Copy, Debug)]
 pub enum Sample {
     Disabled,
+    Unavailable,
     ReadError,
     Reading {
         thread_id: u64,
@@ -25,6 +27,7 @@ pub enum Sample {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CpuStatus {
     Disabled,
+    Unavailable,
     ReadError,
     ThreadChanged,
     SourceChanged,
@@ -55,6 +58,7 @@ impl CpuDelta {
 fn ticks(config: CpuConfig, sample: Sample) -> Result<u64, CpuStatus> {
     match sample {
         Sample::Disabled => Err(CpuStatus::Disabled),
+        Sample::Unavailable => Err(CpuStatus::SourceChanged),
         Sample::ReadError => Err(CpuStatus::ReadError),
         Sample::Reading { thread_id, .. } if thread_id != config.thread_id => {
             Err(CpuStatus::ThreadChanged)
@@ -66,6 +70,9 @@ fn ticks(config: CpuConfig, sample: Sample) -> Result<u64, CpuStatus> {
 
 /// Convert the difference, never the absolute counter (which may be near u64::MAX).
 pub fn pair(config: CpuConfig, a: Boundary, b: Boundary) -> CpuDelta {
+    if config.source == Source::Unavailable {
+        return CpuDelta::missing(CpuStatus::Unavailable);
+    }
     let (start, end) = match (ticks(config, a.cpu), ticks(config, b.cpu)) {
         (Ok(x), Ok(y)) => (x, y),
         (Err(status), _) | (_, Err(status)) => return CpuDelta::missing(status),

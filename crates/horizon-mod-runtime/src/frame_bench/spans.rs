@@ -66,12 +66,127 @@ pub enum Edge {
 
 use super::Buffer;
 
+// Six independent presence bits preserve both zero and the full ID range.
+// Only completed rows use this layout. Mutable stacks keep ordinary spans.
+#[derive(Clone, Copy)]
+struct PackedSpan {
+    id: u64,
+    parent: u64,
+    start_us: u64,
+    end_us: u64,
+    tick: u64,
+    request: u64,
+    frame: u32,
+    module: u32,
+    hook: u32,
+    phase: Phase,
+    flags: u8,
+}
+
+const _: () = assert!(size_of::<PackedSpan>() <= 64);
+
+impl PackedSpan {
+    const PARENT: u8 = 1;
+    const FRAME: u8 = 1 << 1;
+    const TICK: u8 = 1 << 2;
+    const MODULE: u8 = 1 << 3;
+    const HOOK: u8 = 1 << 4;
+    const REQUEST: u8 = 1 << 5;
+    const CLIPPED_START: u8 = 1 << 6;
+    const CLIPPED_END: u8 = 1 << 7;
+
+    fn pack(span: Span) -> Self {
+        let m = span.meta;
+        let mut flags = 0;
+        for (present, bit) in [
+            (span.parent_id.is_some(), Self::PARENT),
+            (m.start_frame_id.is_some(), Self::FRAME),
+            (m.tick_id.is_some(), Self::TICK),
+            (m.mod_id.is_some(), Self::MODULE),
+            (m.hook_id.is_some(), Self::HOOK),
+            (m.request_id.is_some(), Self::REQUEST),
+            (span.clipped_start, Self::CLIPPED_START),
+            (span.clipped_end, Self::CLIPPED_END),
+        ] {
+            if present {
+                flags |= bit;
+            }
+        }
+        Self {
+            id: m.id,
+            parent: span.parent_id.unwrap_or_default(),
+            start_us: span.start_us,
+            end_us: span.end_us,
+            tick: m.tick_id.unwrap_or_default(),
+            request: m.request_id.unwrap_or_default(),
+            frame: m.start_frame_id.unwrap_or_default(),
+            module: m.mod_id.unwrap_or_default(),
+            hook: m.hook_id.unwrap_or_default(),
+            phase: m.phase,
+            flags,
+        }
+    }
+
+    fn unpack(&self) -> Span {
+        let has = |bit| self.flags & bit != 0;
+        Span {
+            meta: SpanMeta {
+                id: self.id,
+                phase: self.phase,
+                start_frame_id: has(Self::FRAME).then_some(self.frame),
+                tick_id: has(Self::TICK).then_some(self.tick),
+                mod_id: has(Self::MODULE).then_some(self.module),
+                hook_id: has(Self::HOOK).then_some(self.hook),
+                request_id: has(Self::REQUEST).then_some(self.request),
+            },
+            parent_id: has(Self::PARENT).then_some(self.parent),
+            start_us: self.start_us,
+            end_us: self.end_us,
+            clipped_start: has(Self::CLIPPED_START),
+            clipped_end: has(Self::CLIPPED_END),
+        }
+    }
+}
+
+// Only the latest timestamp can still coincide with a future edge. Keep
+// its calls separate until a later pair or the published bounds settle it.
+#[derive(Default)]
+pub(super) struct ZeroCalls {
+    prior: u64,
+    last_us: u64,
+    at_last: u64,
+}
+
+impl ZeroCalls {
+    pub(super) fn record(&mut self, at_us: u64, start: Option<u64>, end: Option<u64>) {
+        if at_us != self.last_us {
+            self.prior = self.count(start, end);
+            self.last_us = at_us;
+            self.at_last = 0;
+        }
+        self.at_last += 1;
+    }
+
+    pub(super) fn count(&self, start: Option<u64>, end: Option<u64>) -> u64 {
+        if start.is_some_and(|s| s <= self.last_us) && end.is_none_or(|e| self.last_us < e) {
+            self.prior + self.at_last
+        } else {
+            self.prior
+        }
+    }
+}
+
 /// IDs increase within the disjoint range assigned to this lane by the caller.
 pub struct Track {
     pub lane: Lane,
     stack: Buffer<Span>,
     pending: Buffer<Span>,
-    output: Buffer<Span>,
+    output: Buffer<PackedSpan>,
+    positive_starts: u64,
+    short: ZeroCalls,
+    clipped_start: u64,
+    stack_peak: usize,
+    transition_peak: usize,
     last_id: Option<u64>,
     last_us: u64,
     transition_floor: Option<u64>,
@@ -81,13 +196,45 @@ pub struct Track {
     invalid: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Counts {
+    pub starts: u64,
+    pub zero_us: u64,
+    pub clipped_start: u64,
+    pub rows: u64,
+    pub lost: u64,
+    pub stack_peak: usize,
+    pub transition_peak: usize,
+    pub output_peak: usize,
+}
+
 impl Track {
+    pub fn counts(&self) -> Counts {
+        let rows = self.output.rows.len();
+        let zero_us = self.short.count(self.start_us, self.end_us);
+        Counts {
+            starts: self.positive_starts + zero_us,
+            zero_us,
+            clipped_start: self.clipped_start,
+            rows: rows as u64,
+            lost: self.lost(),
+            stack_peak: self.stack_peak,
+            transition_peak: self.transition_peak,
+            output_peak: rows, // Append-only.
+        }
+    }
+
     pub fn new(lane: Lane, limits: Limits) -> Self {
         Self {
             lane,
             stack: Buffer::new(limits.depth),
             pending: Buffer::new(limits.transition),
             output: Buffer::new(limits.spans),
+            positive_starts: 0,
+            short: ZeroCalls::default(),
+            clipped_start: 0,
+            stack_peak: 0,
+            transition_peak: 0,
             last_id: None,
             last_us: 0,
             transition_floor: None,
@@ -98,8 +245,20 @@ impl Track {
         }
     }
 
-    pub fn spans(&self) -> &[Span] {
-        &self.output.rows
+    pub fn spans(&self) -> impl ExactSizeIterator<Item = Span> + '_ {
+        self.output.rows.iter().map(PackedSpan::unpack)
+    }
+    pub(super) fn span_id(&self, index: usize) -> u64 {
+        self.output.rows[index].id
+    }
+    pub(super) fn span(&self, index: usize) -> Span {
+        self.output.rows[index].unpack()
+    }
+    pub(super) fn reserved_bytes(&self) -> usize {
+        self.stack.reserved_bytes() + self.pending.reserved_bytes() + self.output.reserved_bytes()
+    }
+    pub(super) fn output_capacity(&self) -> usize {
+        self.output.rows.capacity()
     }
     pub fn lost(&self) -> u64 {
         self.stack
@@ -134,7 +293,9 @@ impl Track {
             end_us: at_us,
             clipped_start: false,
             clipped_end: false,
-        })
+        })?;
+        self.stack_peak = self.stack_peak.max(self.stack.rows.len());
+        Ok(())
     }
 
     pub fn leave(&mut self, id: u64, at_us: u64) -> Result<(), CaptureError> {
@@ -153,16 +314,18 @@ impl Track {
                 .iter_mut()
                 .rev()
                 .take(self.stack.rows.capacity())
-                .find(|s| s.meta.id == id)
+                .find(|s| s.id == id)
         {
-            saved.clipped_end = false;
+            saved.flags &= !PackedSpan::CLIPPED_END;
         }
-        if self.end_us.is_some() || self.timed_out || span.start_us == at_us {
+        if self.end_us.is_some() || self.timed_out {
             return Ok(());
         }
         span.end_us = at_us;
         if self.transition_floor.is_some() {
-            self.pending.push(span)
+            self.pending.push(span)?;
+            self.transition_peak = self.transition_peak.max(self.pending.rows.len());
+            Ok(())
         } else {
             self.record(span)
         }
@@ -214,6 +377,11 @@ impl Track {
     }
 
     fn record(&mut self, mut span: Span) -> Result<(), CaptureError> {
+        // A positive span clipped to an empty intersection is not a short call.
+        if span.start_us == span.end_us {
+            self.short.record(span.start_us, self.start_us, self.end_us);
+            return Ok(());
+        }
         let Some(start) = self.start_us else {
             return Ok(());
         };
@@ -229,7 +397,12 @@ impl Track {
             span.clipped_end = true;
         }
         if span.start_us < span.end_us {
-            self.output.push(span)?;
+            if span.clipped_start {
+                self.clipped_start += 1;
+            } else {
+                self.positive_starts += 1;
+            }
+            self.output.push(PackedSpan::pack(span))?;
         }
         Ok(())
     }

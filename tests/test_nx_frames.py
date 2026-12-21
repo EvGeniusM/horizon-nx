@@ -117,6 +117,38 @@ class Reader(unittest.TestCase):
         rows.append(rows[-1])
         self.assert_invalid(rows, "duplicate_end")
 
+    def test_cpu_unavailable(self):
+        rows = sample()
+        rows[0][9:12] = ["unavailable", "", ""]
+        for frame in rows[1:3]:
+            frame[7:] = ["", "unavailable", ""]
+        for mode in ("frames", "diagnostics"):
+            rows[0][3] = mode
+            trace = load(rows)
+            self.assertTrue(trace.complete, trace.issues)
+            run = trace.run
+            self.assertEqual((run.cpu_source, run.freq_hz, run.epsilon_us), ("unavailable", None, None))
+            for f in trace.frames:
+                self.assertEqual((f.cpu_status, f.thread_cpu_us, f.delta_ticks, f.off_cpu_us),
+                                 ("unavailable", None, None, None))
+            stats = breakdown(trace)
+            self.assertEqual((stats.all_frames.cpu_valid, stats.long.cpu_valid), (0, 0))
+        for row, col, value, code in [
+            (0, 10, 0, "cpu_config"), (0, 11, 0, "cpu_config"),
+            (1, 7, 0, "cpu_value"), (2, 9, 0, "cpu_value"),
+            (2, 8, "read_error", "cpu_value"), (2, 8, "disabled", "cpu_value"),
+        ]:
+            changed = [r[:] for r in rows]
+            changed[row][col] = value
+            self.assert_invalid(changed, code)
+        rows[0] = sample()[0]
+        self.assert_invalid(rows, "cpu_value")
+        rows = synthetic([10], mode="performance")
+        rows[1][8] = "unavailable"
+        self.assert_invalid(rows, "cpu_value")
+        rows[0][9] = "unavailable"
+        self.assert_invalid(rows, "performance_details")
+
     def test_cpu_table(self):
         for raw, status, value, off in [
             (0, "ok", 0, 45000), (45000, "ok", 45000, 0),

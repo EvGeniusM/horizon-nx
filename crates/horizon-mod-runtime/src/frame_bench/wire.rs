@@ -120,20 +120,30 @@ impl Capture {
 
     /// Includes inline storage, the final view, and all preallocated record slots.
     pub fn reserved_bytes(&self) -> usize {
-        let spans =
-            |limits: Limits| (limits.spans + limits.depth + limits.transition) * size_of::<Span>();
         size_of::<Self>()
             + size_of::<TraceView>()
-            + self.clock.frames.rows.capacity() * size_of::<Frame>()
-            + self.checks.rows.capacity() * size_of::<Check>()
-            + spans(self.caps.main)
-            + spans(self.caps.server)
-            + self.caps.gpu * size_of::<GpuRecord>()
+            + self.clock.frames.reserved_bytes()
+            + self.checks.reserved_bytes()
+            + self.details.as_ref().map_or(0, |d| {
+                d.main.reserved_bytes() + d.server.reserved_bytes() + d.gpu.entries.reserved_bytes()
+            })
     }
 
     /// Only finalization uses a temporary index, bounded by the two output capacities.
     pub fn export_index_bytes(&self) -> usize {
-        (self.caps.main.spans + self.caps.server.spans) * size_of::<(Lane, &Span)>()
+        self.details.as_ref().map_or(0, |d| {
+            (d.main.output_capacity() + d.server.output_capacity()) * size_of::<usize>()
+        })
+    }
+
+    /// Losses are observable before the GPU ledger is sealed.
+    pub fn has_losses(&self) -> bool {
+        self.clock.frames.lost > 0
+            || self.checks.lost > 0
+            || self
+                .details
+                .as_ref()
+                .is_some_and(|d| d.main.lost() > 0 || d.server.lost() > 0 || d.gpu.entries.lost > 0)
     }
 
     pub fn view(&self) -> Result<TraceView<'_>, CaptureError> {
@@ -178,16 +188,7 @@ impl Capture {
                 footer.reason = Reason::Incomplete;
             }
         }
-        if [
-            footer.lost_frames,
-            footer.lost_main,
-            footer.lost_server,
-            footer.lost_gpu,
-            footer.lost_checks,
-        ]
-        .into_iter()
-        .any(|n| n > 0)
-        {
+        if self.has_losses() {
             footer.reason = Reason::Overflow;
         }
         Ok(TraceView {
@@ -214,6 +215,7 @@ impl<T: fmt::Display> fmt::Display for Field<T> {
 fn cpu_status(s: cpu::CpuStatus) -> &'static str {
     use cpu::CpuStatus::*;
     match s {
+        Unavailable => "unavailable",
         Disabled => "disabled",
         ReadError => "read_error",
         ThreadChanged => "thread_changed",
@@ -228,13 +230,24 @@ fn cpu_status(s: cpu::CpuStatus) -> &'static str {
 }
 
 fn write_details(out: &mut impl Write, d: &Details) -> io::Result<()> {
-    let mut spans = Vec::with_capacity(d.main.spans().len() + d.server.spans().len());
-    for t in [&d.main, &d.server] {
-        spans.extend(t.spans().iter().map(|s| (t.lane, s)));
-    }
-    spans.sort_unstable_by_key(|(_, s)| s.meta.id);
-    for (lane, s) in spans {
-        let lane = match lane {
+    // One flat offset addresses the main prefix or the server suffix.
+    let main_len = d.main.spans().len();
+    let locate = |i: usize| {
+        if i < main_len {
+            (&d.main, i)
+        } else {
+            (&d.server, i - main_len)
+        }
+    };
+    let mut spans: Vec<usize> = (0..main_len + d.server.spans().len()).collect();
+    spans.sort_unstable_by_key(|&i| {
+        let (track, index) = locate(i);
+        track.span_id(index)
+    });
+    for i in spans {
+        let (track, index) = locate(i);
+        let s = track.span(index);
+        let lane = match track.lane {
             Lane::Main => "main",
             Lane::Server => "server",
         };
@@ -346,11 +359,14 @@ pub fn write_v1<W: Write>(out: &mut W, trace: TraceView<'_>) -> io::Result<()> {
         let source = match cpu.source {
             cpu::Source::ThreadTicks => "thread_ticks",
             cpu::Source::Deprecated => "deprecated",
+            cpu::Source::Unavailable => "unavailable",
         };
+        let available = cpu.source != cpu::Source::Unavailable;
         write!(
             out,
             "{source},{},{},frame_total,",
-            cpu.freq_hz, cpu.epsilon_us
+            Field(available.then_some(cpu.freq_hz)),
+            Field(available.then_some(cpu.epsilon_us))
         )?;
     } else {
         write!(out, "disabled,,,disabled,")?;
