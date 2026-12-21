@@ -1,5 +1,7 @@
 //! One stack per owner. Only window edges cut spans.
 use super::CaptureError;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lane {
     Main,
@@ -300,6 +302,8 @@ pub struct Track {
     stack: Buffer<Span>,
     pending: Buffer<Span>,
     output: Output,
+    // Optional live owner. Its even generation is valid for one run only.
+    pub(crate) loss_signal: Option<(&'static AtomicU64, u64)>,
     positive_starts: u64,
     short: ZeroCalls,
     checkpoint_us: u64,
@@ -361,6 +365,7 @@ impl Track {
             stack: Buffer::new(limits.depth),
             pending: Buffer::new(limits.transition),
             output,
+            loss_signal: None,
             positive_starts: 0,
             short: ZeroCalls::default(),
             checkpoint_us: 0,
@@ -426,6 +431,20 @@ impl Track {
         Ok(())
     }
 
+    fn note_loss(&mut self, error: CaptureError) -> CaptureError {
+        // Only the first failed push can win. The other lane, a failed probe
+        // or a new generation may already have consumed the original value.
+        if let Some((first, generation)) = self.loss_signal.take() {
+            let _ = first.compare_exchange(
+                generation,
+                generation | 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+        error
+    }
+
     pub fn enter(&mut self, at_us: u64, meta: SpanMeta) -> Result<(), CaptureError> {
         if self.end_us.is_some() || self.timed_out || self.last_id.is_some_and(|id| id >= meta.id) {
             self.invalid = true;
@@ -433,14 +452,16 @@ impl Track {
         }
         self.event(at_us)?;
         self.last_id = Some(meta.id);
-        self.stack.push(Span {
-            meta,
-            parent_id: self.stack.rows.last().map(|s| s.meta.id),
-            start_us: at_us,
-            end_us: at_us,
-            clipped_start: false,
-            clipped_end: false,
-        })?;
+        self.stack
+            .push(Span {
+                meta,
+                parent_id: self.stack.rows.last().map(|s| s.meta.id),
+                start_us: at_us,
+                end_us: at_us,
+                clipped_start: false,
+                clipped_end: false,
+            })
+            .map_err(|e| self.note_loss(e))?;
         self.stack_peak = self.stack_peak.max(self.stack.rows.len());
         Ok(())
     }
@@ -462,7 +483,7 @@ impl Track {
         }
         span.end_us = at_us;
         if self.transition_floor.is_some() {
-            self.pending.push(span)?;
+            self.pending.push(span).map_err(|e| self.note_loss(e))?;
             self.transition_peak = self.transition_peak.max(self.pending.rows.len());
             Ok(())
         } else {
@@ -558,7 +579,7 @@ impl Track {
             } else {
                 self.positive_starts += 1;
             }
-            self.output.push(span)?;
+            self.output.push(span).map_err(|e| self.note_loss(e))?;
         }
         Ok(())
     }

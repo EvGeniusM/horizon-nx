@@ -1063,6 +1063,63 @@ fn frame_probe_failure_before_overflow_preserves_both() {
 }
 
 #[test]
+fn frame_first_fault_within_one_interval() {
+    isolated_owner(|| {
+        let mut observed = vec![];
+        for server in [false, true] {
+            for probe_first in [true, false] {
+                let dir = tempdir().unwrap();
+                let (mut s, mut owner, start) = detailed(dir.path(), Mode::Frames, false, false);
+                let mut reads = 0;
+                boundary(&mut s, start, &mut reads);
+                let bad_probe = || probes::enter(probes::Hook::Frame).finish(true);
+                if probe_first {
+                    bad_probe();
+                }
+                // Do not poll the session between either fault and the other.
+                let origin = s.origin.unwrap();
+                if server {
+                    for i in 0..=2_048 {
+                        owner.tick_at(start + 2 * i, start + 2 * i + 1);
+                    }
+                } else {
+                    for i in 0..=frame_window::MAIN_SPANS as u64 {
+                        let at = origin + Duration::from_micros(start + 2 * i);
+                        live::scope_with(Phase::Events, || at)
+                            .finish_with(|| at + Duration::from_micros(1));
+                    }
+                }
+                if !probe_first {
+                    bad_probe();
+                }
+                let end = start + 30_000_000;
+                boundary(&mut s, end, &mut reads);
+                owner.return_at(end + 1);
+                s.confirm_final(Ok(()));
+                assert!(
+                    s.final_reply(Some(Session::ready(end + 2, Server)))
+                        .unwrap()
+                );
+                let record: serde_json::Value = serde_json::from_slice(
+                    &fs::read(dir.path().join("logs/frame-host-v1.jsonl")).unwrap(),
+                )
+                .unwrap();
+                observed.push(record["failure"]["code"].clone());
+                assert_eq!(record["failure"]["stage"], "window");
+                let f = s.window.capture.view().unwrap().footer;
+                assert_eq!(f.reason, Reason::Overflow);
+                assert_eq!(
+                    (f.lost_main, f.lost_server),
+                    if server { (0, 1) } else { (1, 0) }
+                );
+                assert!(!dir.path().join("route.done").exists());
+            }
+        }
+        assert_eq!(observed, ["source", "overflow", "source", "overflow"]);
+    });
+}
+
+#[test]
 fn frame_failed_snapshot_precedes_focus() {
     isolated_owner(|| {
         let dir = tempdir().unwrap();

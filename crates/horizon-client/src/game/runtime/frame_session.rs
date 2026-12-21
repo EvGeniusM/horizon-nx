@@ -342,9 +342,9 @@ impl Session {
         }
     }
     fn pending_probe_error(&self) -> Option<FailureCode> {
-        // ready() only reads fixed state. Never poll a closed or foreign run.
+        // Never poll a closed or foreign run.
         if self.evidence.as_ref().is_some_and(|e| e.armed) {
-            probes::ready(self.id).err().map(Self::probe_code)
+            probes::first_failure(self.id).map(Self::probe_code)
         } else {
             None
         }
@@ -442,6 +442,9 @@ impl Session {
     }
     pub(super) fn arm_main(&mut self) -> io::Result<Track> {
         let d = self.window.capture.details.as_mut().unwrap();
+        if self.evidence.as_ref().is_some_and(|e| e.armed) {
+            probes::watch_losses(self.id, d).map_err(failed)?;
+        }
         d.arm_main(self.id, self.origin.unwrap()).map_err(failed)?;
         self.main_armed = true;
         if let Some(e) = &self.evidence {

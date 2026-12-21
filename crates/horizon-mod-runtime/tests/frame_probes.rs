@@ -231,6 +231,68 @@ fn nested_failures_are_sticky() {
     });
 }
 #[test]
+fn loss_order_survives_foreign_faults_and_run_name_reuse() {
+    use horizon_mod_runtime::frame_bench::{CaptureError, gpu::GpuLedger, spans::*, wire::Details};
+
+    fn server(run: RunId) -> Track {
+        let limits = Limits {
+            spans: 0,
+            depth: 0,
+            transition: 0,
+        };
+        let mut d = Details {
+            main: Track::new(Lane::Main, limits),
+            server: Track::new(Lane::Server, limits),
+            gpu: GpuLedger::new(run, 0),
+        };
+        watch_losses(run, &mut d).unwrap();
+        d.server
+    }
+    fn overflow(mut t: Track) {
+        std::thread::spawn(move || {
+            assert_eq!(
+                t.enter(1, SpanMeta::new(1, Phase::ServerTick)),
+                Err(CaptureError::Overflow)
+            );
+        })
+        .join()
+        .unwrap();
+    }
+    isolated(|| {
+        let run = start();
+        let stale = server(run);
+        abort(run);
+        assert_eq!(start(), run);
+        overflow(stale);
+        enter(Hook::Frame).finish(true);
+        assert_eq!(first_failure(run), Some(ProbeError::Missing));
+        abort(run);
+        for probe_first in [true, false] {
+            let run = start();
+            let t = server(run);
+            let foreign_fault = || std::thread::spawn(reject_source).join().unwrap();
+            if probe_first {
+                foreign_fault();
+            }
+            overflow(t);
+            if !probe_first {
+                foreign_fault();
+            }
+            assert_eq!(ready(run), Err(ProbeError::Source));
+            assert_eq!(
+                first_failure(run),
+                Some(if probe_first {
+                    ProbeError::Source
+                } else {
+                    ProbeError::Overflow
+                })
+            );
+            abort(run);
+        }
+    });
+}
+
+#[test]
 fn run_and_thread_isolation() {
     isolated(|| {
         let run = RunId::new("a").unwrap();

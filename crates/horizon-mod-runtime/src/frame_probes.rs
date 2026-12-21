@@ -1,6 +1,6 @@
 //! Thread-owned proof of per-call Atlas responses for the stationary farm.
 pub use crate::frame_bench::{gpu::RunId, wire::Variant};
-use crate::frame_bench::{live, spans::Phase};
+use crate::frame_bench::{live, spans::Phase, wire::Details};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +56,15 @@ use std::{
 // across threads. Its CAS cannot invalidate a later owner's generation.
 static NEXT: AtomicU64 = AtomicU64::new(2);
 static OWNER: AtomicU64 = AtomicU64::new(0);
+// One total order for the two detached lanes and the probe owner. Either
+// first loss replaces the even generation with its odd successor, or the
+// first probe fault replaces it with zero. No payload is synchronized here.
+static FIRST_FAULT: AtomicU64 = AtomicU64::new(0);
+
+fn note_probe_fault(generation: u64) {
+    let _ = FIRST_FAULT.compare_exchange(generation, 0, Ordering::Relaxed, Ordering::Relaxed);
+}
+
 thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
 }
@@ -68,7 +77,7 @@ enum Stage {
 }
 /// Resident probe state including all nested calls, TLS slot, owner and generation.
 pub const RESERVED_BYTES: usize =
-    size_of::<RefCell<Option<Session>>>() + 2 * size_of::<AtomicU64>() + 3 * size_of::<usize>();
+    size_of::<RefCell<Option<Session>>>() + 3 * size_of::<AtomicU64>() + 3 * size_of::<usize>();
 struct Session {
     run: RunId,
     generation: u64,
@@ -126,6 +135,9 @@ impl Call {
 }
 impl Session {
     fn fail(&mut self, error: ProbeError) -> ProbeError {
+        if self.error.is_none() {
+            note_probe_fault(self.generation);
+        }
         *self.error.get_or_insert(error)
     }
     fn check(&mut self) -> Result<(), ProbeError> {
@@ -348,6 +360,7 @@ pub fn arm(run: RunId, variant: Variant, expected_blips: u32) -> Result<(), Prob
         OWNER
             .compare_exchange(old, generation, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| ProbeError::Source)?;
+        FIRST_FAULT.store(generation, Ordering::Relaxed);
         *slot = Some(Session {
             run,
             generation,
@@ -375,6 +388,32 @@ fn with_run<T>(
             .ok_or(ProbeError::State)?)
     })
 }
+/// Attach before handing the preallocated buffers to the two owners.
+pub fn watch_losses(run: RunId, tracks: &mut Details) -> Result<(), ProbeError> {
+    with_run(run, |s| {
+        s.check()?;
+        let signal = Some((&FIRST_FAULT, s.generation));
+        tracks.main.loss_signal = signal;
+        tracks.server.loss_signal = signal;
+        Ok(())
+    })
+}
+
+/// Keep the original probe error for protocol checks. The host also needs
+/// to know whether a track had already lost a row at its first occurrence.
+pub fn first_failure(run: RunId) -> Option<ProbeError> {
+    with_run(run, |s| {
+        s.check().map_err(|error| {
+            if FIRST_FAULT.load(Ordering::Relaxed) == (s.generation | 1) {
+                ProbeError::Overflow
+            } else {
+                error
+            }
+        })
+    })
+    .err()
+}
+
 pub fn ready(run: RunId) -> Result<bool, ProbeError> {
     with_run(run, |s| {
         s.check()?;
@@ -437,6 +476,7 @@ fn reject_foreign() {
     if generation == 0 {
         return;
     }
+    note_probe_fault(generation & !1);
     let _ = OWNER.compare_exchange(
         generation & !1,
         generation | 1,
