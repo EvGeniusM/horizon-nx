@@ -758,14 +758,30 @@ fn warmup_probe_failure_precedes_open() {
 }
 
 #[test]
-fn missing_probe_precedes_focus_or_abort() {
+fn probe_failure_precedes_focus_or_abort() {
     isolated_owner(|| {
-        for focus in [true, false] {
+        for (focus, expected) in [
+            (true, FailureCode::Source),
+            (false, FailureCode::Source),
+            (true, FailureCode::Settings),
+            (false, FailureCode::Settings),
+        ] {
             let dir = tempdir().unwrap();
             let mut s = synthetic(dir.path());
             warmup_source(&mut s);
             s.advance_window(15_000_005, |_| panic!()).unwrap();
-            probes::enter(probes::Hook::Frame).finish(true);
+            if expected == FailureCode::Settings {
+                let hud = probes::enter(probes::Hook::Hud);
+                let mut query = [0; 12];
+                query[0] = 9;
+                let _ = probes::observe(query);
+                let mut reply = [0; 12];
+                reply[0] = 7;
+                let _ = probes::observe(reply);
+                hud.finish(true);
+            } else {
+                probes::enter(probes::Hook::Frame).finish(true);
+            }
             if focus {
                 s.exclude(flags::FOCUS_LOST)
             }
@@ -773,7 +789,7 @@ fn missing_probe_precedes_focus_or_abort() {
             let failure = s.failure.unwrap();
             assert_eq!(
                 (failure.stage, failure.code),
-                (FailureStage::Window, FailureCode::Source)
+                (FailureStage::Window, expected)
             );
         }
     });
@@ -802,6 +818,38 @@ fn interruption_retains_last_accepted_boundary() {
             assert!(!dir.path().join("route.done").exists());
         }
     });
+}
+
+#[test]
+fn startup_error_after_reservation_records_failure_without_a_game() {
+    let dir = tempdir().unwrap();
+    let result = dir.path().join("farm");
+    fs::create_dir(&result).unwrap();
+    let meta = profile(Variant::B).meta;
+    fs::write(dir.path().join("horizon-resources.json"), b"{").unwrap();
+    let owner = std::sync::OnceLock::new();
+    if missing_resources(dir.path(), None).is_some() {
+        frame_session::record_startup_failure(&owner, &result, meta, FailureCode::Loading).unwrap();
+    }
+    let log = result.join("logs/frame-host-v1.jsonl");
+    let bytes = fs::read(&log).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(record["capture"], "farm");
+    assert_eq!(record["manifest_sha256"], "2a".repeat(32));
+    assert_eq!(
+        record["failure"],
+        serde_json::json!({"stage":"setup","code":"loading"})
+    );
+    assert!(record["components"].is_null() && record["start_us"].is_null());
+    assert!(!result.join("frames-v1.csv").exists() && !result.join("route.done").exists());
+    frame_session::record_startup_failure(
+        &owner,
+        &result,
+        profile(Variant::B).meta,
+        FailureCode::Failed,
+    )
+    .unwrap();
+    assert_eq!(fs::read(log).unwrap(), bytes);
 }
 
 #[test]

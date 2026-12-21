@@ -46,7 +46,7 @@ pub(super) enum FailureStage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum FailureCode {
+pub(crate) enum FailureCode {
     Composition,
     Disabled,
     Refused,
@@ -95,6 +95,58 @@ fn failed(e: impl std::fmt::Debug) -> io::Error {
     io::Error::other(format!("farm capture: {e:?}"))
 }
 
+// A validated profile reserves its result before option parsing and resource loading.
+// Once Game takes ownership, only the session may report a failure, even if its write fails.
+#[cfg(target_os = "horizon")]
+static RESULT_CLAIMED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+pub(super) fn record_startup_failure(
+    owner: &std::sync::OnceLock<()>,
+    result: &std::path::Path,
+    meta: Metadata,
+    code: FailureCode,
+) -> io::Result<()> {
+    if owner.set(()).is_err() {
+        return Ok(());
+    }
+    let mut evidence = Evidence::new(meta, Vec::new(), String::new(), 0, 0);
+    evidence.failure = Some(Failure {
+        stage: FailureStage::Setup,
+        code,
+    });
+    frame_evidence::write_once(result, &evidence)
+}
+
+#[cfg(target_os = "horizon")]
+pub(crate) fn report_frame_startup_failure(code: FailureCode) {
+    let Some(f) = crate::atlas_session::frame_launch() else {
+        return;
+    };
+    if f.requirements.is_none() {
+        return;
+    }
+    if let Err(err) = launch_metadata(f)
+        .and_then(|meta| record_startup_failure(&RESULT_CLAIMED, &f.result, meta, code))
+    {
+        eprintln!("Atlas Bench startup record failed: {err}");
+    }
+}
+
+#[cfg(target_os = "horizon")]
+fn launch_metadata(f: &crate::atlas_session::FrameLaunch) -> io::Result<Metadata> {
+    Ok(Metadata {
+        run_id: RunId::new(&f.capture).map_err(failed)?,
+        variant: match f.variant {
+            'A' => Variant::A,
+            'B' => Variant::B,
+            'C' => Variant::C,
+            _ => return Err(failed("invalid farm variant")),
+        },
+        probes: f.probes,
+        manifest_sha256: f.manifest_sha256,
+    })
+}
+
 impl Session {
     pub(super) fn new(
         meta: Metadata,
@@ -123,17 +175,8 @@ impl Session {
         let Some(f) = crate::atlas_session::frame_launch() else {
             return Ok(None);
         };
-        let meta = Metadata {
-            run_id: RunId::new(&f.capture).map_err(failed)?,
-            variant: match f.variant {
-                'A' => Variant::A,
-                'B' => Variant::B,
-                'C' => Variant::C,
-                _ => return Err("invalid farm variant".into()),
-            },
-            probes: f.probes,
-            manifest_sha256: f.manifest_sha256,
-        };
+        let meta = launch_metadata(f)?;
+        let _ = RESULT_CLAIMED.set(());
         let mut session = Self::new(
             Metadata { ..meta },
             f.smoke,

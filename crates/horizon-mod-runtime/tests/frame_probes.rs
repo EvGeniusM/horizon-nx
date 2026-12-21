@@ -130,7 +130,7 @@ fn settings_and_radar() {
             g.finish(true);
             call(Hook::Frame);
             let g = enter(Hook::Hud);
-            observe(event(9, n)).unwrap();
+            assert_eq!(observe(event(9, n)).is_ok(), n >= 100);
             observe(event(12, 1)).unwrap();
             observe(event(7, visible)).unwrap();
             g.finish(true);
@@ -159,6 +159,41 @@ fn settings_and_radar() {
             }
             g.finish(true);
             assert!(close(run).is_err());
+        }
+    });
+}
+#[test]
+fn radar_violation_precedes_interruption() {
+    isolated(|| {
+        for (variant, tag, value) in [
+            (Variant::B, 9, 100),
+            (Variant::B, 7, 1),
+            (Variant::B, 3, 1),
+            (Variant::C, 9, 99),
+            (Variant::C, 7, 2),
+        ] {
+            let run = RunId::new("interrupted").unwrap();
+            let c = matches!(variant, Variant::C);
+            arm(run, variant, u32::from(c)).unwrap();
+            let prep = enter(Hook::Tick);
+            tick(1, if c { 15 } else { 0 }, 0, 0);
+            prep.finish(true);
+            open(run).unwrap();
+            if tag == 3 {
+                let g = enter(Hook::Tick);
+                tick(1, 0, value, 0);
+                g.finish(true);
+            } else {
+                let g = enter(Hook::Hud);
+                let _ = observe(event(tag, value));
+                if tag == 9 {
+                    let _ = observe(event(7, 0));
+                }
+                g.finish(true);
+            }
+            // The client polls ready() before reporting focus loss or aborting.
+            assert_eq!(ready(run), Err(ProbeError::Radar));
+            abort(run);
         }
     });
 }

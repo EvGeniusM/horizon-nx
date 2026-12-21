@@ -156,7 +156,10 @@ impl Session {
                         c.min_blips.min(w[11])
                     };
                     c.max_blips = c.max_blips.max(w[11]);
-                    if w[11] != self.expected {
+                    // Fail immediately on observations no later call can repair.
+                    // An interrupted window never reaches validate().
+                    if w[11] != self.expected || (matches!(self.variant, Variant::B) && w[10] != 0)
+                    {
                         return Err(ProbeError::Radar);
                     }
                 }
@@ -166,12 +169,18 @@ impl Session {
             (6, Hook::Frame, 0) if !window || w[1] == 0 => call.step = 1,
             (7, Hook::Hud, 0) => {
                 if window {
+                    if w[1] > self.expected {
+                        return Err(ProbeError::Radar);
+                    }
                     c.visible_peak = c.visible_peak.max(w[1]);
                 }
                 call.step = 1;
             }
             (9, Hook::Tick | Hook::Hud, _) => {
                 if window {
+                    if matches!(self.variant, Variant::B) || w[1] < 100 {
+                        return Err(ProbeError::Radar);
+                    }
                     increment(&mut c.queries)?;
                     c.min_entities = Some(c.min_entities.map_or(w[1], |n| n.min(w[1])));
                 }

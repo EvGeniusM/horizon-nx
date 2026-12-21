@@ -40,6 +40,8 @@ pub fn prepare() -> Startup {
         Ok((launch, options))
     })();
     let (launch, options) = result.unwrap_or_else(|error| {
+        #[cfg(target_os = "horizon")]
+        game::report_frame_startup_failure(game::FrameFailure::Failed);
         eprintln!("Horizon: {error}");
         std::process::exit(game::exit_code::USAGE);
     });
@@ -65,6 +67,8 @@ pub fn installed(patched: &[(&str, &[&str], bool)]) {
         eprintln!("{line}");
     }
     if !refusals.is_empty() {
+        #[cfg(target_os = "horizon")]
+        game::report_frame_startup_failure(game::FrameFailure::Refused);
         std::process::exit(game::exit_code::ERROR);
     }
 }
@@ -240,6 +244,8 @@ pub fn start<G>(
     install_client_hooks();
     raise_open_file_limit();
     if let Err(error) = game::run_with(options, native) {
+        #[cfg(target_os = "horizon")]
+        game::report_frame_startup_failure(game::FrameFailure::Loading);
         // A bad command line is the caller's mistake, not a crash: no report.
         let missing_mods = game::dedicated::is_missing_mods_refusal(error.as_ref());
         let usage = error.is::<game::UsageError>() || missing_mods;
