@@ -202,6 +202,8 @@ impl super::Renderer {
     /// took is asked for again. `render` then uploads the HUD's patches again, and where the
     /// frame's commands are dropped, the next frame what they uploaded (`upload_again`).
     pub(super) fn abandon_frame(&mut self, frame: Abandoned) -> crate::Result<bool> {
+        // The replacement submission contains no frame timestamps.
+        self.abandon_frame_gpu();
         let lost = frame.backstop.is_some_and(|backstop| {
             let (memory, validation) = backstop.errors();
             frame_lost(memory, validation)

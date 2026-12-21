@@ -11,6 +11,7 @@
 //! they are resolved in a later frame, once the GPU has finished this one.
 //! Resolved in the frame itself, the end was mostly the one an earlier frame
 //! left in the query, and frames read about 0.01 ms.
+use horizon_mod_runtime::frame_bench::gpu::{GpuKey, GpuStatus, RunId};
 use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
@@ -33,25 +34,329 @@ const MAPPED: u8 = 4;
 /// Readback failed; stop timing rather than reuse an invalid buffer.
 const FAILED: u8 = 5;
 
-struct Slot {
-    buffer: wgpu::Buffer,
+type Reply = Result<u64, GpuStatus>;
+
+/// GPU work known to be outside the timestamp pair. Keep the route as well
+/// as the classification: a changing route has no single coverage in v1.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Route {
+    pub before: bool,
+    pub section_copies: bool,
+    pub hdr: bool,
+    pub screenshot: bool,
+    pub uncertain: bool,
+}
+
+#[derive(Default)]
+pub(super) struct FrameGpu {
+    /// The next render call, independent of the previous deferred submission.
+    key: Option<GpuKey>,
+    /// No slot for this encoder. It might still be abandoned before submit.
+    skipped: Option<(GpuKey, GpuStatus)>,
+    run: Option<RunId>,
+    route: Option<Route>,
+    observed: Option<Route>,
+    // At most eight old slots, the deferred submission and this render call
+    // can finish before the caller drains. Never grow a queue in the window.
+    replies: [Option<(GpuKey, Reply)>; SLOTS + 2],
+    len: usize,
+}
+
+impl FrameGpu {
+    fn set_key(&mut self, key: Option<GpuKey>) {
+        if let Some(old) = self.key.take() {
+            self.reply(old, Err(GpuStatus::Cancelled));
+        }
+        if let Some(key) = key
+            && self.run != Some(key.run_id)
+        {
+            self.run = Some(key.run_id);
+            self.observed = None;
+        }
+        self.key = key;
+    }
+
+    pub(super) fn unsupported(&mut self) {
+        self.skip(GpuStatus::Unsupported);
+    }
+
+    pub(super) fn unverified_work(&mut self) {
+        if let Some(route) = &mut self.route {
+            route.uncertain = true;
+        }
+    }
+
+    fn skip(&mut self, reason: GpuStatus) {
+        self.skipped = self.key.take().map(|key| (key, reason));
+    }
+
+    fn finish_skipped(&mut self, submitted: bool) {
+        if let Some((key, reason)) = self.skipped.take() {
+            self.reply(
+                key,
+                Err(if submitted {
+                    reason
+                } else {
+                    GpuStatus::Cancelled
+                }),
+            );
+        }
+    }
+
+    fn submitted(&mut self, key: GpuKey) {
+        if self.run != Some(key.run_id) {
+            return;
+        }
+        let mut route = self.route.take().unwrap_or(Route {
+            uncertain: true,
+            ..Route::default()
+        });
+        route.uncertain |= self.observed.is_some_and(|previous| previous != route);
+        self.observed = Some(route);
+    }
+
+    fn coverage(&self) -> &'static str {
+        match self.observed {
+            Some(route) if !route.uncertain => {
+                if route == Route::default() {
+                    "complete"
+                } else {
+                    "partial"
+                }
+            }
+            _ => "unknown",
+        }
+    }
+
+    fn reply(&mut self, key: GpuKey, reply: Reply) {
+        self.replies[self.len] = Some((key, reply));
+        self.len += 1;
+    }
+
+    fn drain(&mut self, mut accept: impl FnMut(GpuKey, Reply)) {
+        for entry in &mut self.replies[..self.len] {
+            let (key, reply) = entry.take().expect("queued GPU result");
+            accept(key, reply);
+        }
+        self.len = 0;
+    }
+}
+
+impl super::Renderer {
+    /// Arm one render call. Clearing an unconsumed key cancels it, without
+    /// touching slots submitted or handed off by earlier calls.
+    pub fn set_frame_key(&mut self, key: Option<GpuKey>) {
+        self.frame_gpu.set_key(key);
+    }
+
+    /// Drain after every render, including refusals and frames outside the window.
+    pub fn drain_frame_gpu(&mut self, accept: impl FnMut(GpuKey, Result<u64, GpuStatus>)) {
+        self.frame_gpu.drain(accept);
+    }
+
+    pub fn frame_gpu_supported(&self) -> bool {
+        self.gpu_timer.is_some()
+    }
+
+    pub fn frame_gpu_coverage(&self) -> &'static str {
+        self.frame_gpu.coverage()
+    }
+
+    /// Extra renderer storage per capture, including all eight slot keys.
+    pub const fn frame_gpu_bytes() -> usize {
+        size_of::<FrameGpu>() + SLOTS * (size_of::<Option<GpuKey>>() + size_of::<usize>())
+    }
+
+    pub(super) fn abandon_frame_gpu(&mut self) {
+        if let Some(timer) = &mut self.gpu_timer {
+            timer.ring.abandon(&mut self.frame_gpu);
+        } else {
+            self.frame_gpu.finish_skipped(false);
+        }
+    }
+
+    pub(super) fn submitted_frame_gpu(&mut self, lost: bool) {
+        if lost {
+            self.abandon_frame_gpu();
+        } else if let Some(timer) = &mut self.gpu_timer {
+            timer.submitted(&self.queue, &mut self.frame_gpu);
+        } else {
+            self.frame_gpu.finish_skipped(true);
+        }
+        if let Some(timer) = &mut self.gpu_timer {
+            timer.collect(&self.device, &mut self.gpu_times, &mut self.frame_gpu);
+        }
+    }
+}
+
+struct Slot<B> {
+    buffer: B,
     state: Arc<AtomicU8>,
-    /// `GpuTimer::tag` when its frame began.
+    /// The terrain comparison and the benchmark are independent consumers.
     tag: u32,
+    key: Option<GpuKey>,
+}
+
+/// Only buffer access and callback installation need a GPU. All decisions
+/// about slot ownership, submission and readback use the same ring in tests.
+struct SlotRing<B> {
+    slots: Vec<Slot<B>>,
+    current: Option<usize>,
+    next: usize,
+    /// Copies encoded this frame, including older Metal slots.
+    resolved: Vec<usize>,
+}
+
+impl<B> SlotRing<B> {
+    fn new(buffers: impl Iterator<Item = B>) -> Self {
+        let slots = buffers
+            .map(|buffer| Slot {
+                buffer,
+                state: Arc::new(AtomicU8::new(FREE)),
+                tag: 0,
+                key: None,
+            })
+            .collect();
+        Self {
+            slots,
+            current: None,
+            next: 0,
+            resolved: Vec::with_capacity(SLOTS),
+        }
+    }
+
+    fn begin(
+        &mut self,
+        markers: bool,
+        tag: u32,
+        frame: &mut FrameGpu,
+        route: Route,
+    ) -> Option<usize> {
+        debug_assert!(self.current.is_none() && self.resolved.is_empty());
+        if self
+            .slots
+            .iter()
+            .any(|slot| slot.state.load(Ordering::Acquire) == FAILED)
+        {
+            frame.skip(GpuStatus::ReadError);
+            return None;
+        }
+        if markers {
+            for i in 0..SLOTS {
+                if self.slots[i].state.load(Ordering::Acquire) == DONE {
+                    self.resolve(i);
+                }
+            }
+        }
+        let slot = &mut self.slots[self.next];
+        if slot.state.load(Ordering::Acquire) != FREE {
+            frame.skip(GpuStatus::Busy);
+            return None;
+        }
+        self.current = Some(self.next);
+        slot.tag = tag;
+        slot.key = frame.key.take();
+        frame.route = slot.key.map(|_| route);
+        self.current
+    }
+
+    fn resolve(&mut self, index: usize) {
+        self.slots[index].state.store(RUNNING, Ordering::Release);
+        self.resolved.push(index);
+    }
+
+    fn abandon(&mut self, frame: &mut FrameGpu) {
+        // A dropped encoder did not submit any resolves. Older Metal frames
+        // were already complete, so retry those resolves on the next frame.
+        for index in self.resolved.drain(..) {
+            self.slots[index].state.store(DONE, Ordering::Release);
+        }
+        if let Some(index) = self.current.take() {
+            let slot = &mut self.slots[index];
+            slot.state.store(FREE, Ordering::Release);
+            if let Some(key) = slot.key.take() {
+                frame.reply(key, Err(GpuStatus::Cancelled));
+            }
+        }
+        frame.finish_skipped(false);
+        frame.route = None;
+    }
+
+    fn submitted(
+        &mut self,
+        markers: bool,
+        frame: &mut FrameGpu,
+        mut map: impl FnMut(&B, Arc<AtomicU8>),
+    ) -> Option<Arc<AtomicU8>> {
+        for index in self.resolved.drain(..) {
+            let slot = &self.slots[index];
+            slot.state.store(PENDING, Ordering::Release);
+            map(&slot.buffer, slot.state.clone());
+        }
+        frame.finish_skipped(true);
+        let index = self.current.take()?;
+        let slot = &self.slots[index];
+        if let Some(key) = slot.key {
+            frame.submitted(key);
+        }
+        self.next = (index + 1) % SLOTS;
+        markers.then(|| {
+            slot.state.store(RUNNING, Ordering::Release);
+            slot.state.clone()
+        })
+    }
+
+    fn collect(
+        &mut self,
+        frame: &mut FrameGpu,
+        period_ns: f32,
+        mut read: impl FnMut(&B) -> Option<[u64; 2]>,
+        mut sample: impl FnMut(u32, f32),
+    ) {
+        for i in 0..SLOTS {
+            let slot = &mut self.slots[(self.next + i) % SLOTS];
+            let stamps = match slot.state.load(Ordering::Acquire) {
+                MAPPED => {
+                    let stamps = read(&slot.buffer);
+                    slot.state.store(
+                        if stamps.is_some() { FREE } else { FAILED },
+                        Ordering::Release,
+                    );
+                    stamps
+                }
+                FAILED => None,
+                _ => continue,
+            };
+            let ticks = stamps
+                .ok_or(GpuStatus::ReadError)
+                .and_then(|[start, end]| end.checked_sub(start).ok_or(GpuStatus::InvalidTicks));
+            // Keep the existing millisecond stream and terrain tags unchanged.
+            if let Ok(ticks) = ticks {
+                sample(slot.tag, (ticks as f64 * f64::from(period_ns) / 1e6) as f32);
+            }
+            if let Some(key) = slot.key.take() {
+                frame.reply(key, ticks.and_then(|t| duration_us(t, period_ns)));
+            }
+        }
+    }
+}
+
+fn duration_us(ticks: u64, period_ns: f32) -> Reply {
+    let us = ticks as f64 * f64::from(period_ns) / 1e3;
+    // u64::MAX rounds up to the exclusive upper bound in f64.
+    if !period_ns.is_finite() || period_ns <= 0.0 || us >= u64::MAX as f64 {
+        return Err(GpuStatus::InvalidTicks);
+    }
+    Ok(us as u64)
 }
 
 pub struct GpuTimer {
     queries: wgpu::QuerySet,
     resolve: wgpu::Buffer,
-    slots: Vec<Slot>,
-    /// The slot this frame writes into, when one was free at `begin`.
-    current: Option<usize>,
-    next: usize,
+    ring: SlotRing<wgpu::Buffer>,
     period_ns: f32,
     /// Timestamps between commands, or else these passes' boundaries.
     markers: Option<Markers>,
-    /// Slots resolved in this frame's commands, read back once it is submitted.
-    resolved: Vec<usize>,
     /// Set by the caller before `begin`: the frame's tag, given back with its time in
     /// `tagged` (HORIZON_TERRAIN_AB's variants); `tagged` stays empty unless `tagging`.
     pub tag: u32,
@@ -97,24 +402,18 @@ impl GpuTimer {
             usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let slots = (0..SLOTS)
-            .map(|_| Slot {
-                buffer: device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("Frame timestamp readback"),
-                    size: 16,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
-                state: Arc::new(AtomicU8::new(FREE)),
-                tag: 0,
+        let ring = SlotRing::new((0..SLOTS).map(|_| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Frame timestamp readback"),
+                size: 16,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
             })
-            .collect();
+        }));
         Some(Self {
             queries,
             resolve,
-            slots,
-            current: None,
-            next: 0,
+            ring,
             period_ns: queue.get_timestamp_period(),
             markers: (!device
                 .features()
@@ -137,32 +436,24 @@ impl GpuTimer {
                     end: None,
                 }
             }),
-            resolved: Vec::new(),
             tag: 0,
             tagging: false,
             tagged: Vec::new(),
         })
     }
-    pub fn begin(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        if self
-            .slots
-            .iter()
-            .any(|slot| slot.state.load(Ordering::Acquire) == FAILED)
-        {
-            self.current = None;
-            return;
+    pub(super) fn begin(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &mut FrameGpu,
+        route: Route,
+    ) {
+        let current = self
+            .ring
+            .begin(self.markers.is_some(), self.tag, frame, route);
+        for &slot in &self.ring.resolved {
+            self.encode_resolve(encoder, slot);
         }
-        if self.markers.is_some() {
-            for slot in 0..SLOTS {
-                if self.slots[slot].state.load(Ordering::Acquire) == DONE {
-                    self.resolve(encoder, slot);
-                }
-            }
-        }
-        let slot = self.next;
-        self.current = (self.slots[slot].state.load(Ordering::Acquire) == FREE).then_some(slot);
-        let Some(slot) = self.current else { return };
-        self.slots[slot].tag = self.tag;
+        let Some(slot) = current else { return };
         let index = 2 * slot as u32;
         let Some(markers) = &self.markers else {
             encoder.write_timestamp(&self.queries, index);
@@ -186,11 +477,14 @@ impl GpuTimer {
         encoder: &mut wgpu::CommandEncoder,
         (target, format): Target,
     ) {
-        let Some(slot) = self.current else { return };
+        let Some(slot) = self.ring.current else {
+            return;
+        };
         let index = 2 * slot as u32 + 1;
         let Some(markers) = &mut self.markers else {
             encoder.write_timestamp(&self.queries, index);
-            self.resolve(encoder, slot);
+            self.ring.resolve(slot);
+            self.encode_resolve(encoder, slot);
             return;
         };
         if markers.end.as_ref().is_none_or(|(f, _)| *f != format) {
@@ -220,70 +514,56 @@ impl GpuTimer {
         pass.draw(0..3, 0..1);
     }
     /// Copy `slot`'s timestamps to its readback buffer.
-    fn resolve(&mut self, encoder: &mut wgpu::CommandEncoder, slot: usize) {
+    fn encode_resolve(&self, encoder: &mut wgpu::CommandEncoder, slot: usize) {
         let (first, at) = (2 * slot as u32, RESOLVE_STRIDE * slot as u64);
         encoder.resolve_query_set(&self.queries, first..first + 2, &self.resolve, at);
-        encoder.copy_buffer_to_buffer(&self.resolve, at, &self.slots[slot].buffer, 0, 16);
-        self.slots[slot].state.store(RUNNING, Ordering::Release);
-        self.resolved.push(slot);
+        encoder.copy_buffer_to_buffer(&self.resolve, at, &self.ring.slots[slot].buffer, 0, 16);
     }
-    /// After the frame's submission: start reading back what it resolved,
-    /// and with markers, wait for the GPU to finish the frame it timed.
-    pub fn submitted(&mut self, queue: &wgpu::Queue) {
-        for slot in self.resolved.drain(..) {
-            let state = self.slots[slot].state.clone();
-            state.store(PENDING, Ordering::Release);
-            self.slots[slot]
-                .buffer
-                .slice(..)
-                .map_async(wgpu::MapMode::Read, move |result| {
-                    state.store(
-                        if result.is_ok() { MAPPED } else { FAILED },
-                        Ordering::Release,
-                    );
-                });
-        }
-        let Some(slot) = self.current.take() else {
-            return;
-        };
-        if self.markers.is_some() {
-            let state = self.slots[slot].state.clone();
-            state.store(RUNNING, Ordering::Release);
+    /// After a successful submission, map the encoded resolves. Metal's
+    /// timestamps become eligible for resolution on a later frame.
+    fn submitted(&mut self, queue: &wgpu::Queue, frame: &mut FrameGpu) {
+        let marker = self
+            .ring
+            .submitted(self.markers.is_some(), frame, |buffer, state| {
+                buffer
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |result| {
+                        state.store(
+                            if result.is_ok() { MAPPED } else { FAILED },
+                            Ordering::Release,
+                        );
+                    });
+            });
+        if let Some(state) = marker {
             queue.on_submitted_work_done(move || state.store(DONE, Ordering::Release));
         }
-        self.next = (slot + 1) % SLOTS;
     }
+
     /// GPU milliseconds of frames whose timestamps have arrived, oldest first.
-    pub fn collect(&mut self, device: &wgpu::Device, out: &mut Vec<f32>) {
+    fn collect(&mut self, device: &wgpu::Device, out: &mut Vec<f32>, frame: &mut FrameGpu) {
         if device.poll(wgpu::PollType::Poll).is_err() {
             return;
         }
-        for i in 0..SLOTS {
-            let slot = &self.slots[(self.next + i) % SLOTS];
-            if slot.state.load(Ordering::Acquire) != MAPPED {
-                continue;
-            }
-            {
-                let Ok(data) = slot.buffer.slice(..).get_mapped_range() else {
-                    // Device loss can destroy a buffer after its mapping succeeded.
-                    // Unmapping it would turn the failed readback into a panic.
-                    slot.state.store(FAILED, Ordering::Release);
-                    continue;
+        self.ring.collect(
+            frame,
+            self.period_ns,
+            |buffer| {
+                // Device loss can destroy a buffer after its mapping succeeded.
+                // Unmapping after a failed read would panic.
+                let stamps = {
+                    let data = buffer.slice(..).get_mapped_range().ok()?;
+                    bytemuck::pod_read_unaligned(&data[..16])
                 };
-                // Read unaligned: the mapping isn't guaranteed to be 8-byte aligned.
-                let stamps: [u64; 2] = bytemuck::pod_read_unaligned(&data[..16]);
-                // A start marker that ran late (rare on Metal) leaves the frame untimed.
-                if let Some(ticks) = stamps[1].checked_sub(stamps[0]) {
-                    let ms = (ticks as f64 * f64::from(self.period_ns) / 1e6) as f32;
-                    out.push(ms);
-                    if self.tagging {
-                        self.tagged.push((slot.tag, ms));
-                    }
+                buffer.unmap();
+                Some(stamps)
+            },
+            |tag, ms| {
+                out.push(ms);
+                if self.tagging {
+                    self.tagged.push((tag, ms));
                 }
-            }
-            slot.buffer.unmap();
-            slot.state.store(FREE, Ordering::Release);
-        }
+            },
+        );
     }
 }
 
@@ -324,6 +604,290 @@ pub(super) fn end_pipeline(
 mod tests {
     use super::*;
 
+    fn key(frame_id: u32) -> GpuKey {
+        use horizon_mod_runtime::frame_bench::gpu::{Pass, RunId};
+        GpuKey {
+            run_id: RunId::new("farm").unwrap(),
+            frame_id,
+            pass: Pass::FrameTotal,
+        }
+    }
+
+    #[test]
+    fn early_refusal_does_not_time_the_next_frame() {
+        let mut frame = FrameGpu::default();
+        frame.set_key(Some(key(1)));
+        frame.set_key(None);
+        frame.set_key(Some(key(2)));
+        let mut received = Vec::new();
+        frame.drain(|k, result| received.push((k.frame_id, result)));
+        assert_eq!(received, [(1, Err(GpuStatus::Cancelled))]);
+    }
+
+    fn ring() -> SlotRing<usize> {
+        SlotRing::new(0..SLOTS)
+    }
+
+    fn replies(frame: &mut FrameGpu) -> Vec<(u32, Result<u64, GpuStatus>)> {
+        let mut received = Vec::new();
+        frame.drain(|k, result| received.push((k.frame_id, result)));
+        received
+    }
+
+    #[test]
+    fn frame_gpu_reversed_and_late() {
+        let mut frame = FrameGpu::default();
+        let mut ring = ring();
+        // Force wraparound with two inquiries still in flight. Collect in
+        // different polls, exactly as if the callbacks landed out of order.
+        for i in 0..SLOTS {
+            if i < 2 {
+                frame.set_key(Some(key(i as u32)));
+            }
+            assert_eq!(ring.begin(false, 0, &mut frame, Route::default()), Some(i));
+            ring.resolve(i);
+            ring.submitted(false, &mut frame, |_, _| {});
+        }
+        frame.set_key(Some(key(2)));
+        assert_eq!(ring.begin(false, 0, &mut frame, Route::default()), None);
+        ring.submitted(false, &mut frame, |_, _| {});
+        assert_eq!(replies(&mut frame), [(2, Err(GpuStatus::Busy))]);
+        for i in [1, 0] {
+            ring.slots[i].state.store(MAPPED, Ordering::Release);
+            ring.collect(
+                &mut frame,
+                1.0,
+                |&j| Some([500, 7_500 + j as u64 * 2_000]),
+                |_, _| {},
+            );
+        }
+        let received = replies(&mut frame);
+        assert_eq!(received, [(1, Ok(9)), (0, Ok(7))]);
+        frame.set_key(Some(key(3)));
+        assert_eq!(ring.begin(false, 0, &mut frame, Route::default()), Some(0));
+        ring.resolve(0);
+        ring.abandon(&mut frame);
+        assert_eq!(replies(&mut frame), [(3, Err(GpuStatus::Cancelled))]);
+        frame.set_key(Some(key(4)));
+        assert_eq!(ring.begin(false, 0, &mut frame, Route::default()), Some(0));
+        ring.resolve(0);
+        ring.submitted(false, &mut frame, |_, _| {});
+        // An early return on the next frame leaves the submitted slot alone.
+        frame.set_key(Some(key(5)));
+        frame.set_key(None);
+        assert_eq!(replies(&mut frame), [(5, Err(GpuStatus::Cancelled))]);
+        ring.collect(&mut frame, 1.0, |_| unreachable!(), |_, _| unreachable!());
+        assert_eq!(ring.slots[0].key, Some(key(4)));
+        assert!(replies(&mut frame).is_empty());
+    }
+
+    #[test]
+    fn frame_gpu_same_requests() {
+        use horizon_mod_runtime::frame_bench::Mode;
+        let run = |mode: Mode| {
+            let mut ring = ring();
+            let mut frame = FrameGpu::default();
+            let mut requests = Vec::new();
+            let mut tagged = Vec::new();
+            for id in 0..12 {
+                if id == 10 {
+                    for i in [0, 1, 3, 5] {
+                        ring.slots[i].state.store(MAPPED, Ordering::Release);
+                    }
+                    ring.collect(
+                        &mut frame,
+                        1.0,
+                        |&i| Some([0, (i as u64 + 1) * 1_000_000]),
+                        |tag, ms| tagged.push((tag, ms)),
+                    );
+                }
+                frame.set_key((mode != Mode::Performance).then(|| key(id)));
+                if let Some(i) = ring.begin(false, 40 + id, &mut frame, Route::default()) {
+                    requests.push((id, i));
+                    ring.resolve(i);
+                }
+                ring.submitted(false, &mut frame, |_, _| {});
+                frame.drain(|_, _| {});
+            }
+            (requests, tagged)
+        };
+        let (requests_performance, tagged_before) = run(Mode::Performance);
+        let (requests_frames, tagged_after) = run(Mode::Frames);
+        let (requests_diagnostics, tagged_diagnostics) = run(Mode::Diagnostics);
+        assert_eq!(requests_performance.len(), 10);
+        assert_eq!(requests_performance, requests_frames);
+        assert_eq!(requests_frames, requests_diagnostics);
+        assert_eq!(tagged_before, [(40, 1.), (41, 2.), (43, 4.), (45, 6.)]);
+        assert_eq!(tagged_before, tagged_after);
+        assert_eq!(tagged_after, tagged_diagnostics);
+    }
+
+    #[test]
+    fn abandoning_metal_resolves_retries_the_older_slot() {
+        let mut frame = FrameGpu::default();
+        let mut ring = ring();
+        frame.set_key(Some(key(0)));
+        assert_eq!(ring.begin(true, 23, &mut frame, Route::default()), Some(0));
+        let done = ring
+            .submitted(true, &mut frame, |_, _| unreachable!())
+            .unwrap();
+        done.store(DONE, Ordering::Release);
+        frame.set_key(Some(key(1)));
+        assert_eq!(ring.begin(true, 24, &mut frame, Route::default()), Some(1));
+        assert_eq!(ring.resolved.as_slice(), [0]);
+        ring.abandon(&mut frame);
+        assert!(ring.resolved.is_empty());
+        assert_eq!(done.load(Ordering::Acquire), DONE);
+        assert_eq!(replies(&mut frame), [(1, Err(GpuStatus::Cancelled))]);
+        assert_eq!(ring.begin(true, 25, &mut frame, Route::default()), Some(1));
+        ring.submitted(true, &mut frame, |&index, state| {
+            assert_eq!(index, 0);
+            state.store(MAPPED, Ordering::Release);
+        });
+        ring.collect(
+            &mut frame,
+            1.0,
+            |_| Some([0, 7_000]),
+            |tag, _| assert_eq!(tag, 23),
+        );
+        assert_eq!(replies(&mut frame), [(0, Ok(7))]);
+    }
+
+    #[test]
+    fn keyed_readbacks_distinguish_zero_invalid_and_failed_maps() {
+        let mut ring = ring();
+        let mut frame = FrameGpu::default();
+        for id in 0..4 {
+            frame.set_key(Some(key(id)));
+            let i = ring.begin(false, id, &mut frame, Route::default()).unwrap();
+            ring.resolve(i);
+            ring.submitted(false, &mut frame, |_, _| {});
+        }
+        for i in 0..4 {
+            ring.slots[i]
+                .state
+                .store(if i == 3 { FAILED } else { MAPPED }, Ordering::Release);
+        }
+        ring.collect(
+            &mut frame,
+            1.,
+            |&i| match i {
+                0 => Some([50, 50]),
+                1 => Some([51, 50]),
+                2 => None,
+                _ => panic!("read after failed map"),
+            },
+            |tag, ms| assert_eq!((tag, ms), (0, 0.)),
+        );
+        assert_eq!(
+            replies(&mut frame),
+            [
+                (0, Ok(0)),
+                (1, Err(GpuStatus::InvalidTicks)),
+                (2, Err(GpuStatus::ReadError)),
+                (3, Err(GpuStatus::ReadError)),
+            ]
+        );
+        frame.set_key(Some(key(4)));
+        assert_eq!(ring.begin(false, 4, &mut frame, Route::default()), None);
+        ring.submitted(false, &mut frame, |_, _| {});
+        ring.collect(&mut frame, 1., |_| unreachable!(), |_, _| unreachable!());
+        assert_eq!(replies(&mut frame), [(4, Err(GpuStatus::ReadError))]);
+        for period in [0., -1., f32::NAN, f32::INFINITY, f32::MAX] {
+            assert_eq!(duration_us(u64::MAX, period), Err(GpuStatus::InvalidTicks));
+        }
+        // The f32 millisecond stream rounds this up by a microsecond.
+        assert_eq!(duration_us(1_000_000_999_999, 1.), Ok(1_000_000_999));
+    }
+
+    #[test]
+    fn coverage_tracks_the_submitted_route_independently_of_duration() {
+        let mut frame = FrameGpu::default();
+        let mut ring = ring();
+        for (frame_id, outside, expected) in [
+            (0, true, "partial"),
+            (1, false, "unknown"),
+            (2, true, "unknown"),
+        ] {
+            frame.set_key(Some(key(frame_id)));
+            let route = Route {
+                section_copies: outside,
+                ..Route::default()
+            };
+            let i = ring.begin(false, 0, &mut frame, route).unwrap();
+            ring.resolve(i);
+            ring.submitted(false, &mut frame, |_, state| {
+                state.store(MAPPED, Ordering::Release)
+            });
+            ring.collect(&mut frame, 1., |_| Some([0, 7_000]), |_, _| {});
+            assert_eq!(frame.coverage(), expected);
+            assert_eq!(replies(&mut frame), [(frame_id, Ok(7))]);
+        }
+    }
+
+    #[test]
+    fn a_deferred_landing_and_inline_submit_fit_one_drain() {
+        let mut frame = FrameGpu::default();
+        let mut ring = ring();
+        for id in 0..SLOTS as u32 {
+            frame.set_key(Some(key(id)));
+            let i = ring.begin(false, 0, &mut frame, Route::default()).unwrap();
+            ring.resolve(i);
+            ring.submitted(false, &mut frame, |_, _| {});
+        }
+        // While a skipped frame is on the submit thread, all eight maps finish.
+        frame.set_key(Some(key(8)));
+        assert_eq!(ring.begin(false, 0, &mut frame, Route::default()), None);
+        for slot in &ring.slots {
+            slot.state.store(MAPPED, Ordering::Release);
+        }
+        frame.set_key(Some(key(9)));
+        ring.submitted(false, &mut frame, |_, _| unreachable!());
+        ring.collect(&mut frame, 1., |_| Some([0, 7_000]), |_, _| {});
+        assert_eq!(frame.coverage(), "complete");
+        let i = ring.begin(false, 0, &mut frame, Route::default()).unwrap();
+        frame.unverified_work();
+        ring.resolve(i);
+        ring.submitted(false, &mut frame, |_, state| {
+            state.store(MAPPED, Ordering::Release)
+        });
+        ring.collect(&mut frame, 1., |_| Some([0, 9_000]), |_, _| {});
+        let results = replies(&mut frame);
+        assert_eq!(results.len(), SLOTS + 2);
+        assert_eq!(results[0], (8, Err(GpuStatus::Busy)));
+        for i in 0..SLOTS {
+            assert_eq!(results[i + 1], (i as u32, Ok(7)));
+        }
+        assert_eq!(results[9], (9, Ok(9)));
+        assert_eq!(frame.coverage(), "unknown");
+        assert!(replies(&mut frame).is_empty());
+        eprintln!(
+            "GPU capture bytes: renderer={}, frame={}, key={}, resolve index={}",
+            super::super::Renderer::frame_gpu_bytes(),
+            size_of::<FrameGpu>(),
+            size_of::<Option<GpuKey>>(),
+            size_of::<usize>()
+        );
+    }
+
+    #[test]
+    fn unavailable_timer_waits_for_submission_and_handles_deferred_loss() {
+        let mut frame = FrameGpu::default();
+        frame.set_key(Some(key(1)));
+        frame.unsupported();
+        frame.set_key(Some(key(2)));
+        frame.finish_skipped(false);
+        frame.unsupported();
+        frame.finish_skipped(true);
+        assert_eq!(
+            replies(&mut frame),
+            [
+                (1, Err(GpuStatus::Cancelled)),
+                (2, Err(GpuStatus::Unsupported))
+            ]
+        );
+    }
+
     fn mapped_timer() -> Option<(wgpu::Device, wgpu::Queue, GpuTimer)> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         // WGL can hang while creating a test instance on Windows (#5238).
@@ -340,15 +904,18 @@ mod tests {
         .unwrap();
         let mut timer = GpuTimer::new(&device, &queue).unwrap();
         queue.write_buffer(
-            &timer.slots[0].buffer,
+            &timer.ring.slots[0].buffer,
             0,
             bytemuck::cast_slice(&[10_u64, 20]),
         );
         queue.submit([]);
-        timer.resolved.push(0);
-        timer.submitted(&queue);
+        timer.tagging = true;
+        timer.ring.slots[0].tag = 11;
+        timer.ring.slots[0].key = Some(key(3));
+        timer.ring.resolve(0);
+        timer.submitted(&queue, &mut FrameGpu::default());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        assert_eq!(timer.slots[0].state.load(Ordering::Acquire), MAPPED);
+        assert_eq!(timer.ring.slots[0].state.load(Ordering::Acquire), MAPPED);
         Some((device, queue, timer))
     }
 
@@ -360,12 +927,15 @@ mod tests {
             return;
         };
         let mut samples = Vec::new();
-        timer.collect(&device, &mut samples);
+        let mut frame = FrameGpu::default();
+        timer.collect(&device, &mut samples, &mut frame);
+        assert_eq!(replies(&mut frame), [(3, duration_us(10, timer.period_ns))]);
+        assert_eq!(timer.tagged, [(11, samples[0])]);
         assert_eq!(
             samples,
             vec![(10.0 * f64::from(timer.period_ns) / 1e6) as f32]
         );
-        assert_eq!(timer.slots[0].state.load(Ordering::Acquire), FREE);
+        assert_eq!(timer.ring.slots[0].state.load(Ordering::Acquire), FREE);
     }
 
     #[test]
@@ -376,19 +946,21 @@ mod tests {
             return;
         };
         // Reproduce a buffer destroyed after its successful map callback (#6320).
-        timer.slots[0].buffer.destroy();
+        timer.ring.slots[0].buffer.destroy();
         let mut samples = Vec::new();
-        timer.collect(&device, &mut samples);
+        let mut frame = FrameGpu::default();
+        timer.collect(&device, &mut samples, &mut frame);
+        assert_eq!(replies(&mut frame), [(3, Err(GpuStatus::ReadError))]);
         assert!(samples.is_empty());
-        assert_eq!(timer.slots[0].state.load(Ordering::Acquire), FAILED);
+        assert_eq!(timer.ring.slots[0].state.load(Ordering::Acquire), FAILED);
         // Later frames must not resolve or copy into the failed readback buffer.
         let mut encoder = device.create_command_encoder(&Default::default());
-        timer.begin(&mut encoder);
-        assert!(timer.current.is_none());
-        assert!(timer.resolved.is_empty());
+        timer.begin(&mut encoder, &mut FrameGpu::default(), Route::default());
+        assert!(timer.ring.current.is_none());
+        assert!(timer.ring.resolved.is_empty());
         queue.submit([encoder.finish()]);
-        timer.submitted(&queue);
-        timer.collect(&device, &mut samples);
+        timer.submitted(&queue, &mut FrameGpu::default());
+        timer.collect(&device, &mut samples, &mut FrameGpu::default());
         assert!(samples.is_empty());
     }
 }

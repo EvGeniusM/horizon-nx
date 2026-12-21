@@ -71,3 +71,40 @@ fn missing_replies_and_capture_ids() {
         );
     }
 }
+
+#[test]
+fn frame_gpu_reversed_and_late() {
+    let mut g = GpuLedger::new(RunId::new("one").unwrap(), 5);
+    let [a, b, busy, cancelled, late] = std::array::from_fn(|i| g.issue(i as u32, None).unwrap());
+    assert_eq!(g.pending(), 5);
+    assert!(g.issue(5, None).is_err());
+    let stale = GpuKey {
+        run_id: RunId::new("old").unwrap(),
+        ..b
+    };
+    assert!(g.resolve(stale, None, Ok(100)).is_err());
+    assert!(g.resolve(b, Some(0), Ok(9)).is_err());
+    assert!(g.resolve(b, None, Err(GpuStatus::Pending)).is_err());
+    assert_eq!(g.pending(), 5);
+    g.resolve(busy, Some(2), Err(GpuStatus::Busy)).unwrap();
+    g.resolve(cancelled, Some(3), Err(GpuStatus::Cancelled))
+        .unwrap();
+    g.resolve(b, Some(4), Ok(9)).unwrap();
+    assert!(g.resolve(b, None, Ok(8)).is_err());
+    assert_eq!(g.pending(), 2);
+    g.resolve(a, None, Ok(7)).unwrap();
+    assert_eq!(g.pending(), 1);
+    g.seal();
+    assert_eq!(g.pending(), 0);
+    assert!(g.resolve(late, None, Ok(0)).is_err());
+    let rows = g.records();
+    assert_eq!((rows[0].duration_us, rows[0].received_in), (Some(7), None));
+    assert_eq!(
+        (rows[1].duration_us, rows[1].received_in),
+        (Some(9), Some(4))
+    );
+    assert_eq!(rows[2].status, GpuStatus::Busy);
+    assert_eq!(rows[3].status, GpuStatus::Cancelled);
+    assert_eq!(rows[4].status, GpuStatus::PendingAtClose);
+    assert!(rows.iter().all(|r| r.submit_id.is_none()));
+}

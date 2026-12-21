@@ -44,10 +44,11 @@ impl Renderer {
             return;
         };
         let submission = self.queue.landed();
-        if let Some(timer) = &mut self.gpu_timer {
-            timer.submitted(&self.queue);
-            timer.collect(&self.device, &mut self.gpu_times);
-        }
+        // A lost frame can land with an empty replacement submission.
+        // Query copies in its discarded encoder must never be mapped.
+        let lost = self.queue.take_lost();
+        self.landed_lost = Some(lost);
+        self.submitted_frame_gpu(lost);
         self.pack_timing_submitted();
         if let Some(timer) = &mut self.own_timing {
             timer.submitted(&self.queue);

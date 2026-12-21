@@ -1607,6 +1607,7 @@ pub struct Renderer {
     /// (see `startup_step`).
     first_frame: FirstFrame,
     gpu_timer: Option<timing::GpuTimer>,
+    frame_gpu: timing::FrameGpu,
     /// `HORIZON_TERRAIN_AB`'s in-run variants of solid terrain (`terrain_ab`).
     terrain_ab: Option<terrain_ab::TerrainAb>,
     /// GPU frame times (ms) read back since the caller last drained them.
@@ -1890,9 +1891,9 @@ pub struct Renderer {
     frame_lost: bool,
     /// Window frames given up in a row (`frame_given_up`).
     given_up: u32,
-    /// The last frame went to the submit thread, and whether it was given up there is not
-    /// looked at yet.
-    handed_off: bool,
+    /// A frame landed on the submit thread since the last draw. Keep its
+    /// loss verdict for upload recovery even if it landed outside draw_frame.
+    landed_lost: Option<bool>,
     /// That frame's atlas patches, uploaded again where the submit thread gave it up.
     handed_patches: Vec<crate::font::Patch>,
     /// The world border's vertices go up on the next frame that draws it, rebuilt or not.
@@ -4740,6 +4741,7 @@ impl Renderer {
                 FirstFrame::Drawn
             },
             gpu_timer,
+            frame_gpu: timing::FrameGpu::default(),
             terrain_ab,
             gpu_times: Vec::new(),
             lightmap_pixels: [0; 16 * 16 * 4],
@@ -4907,7 +4909,7 @@ impl Renderer {
             lightmap_key: None,
             frame_lost: false,
             given_up: 0,
-            handed_off: false,
+            landed_lost: None,
             handed_patches: Vec::new(),
             border_stale: false,
             sprite_minimum_size,
@@ -7787,6 +7789,7 @@ impl Renderer {
         // A lost device cannot accept uploads either. Leave recovery to the
         // owner instead of submitting atlas patches to the invalid device.
         if self.device_lost() {
+            self.set_frame_key(None);
             return Err("the graphics device was lost".into());
         }
         if let Some(request) = self.capture.take() {
@@ -7799,6 +7802,9 @@ impl Renderer {
             Some(size) => self.draw_scaled_frame(frame, size),
             None => self.draw_frame(frame, None, self.output),
         };
+        // Only a key still awaiting begin was refused. A scaled screenshot
+        // may already have submitted its work even though render returns false.
+        self.set_frame_key(None);
         // As `render` answers the game below: a scaled screenshot's frame never reached the window.
         let refusal = self.refusal.take();
         self.not_drawn = NotDrawn::settle(self.not_drawn, refusal, &rendered, scaled.is_some());
@@ -7966,14 +7972,14 @@ impl Renderer {
                 "Horizon renderer: video memory is full: the section copies could not be                  submitted, and their terrain cannot be drawn again (#13624)"
             );
         }
-        let lost_there = self.queue.take_lost();
-        if std::mem::take(&mut self.handed_off) && !lost_there {
-            self.given_up = 0;
-        }
-        if lost_there {
-            self.upload_handed_patches();
-            self.frame_lost = true;
-            self.frame_given_up();
+        match self.landed_lost.take() {
+            Some(true) => {
+                self.upload_handed_patches();
+                self.frame_lost = true;
+                self.frame_given_up();
+            }
+            Some(false) => self.given_up = 0,
+            None => {}
         }
         if std::mem::take(&mut self.frame_lost) {
             self.upload_again();
@@ -10297,7 +10303,21 @@ impl Renderer {
         if let Some(timer) = &mut self.gpu_timer {
             timer.tag = ab;
             timer.tagging = self.terrain_ab.is_some();
-            timer.begin(&mut encoder);
+            timer.begin(
+                &mut encoder,
+                &mut self.frame_gpu,
+                timing::Route {
+                    // The globals copy precedes the first timestamp even on
+                    // frames without section copies. HDR presents after end.
+                    before: true,
+                    section_copies: copies.is_some(),
+                    hdr: self.hdr.is_some(),
+                    screenshot: self.screenshot.is_some(),
+                    uncertain: fg_frames.is_some() || native_post || pack_post,
+                },
+            );
+        } else {
+            self.frame_gpu.unsupported();
         }
         // The frame's statistics (`show_stats`): a CPU frame's at once; a GPU frame's when the
         // pass's counts come back, with the CPU's part of it: the sections the walk listed but
@@ -12086,6 +12106,8 @@ impl Renderer {
         if !frame.title {
             self.draw_world_views(&mut encoder, frame, globals, flat_frame, entity_quads);
             if native_render::world_drawn_hooked() {
+                // A hook can also submit through the queue it receives.
+                self.frame_gpu.unverified_work();
                 let (depth, depth_size) = match &scaled {
                     Some((_, depth)) => (depth, self.world_post.size().unwrap_or(size)),
                     None => (self.depth.as_ref().expect(WINDOW_DEPTH), size),
@@ -12296,7 +12318,6 @@ impl Renderer {
             {
                 Ok(()) => {
                     self.deferred = Some(offscreen);
-                    self.handed_off = true;
                     self.handed_patches.clone_from(&frame.hud.patches);
                     // The frame's waits for the previous one on the submit thread.
                     self.last_wait += self.queue.take_waited();
@@ -12347,12 +12368,9 @@ impl Renderer {
         if let Some(read) = after.or_else(|| self.after_submit()) {
             read();
         }
-        if let Some(timer) = &mut self.gpu_timer {
-            timer.submitted(&self.queue);
-            timer.collect(&self.device, &mut self.gpu_times);
-            if let Some(ab) = &mut self.terrain_ab {
-                ab.collect(&mut timer.tagged);
-            }
+        self.submitted_frame_gpu(false);
+        if let (Some(timer), Some(ab)) = (&mut self.gpu_timer, &mut self.terrain_ab) {
+            ab.collect(&mut timer.tagged);
         }
         self.pack_timing_submitted();
         if let Some(timer) = &mut self.own_timing {

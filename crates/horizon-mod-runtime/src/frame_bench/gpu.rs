@@ -60,6 +60,7 @@ pub struct GpuLedger {
     pub(super) run_id: RunId,
     pub(super) entries: super::Buffer<GpuRecord>,
     pub(super) sealed: bool,
+    pending: usize,
 }
 impl GpuLedger {
     pub fn new(run_id: RunId, capacity: usize) -> Self {
@@ -67,6 +68,7 @@ impl GpuLedger {
             run_id,
             entries: super::Buffer::new(capacity),
             sealed: false,
+            pending: 0,
         }
     }
     /// Issue once at each opening boundary, including frames without a timer slot.
@@ -82,6 +84,7 @@ impl GpuLedger {
             status: GpuStatus::Pending,
             received_in: None,
         })?;
+        self.pending += 1;
         Ok(GpuKey {
             run_id: self.run_id,
             frame_id,
@@ -120,7 +123,13 @@ impl GpuLedger {
             Err(reason) => reason,
         };
         row.received_in = received_in;
+        self.pending -= 1;
         Ok(())
+    }
+
+    /// Outstanding replies, excluding lost rows and requests sealed at the deadline.
+    pub fn pending(&self) -> usize {
+        self.pending
     }
 
     pub fn seal(&mut self) {
@@ -129,6 +138,7 @@ impl GpuLedger {
                 record.status = GpuStatus::PendingAtClose;
             }
         }
+        self.pending = 0;
         self.sealed = true;
     }
     pub fn records(&self) -> &[GpuRecord] {
