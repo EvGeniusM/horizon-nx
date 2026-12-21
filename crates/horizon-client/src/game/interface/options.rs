@@ -1,6 +1,6 @@
 //! The options screens bound to the game: drawing, input, applying settings
 //! (video, sound, chat, font, language) and the F11 fullscreen toggle.
-use super::{Game, ResizeState, Screen};
+use super::{FramePhase, Game, ResizeState, Screen, frame_scope};
 use horizon_client::{
     Result,
     hdr_calibration::WindowState,
@@ -842,6 +842,7 @@ impl Game<'_> {
             return;
         }
         let limit = self.framerate_limit();
+        let _limiter = frame_scope(FramePhase::Limiter);
         match self.settings.horizon.pacing {
             horizon_client::graphics::Pacing::Precise => {
                 horizon_client::window::end_frame(&mut self.limiter, limit, &mut self.frame_clock)

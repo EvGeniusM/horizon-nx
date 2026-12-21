@@ -9,7 +9,7 @@ mod reconnect;
 #[path = "extras/sorting.rs"]
 mod sorting;
 
-use super::{Dim, Game, Screen};
+use super::{Dim, FramePhase, Game, Screen, frame_scope};
 use horizon_client::{
     extras::{Corner, Cps, FpsCounter, fov_target},
     extras_hud::{self, Corners},
@@ -57,6 +57,7 @@ impl Game<'_> {
     }
     /// Once per frame: the frame's time, and keys let go behind screens.
     pub(super) fn extras_frame(&mut self, elapsed: Duration) {
+        let _extras = frame_scope(FramePhase::HudPrepare);
         // Under agent control the window may lack focus without pausing.
         let focused = self.focused || self.control.is_some();
         let playing = self.screen == Screen::Playing && self.title.is_none() && focused;
@@ -193,6 +194,7 @@ impl Game<'_> {
     /// The minimap and mods' corner panels, in the HUD layer (hidden with F1
     /// by the caller). The top left corner gives way to the debug screen.
     pub(super) fn draw_extras(&mut self, batch: &mut HudBatch) {
+        let _extras = frame_scope(FramePhase::HudPrepare);
         let map = self.minimap_shown();
         let visible = |corner| !(self.debug && corner == Corner::TopLeft);
         let mut corners = Corners::new(batch.width, batch.height, self.effect_rows_height());

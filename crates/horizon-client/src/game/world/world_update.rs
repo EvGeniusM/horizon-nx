@@ -196,9 +196,11 @@ impl Game<'_> {
         );
     }
     pub(in crate::game) fn update_world(&mut self) {
+        let packets = frame_scope(FramePhase::Packets);
         if let Err(e) = horizon_client::spans::time("poll_remote", || self.poll_remote()) {
             log::warn!("Horizon: {e}");
         }
+        drop(packets);
         if let Err(e) = self.advance_studio_replay() {
             log::warn!("Horizon Studio replay: {e}");
         }
@@ -252,6 +254,7 @@ impl Game<'_> {
         if self.options.headless {
             self.streaming.mesh = self.renderer.is_some();
         }
+        let _chunks = frame_scope(FramePhase::Chunks);
         let areas = self.streaming.extra.len();
         let waiting = std::mem::take(&mut self.spawn_wait);
         self.streaming
@@ -385,6 +388,8 @@ impl Game<'_> {
         if let Some(renderer) = self.renderer.as_mut() {
             let g = &self.settings.horizon;
             let budgeted = g.chunk_updates > 0 || g.upload_budget_kib > 0;
+            let uploading = (!uploads.is_empty() || !self.pending_uploads.is_empty())
+                .then(|| frame_scope(FramePhase::Resources));
             // The meshes, once copied, are freed by a worker (`Streaming::free`).
             if !budgeted && self.pending_uploads.is_empty() && uploads.len() <= AUTO_UPLOADS_AT_ONCE
             {
@@ -462,6 +467,7 @@ impl Game<'_> {
                 drop(upload_span);
                 self.streaming.free(spent);
             }
+            drop(uploading);
             renderer.remove_columns(unloaded.iter().map(|c| (c.x, c.z)));
             // Sections whose mesh the arena refused: meshed again, as an edit's section
             // is, once their retry comes due. The mesh is dropped with the uploads above,
@@ -534,6 +540,7 @@ impl Game<'_> {
             self.world.immediate_sections.clear();
             return;
         }
+        let _chunks = frame_scope(FramePhase::Chunks);
         if mode >= 2
             && let Some(p) = self.player.as_ref()
         {

@@ -164,3 +164,119 @@ fn performance_session_fits_one_mib() {
     assert!(w.reserved_bytes() + 24 * dynamic <= 1024 * 1024);
     assert!(w.reserved_bytes() + 24 * (dynamic + 1) > 1024 * 1024);
 }
+
+#[test]
+fn frame_phases_keep_idle_gaps() {
+    use horizon_mod_runtime::frame_bench::{
+        live,
+        spans::{self, Lane, Limits, Phase, Track},
+    };
+    use std::time::{Duration, Instant};
+
+    let origin = Instant::now();
+    let run = RunId::new("idle").unwrap();
+    let limits = Limits {
+        spans: 16,
+        depth: 4,
+        transition: 0,
+    };
+    live::arm(run, origin, Track::new(Lane::Main, limits)).unwrap();
+    live::edge(run, spans::Edge::Open, 0).unwrap();
+    let at = |t| move || origin + Duration::from_micros(t);
+    let frame = live::scope_with(Phase::Frame, at(0));
+    let hud = live::scope_with(Phase::HudPrepare, at(1));
+    live::scope_with(Phase::QueueWait, at(3)).finish_with(at(5));
+    hud.finish_with(at(8));
+    let control = live::scope_with(Phase::Control, at(12));
+    live::scope_with(Phase::Events, at(14)).finish_with(at(19));
+    control.finish_with(at(20));
+    frame.finish_with(at(20));
+    for (begin, end) in [(20, 60), (61, 64)] {
+        let tick = live::scope_with(Phase::Tick, at(begin));
+        live::scope_with(Phase::TickWork, at(begin)).finish_with(at(end));
+        tick.finish_with(at(end));
+    }
+    live::edge(run, spans::Edge::Close, 65).unwrap();
+    let track = live::take(run).unwrap();
+    let [
+        wait,
+        hud,
+        events,
+        control,
+        frame,
+        work1,
+        tick1,
+        work2,
+        tick2,
+    ] = track.spans().collect::<Vec<_>>()[..]
+    else {
+        panic!()
+    };
+    assert_eq!(wait.parent_id, Some(hud.meta.id));
+    assert_eq!(events.parent_id, Some(control.meta.id));
+    let waiting = wait.end_us - wait.start_us;
+    let drawing = hud.end_us - hud.start_us - waiting;
+    let handling = events.end_us - events.start_us;
+    let gaps = frame.end_us - frame.start_us - drawing - waiting - handling;
+    assert_eq!((drawing, waiting, handling, gaps), (5, 2, 5, 8));
+    assert!(tick1.start_us >= frame.end_us && tick2.start_us >= tick1.end_us);
+    assert!(tick1.meta.tick_id.unwrap() < tick2.meta.tick_id.unwrap());
+    assert_eq!(work1.meta.tick_id, tick1.meta.tick_id);
+    assert_eq!(work2.meta.tick_id, tick2.meta.tick_id);
+}
+
+#[test]
+fn frame_wait_links_only_a_recorded_request_in_this_run() {
+    use horizon_mod_runtime::frame_bench::{
+        live,
+        spans::{self, Lane, Limits, Phase, Track},
+    };
+    use std::time::{Duration, Instant};
+
+    let run = RunId::new("reused").unwrap();
+    let limits = Limits {
+        spans: 2,
+        depth: 2,
+        transition: 0,
+    };
+    let us = Duration::from_micros(1);
+    let mut previous = None;
+    for _ in 0..2 {
+        let origin = Instant::now() - Duration::from_millis(1);
+        live::arm(run, origin, Track::new(Lane::Main, limits)).unwrap();
+        let submit = |t| live::scope_with(Phase::Submit, || origin + us * t);
+        assert!(
+            submit(0)
+                .finish_recorded_with(|| origin + us)
+                .unwrap()
+                .request_id
+                .is_none()
+        );
+        live::edge(run, spans::Edge::Open, 2).unwrap();
+        assert!(
+            submit(2)
+                .finish_recorded_with(|| origin + us * 2)
+                .unwrap()
+                .request_id
+                .is_none()
+        );
+        let current = submit(3)
+            .finish_recorded_with(|| origin + us * 4)
+            .unwrap()
+            .request_id
+            .unwrap();
+        live::wait(Phase::QueueWait, Some(previous.unwrap_or(current)))
+            .finish_with(|| Instant::now() + us);
+        live::edge(run, spans::Edge::Close, 10_000_000).unwrap();
+        let track = live::take(run).unwrap();
+        let [submitted, waited] = track.spans().collect::<Vec<_>>()[..] else {
+            panic!()
+        };
+        assert_eq!(submitted.meta.request_id, Some(current));
+        assert_eq!(
+            waited.meta.request_id,
+            previous.is_none().then_some(current)
+        );
+        previous = Some(current);
+    }
+}

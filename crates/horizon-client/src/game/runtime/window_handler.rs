@@ -162,6 +162,9 @@ impl Game<'_> {
         mut event: WindowEvent,
         origin: input_trace::InputOrigin,
     ) {
+        // A redraw contains a frame boundary. Only time the other events here.
+        let _events = (!matches!(event, WindowEvent::RedrawRequested))
+            .then(|| frame_scope(FramePhase::Events));
         // A headless game has no window: its events (the frame, the control socket's input)
         // carry `WindowId::dummy()`.
         let ours = match &self.window {
@@ -310,6 +313,7 @@ impl Game<'_> {
     /// winit's `about_to_wait`: what happens between frames (stop requests, the closing
     /// save, world entry, the control socket, pads), then the next frame.
     pub(super) fn idle(&mut self, event_loop: &dyn EventLoopCtl) {
+        let events = frame_scope(FramePhase::Events);
         // Refresh applet focus for winit before the next frame, and keep the log tail on
         // disk in case the process is killed. A HOME exit takes the normal closing save.
         // Only P1 drains those process-wide messages when several views share this loop.
@@ -384,15 +388,18 @@ impl Game<'_> {
             return;
         }
         horizon_client::spans::time("server_packs", || self.tick_server_packs());
+        drop(events);
         horizon_client::spans::time("control", || self.poll_control(event_loop));
         if self.pending_save.is_some() {
             #[cfg(target_os = "horizon")]
             self.pad_stop_gyro();
             return;
         }
+        let input = frame_scope(FramePhase::Input);
         horizon_client::spans::time("pads", || self.poll_pads(event_loop));
         #[cfg(target_os = "horizon")]
         self.poll_mod_text_keyboard();
+        drop(input);
         self.settle_after_run(event_loop);
         self.pause_if_inactive();
         if let Some(limit) = self.options.time_limit()
@@ -406,6 +413,7 @@ impl Game<'_> {
         }
         #[cfg(any(test, target_os = "horizon"))]
         if self.frame_session.is_some() {
+            let _scene = frame_scope(FramePhase::SceneControl);
             self.observe_frame();
             if let Err(e) = self.poll_frame(Instant::now()) {
                 self.stop_frame(false);
@@ -553,6 +561,7 @@ impl ApplicationHandler for Game<'_> {
         }
     }
     fn device_event(&mut self, event_loop: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        let _events = frame_scope(FramePhase::Events);
         // A composited view renders offscreen but its keyboard/mouse owner still
         // controls a visible native window. A headless offscreen run never does.
         if self.pending_save.is_none()

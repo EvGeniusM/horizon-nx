@@ -1,5 +1,4 @@
 //! Captures (docs/perf-platform.md §4.1): `horizon-ctl profile`, `/profiler` and `HORIZON_PROFILE`. The window writes its own side; in single player the server thread writes its side into the same file.
-use super::Game;
 use super::integrated::{
     NO_ANSWER,
     capture::{Live, ServerSide, Target},
@@ -7,6 +6,7 @@ use super::integrated::{
 use super::memory::{MEMORY_EVERY_S, flatten_report};
 use super::perf_remote::Served;
 use super::profile_lines::{self as lines, Notice};
+use super::{FramePhase, Game, frame_scope};
 use crate::Result;
 use horizon_client::client_perf::{
     self, ClientPerf,
@@ -1087,6 +1087,7 @@ impl Game<'_> {
 
     /// Once per loop turn: the captures whose files are whole, told to whoever waits for them.
     pub(super) fn poll_profile(&mut self) {
+        let _profile = frame_scope(FramePhase::Profiler);
         self.poll_server_link();
         self.poll_chat_answer();
         self.poll_progress();

@@ -301,13 +301,20 @@ impl Integrated {
         &self,
         f: impl FnOnce(&mut Game<'_>) -> T + Send + 'static,
     ) -> Option<T> {
+        use horizon_mod_runtime::frame_bench::{live, spans::Phase};
         let (tx, rx) = sync_channel(1);
+        let send = live::server_request();
         self.tasks
             .send(Box::new(move |g| {
                 let _ = tx.send(f(g));
             }))
             .ok()?;
-        match rx.recv_timeout(CALL_TIMEOUT) {
+        let request = send.finish_submission();
+        let reply = {
+            let _wait = live::wait(Phase::ServerWait, request);
+            rx.recv_timeout(CALL_TIMEOUT)
+        };
+        match reply {
             Ok(answer) => Some(answer),
             Err(RecvTimeoutError::Timeout) => {
                 log::warn!(
@@ -1897,6 +1904,88 @@ pub(super) mod tests {
         let flags = Flags::default();
         assert!(flags.emergency_save(std::thread::current().id(), Duration::ZERO));
         assert!(!flags.stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn frame_snapshot_waits_only_for_a_sent_server_request() {
+        use crate::game::frame_diagnostics::Snapshots;
+        use horizon_mod_runtime::frame_bench::{
+            Mode,
+            gpu::RunId,
+            live,
+            spans::{Edge, Lane, Limits, Phase, Track},
+            wire::Check,
+        };
+
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            let (tasks, receive) = channel::<Task>();
+            let previous = game.integrated.replace(Integrated {
+                emergency_save: None,
+                flags: Arc::new(Flags::default()),
+                thread: None,
+                tasks,
+                world_name: String::new(),
+                save_folder: String::new(),
+                rule_registry: game.level.rule_registry.clone(),
+            });
+            // The first request reaches a server that disconnects before replying.
+            // The next send fails immediately. Only the first call can wait.
+            let server =
+                std::thread::spawn(move || drop(receive.recv_timeout(CALL_TIMEOUT).unwrap()));
+            let run = RunId::new("memory_server").unwrap();
+            let origin = Instant::now() - Duration::from_secs(10);
+            let limits = Limits {
+                spans: 8,
+                depth: 4,
+                transition: 0,
+            };
+            live::arm(run, origin, Track::new(Lane::Main, limits)).unwrap();
+            live::edge(run, Edge::Open, 0).unwrap();
+            let mut snapshots = Snapshots::new(Mode::Diagnostics, false, 0);
+            let control = live::scope(Phase::Control);
+            let check = snapshots.poll(control.start_us().unwrap(), game);
+            drop(control);
+            server.join().unwrap();
+            assert!(game.integrated.as_ref().unwrap().call(|_| 1).is_none());
+            live::edge(
+                run,
+                Edge::Close,
+                live::at_us(origin, Instant::now()).unwrap() + 1,
+            )
+            .unwrap();
+            let sources = live::take_sources(run).unwrap();
+            let track = live::take(run).unwrap();
+            game.integrated = previous;
+
+            let Some(Check::Snapshot {
+                span_id, ok: true, ..
+            }) = check
+            else {
+                panic!()
+            };
+            let starts = |phase| {
+                sources
+                    .sources
+                    .iter()
+                    .filter(|s| s.phase == phase)
+                    .map(|s| s.starts)
+                    .sum::<u64>()
+            };
+            assert_eq!(starts(Phase::ServerWait), 1);
+            assert_eq!(starts(Phase::Packets), 2);
+            let request = track
+                .spans()
+                .find(|s| s.parent_id == Some(span_id) && s.meta.phase == Phase::Packets);
+            assert!(request.is_none_or(|s| s.meta.request_id.is_some()));
+            if let Some(wait) = track.spans().find(|s| s.meta.phase == Phase::ServerWait) {
+                assert_eq!(wait.parent_id, Some(span_id));
+                assert_eq!(
+                    wait.meta.request_id,
+                    request.and_then(|s| s.meta.request_id)
+                );
+            }
+        });
     }
 
     #[test]

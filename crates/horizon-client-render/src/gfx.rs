@@ -13,6 +13,9 @@ use crate::{
 #[cfg(any(test, feature = "test-support"))]
 use glam::Vec4;
 use glam::{DVec3, Mat4, Vec3};
+use horizon_mod_runtime::frame_bench::{
+    live, live::scope as frame_scope, spans::Phase as FramePhase,
+};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -1599,7 +1602,7 @@ pub struct Renderer {
     /// The offscreen colour target, sized like `config`.
     offscreen: Option<wgpu::Texture>,
     /// Offscreen submissions still on the GPU: at most two frames run ahead.
-    in_flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
+    in_flight: std::collections::VecDeque<(wgpu::SubmissionIndex, Option<u64>)>,
     /// Splitscreen: the caller waits for the GPU once every player has submitted
     /// (`wait_in_flight`), so one player's work overlaps the GPU drawing another's.
     pub paced_elsewhere: bool,
@@ -5205,7 +5208,7 @@ impl Renderer {
         self.hud
             .upload_patches(&mut self.uploads, &mut encoder, &self.handed_patches);
         self.uploads.finish(&encoder);
-        self.queue.submit([encoder.finish()]);
+        self.queue.submit_encoder(encoder);
         self.handed_patches.clear();
     }
     /// The index buffer of `quads` quads, for a frame that grows one: `None` where there was no
@@ -5891,6 +5894,7 @@ impl Renderer {
         if self.section_copy_bytes >= SECTION_COPY_LIMIT
             && let Some(copies) = self.take_section_copies()
         {
+            let _submit = frame_scope(FramePhase::Submit);
             self.queue.submit([copies]);
         }
         let animated_layers =
@@ -5932,6 +5936,7 @@ impl Renderer {
         let encoder = self.section_copies.take()?;
         self.section_copy_bytes = 0;
         self.section_uploads.finish(&encoder);
+        let _finish = frame_scope(FramePhase::FinishEncoder);
         Some(encoder.finish())
     }
     /// Draws `count` section draws from `first` with the arenas and section
@@ -7408,7 +7413,7 @@ impl Renderer {
                 Some([make(0, &mut encoder)?, make(1, &mut encoder)?])
             });
             self.pack_atlas = atlas;
-            self.queue.submit([encoder.finish()]);
+            self.queue.submit_encoder(encoder);
             if pack_atlas::dump_requested()
                 && let Some(atlas) = &self.pack_atlas
             {
@@ -7823,15 +7828,18 @@ impl Renderer {
                         label: Some("Horizon atlas patches"),
                     })
             });
+            let patches = frame_scope(FramePhase::Textures);
             self.hud
                 .upload_patches(&mut self.uploads, &mut encoder, &frame.hud.patches);
+            drop(patches);
             self.uploads.finish(&encoder);
             if has_section_copies {
                 self.section_copy_bytes = 0;
                 self.section_uploads.finish(&encoder);
             }
-            self.queue.submit([encoder.finish()]);
+            self.queue.submit_encoder(encoder);
         } else if let Some(copies) = self.take_section_copies() {
+            let _submit = frame_scope(FramePhase::Submit);
             self.queue.submit([copies]);
         }
         // A scaled screenshot's frame never reached the window.
@@ -7961,6 +7969,7 @@ impl Renderer {
             self.emissive_seen = true;
             self.terrain_rebuild = true;
         }
+        let resources = frame_scope(FramePhase::Resources);
         let landing = Instant::now();
         self.land_frame();
         // Waiting for the previous frame (offscreen: at most two on the GPU), not work.
@@ -8125,6 +8134,7 @@ impl Renderer {
         } else if !fg {
             self.frame_gen.stop();
         }
+        drop(resources);
         // Waits for the submit thread since the last frame's present (this frame's uploads).
         let queued = self.queue.take_waited();
         let acquire = Instant::now();
@@ -8161,7 +8171,10 @@ impl Renderer {
         let acquired = if fg {
             None
         } else {
-            self.surface.as_ref().map(|s| s.get_current_texture())
+            self.surface.as_ref().map(|s| {
+                let _acquire = frame_scope(FramePhase::Acquire);
+                s.get_current_texture()
+            })
         };
         self.last_wait = landed + queued + acquire.elapsed();
         // Inside the acquire's time already.
@@ -8209,6 +8222,7 @@ impl Renderer {
         // where something no fallback of its own covers runs out of memory (#13624), the frame
         // is given up rather than submitted with what failed. Native error scopes resolve at
         // once.
+        let resources = frame_scope(FramePhase::Resources);
         let backstop = checks.is_none().then(|| GpuChecks::push(&self.device));
         let size = [self.config.width, self.config.height];
         // The section copies staged since the last frame, in a command buffer of their own
@@ -8232,6 +8246,7 @@ impl Renderer {
             t.set_detail(self.pass_detail);
             t.begin(&self.device, &self.queue);
         }
+        let textures = frame_scope(FramePhase::Textures);
         if self.animated_textures && !self.hud.sprite_animations.is_empty() {
             let same_tick = self.last_hud_animated_tick == Some(frame.ticks)
                 && self
@@ -8258,6 +8273,7 @@ impl Renderer {
             frame.block_flicker,
             frame.boss_darken,
         );
+        drop(textures);
         let views = self.views(frame);
         let pose = frame.bob * frame.spin;
         let view_proj = views.primary().view_proj(pose);
@@ -8658,6 +8674,8 @@ impl Renderer {
             }
         }
         self.gpu_frame = gpu_frame;
+        drop(resources);
+        let visibility_phase = frame_scope(FramePhase::Visibility);
         let reachable = &self.occlusion;
         let cutout = &self.lod_cutout;
         // Sections fading out (`leave_section`) are past the render distance:
@@ -8787,6 +8805,7 @@ impl Renderer {
             // already processed on this tick; a previously culled sprite entering
             // view mid-tick still animates immediately instead of staying stale.
             if has_modes || !self.animated_tick.all_done_for(frame.ticks) {
+                let _textures = frame_scope(FramePhase::Textures);
                 if cull_inactive {
                     self.active_animated_layers.fill(0);
                     let lists = self.world_views.sections.sections();
@@ -9621,6 +9640,8 @@ impl Renderer {
             + native_cutout_quads
             + native_cutout_mipped_quads;
         laps.lap("r_draw_lists");
+        drop(visibility_phase);
+        let resources = frame_scope(FramePhase::Resources);
         // Where the tail of materials the classic and the improved passes
         // both draw ends: the shadows, particles and items count back from it.
         let base_quads = world_quads
@@ -10330,6 +10351,8 @@ impl Renderer {
         }
         self.set_up_pack_timing();
         laps.lap("r_uploads");
+        drop(resources);
+        let encode = frame_scope(FramePhase::Encode);
         self.ray_prepare(&mut encoder, camera, frame);
         // Phase 2 of occlusion culling draws over the depth, and a shader pack or TAA reads it.
         // Post effects (a resource pack's chains, `use_depth_buffer`) read the world's depth
@@ -12261,6 +12284,7 @@ impl Renderer {
                 });
             }
         }
+        drop(encode);
         // After everything the frame makes and its scopes' verdict: a frame given up drops its
         // encoder, and the belt's chunks would not come back from it.
         self.uploads.finish(&encoder);
@@ -12338,7 +12362,10 @@ impl Renderer {
         // Finishing the commands can run out of memory too (#13624); a screenshot's frame has
         // its own scopes (`checks`) still open.
         let finishing = GpuChecks::push(&self.device);
-        let commands = crate::spans::time("encode", || encoder.finish());
+        let commands = crate::spans::time("encode", || {
+            let _finish = frame_scope(FramePhase::FinishEncoder);
+            encoder.finish()
+        });
         let scaled_submission = if checks.is_some() {
             // Isolate finish and submit from the screenshot's other work. Its
             // outer scopes still cover resource allocation and later readbacks.
@@ -12367,9 +12394,12 @@ impl Renderer {
             startup_step(format_args!("submitting the first frame"));
             self.first_frame = FirstFrame::Drawn;
         }
-        let submission = crate::spans::time("submit", || {
-            self.queue.submit(copies.into_iter().chain([commands]))
+        let (submission, request) = crate::spans::time("submit", || {
+            let submit = frame_scope(FramePhase::Submit);
+            let submission = self.queue.submit(copies.into_iter().chain([commands]));
+            (submission, submit.finish_submission())
         });
+        let results = frame_scope(FramePhase::Results);
         let submission_error = scaled_submission.and_then(GpuChecks::pop);
         let failed = timing::finish_inline(submission_error, |lost| {
             if let Some(read) = after.or_else(|| self.after_submit()) {
@@ -12428,6 +12458,7 @@ impl Renderer {
         if self.screenshot_result.is_none() {
             self.screenshot_result = self.screenshot_readbacks.poll();
         }
+        drop(results);
         // The frame's own waits for the submit thread (its queue writes and passes).
         self.last_wait += self.queue.take_waited();
         let present = Instant::now();
@@ -12441,7 +12472,9 @@ impl Renderer {
             if first_frame {
                 startup_step(format_args!("presenting the first frame"));
             }
+            let showing = frame_scope(FramePhase::Present);
             self.queue.present(surface_frame);
+            drop(showing);
             if self.hdr.is_some()
                 && let Some(marker) = self.hdr_marker.take()
             {
@@ -12452,11 +12485,12 @@ impl Renderer {
                 self.configure_surface();
             }
         } else if let Some((real, generated)) = fg_frames {
+            let _showing = frame_scope(FramePhase::Present);
             self.present_generated(real, generated, fg_made);
         }
         if self.surface.is_none() {
             // No swapchain paces offscreen frames: keep two on the GPU at most.
-            self.in_flight.push_back(submission);
+            self.in_flight.push_back((submission, request));
             if !self.paced_elsewhere {
                 self.wait_in_flight();
             }

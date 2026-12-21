@@ -17,7 +17,9 @@ impl Game<'_> {
             horizon_client::social::set_presence_status(self.presence_status());
             horizon_client::social::tick();
             // Minecraft.tick: every client tick, paused or not, in menus too.
+            let tick = frame_scope(FramePhase::Tick);
             self.native_client_tick_pre();
+            let work = frame_scope(FramePhase::TickWork);
             if self.title.is_none() && !self.pause {
                 if let Some(event_loop) = event_loop
                     && self.tick_script.armed()
@@ -42,8 +44,10 @@ impl Game<'_> {
             self.tick_chat_queue();
             self.tick_music();
             self.tick_sound_engine();
+            drop(work);
             // ClientTickEvent.Post, the tick's work done.
             self.native_client_tick_post();
+            drop(tick);
             #[cfg(any(test, target_os = "horizon"))]
             if let Some(s) = &mut self.frame_session {
                 s.tick();

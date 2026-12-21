@@ -5,13 +5,28 @@ use super::{
     spans::{Edge, Lane, Limits, Phase, SpanMeta, Track, ZeroCalls},
     wire::Details,
 };
-use std::{cell::RefCell, marker::PhantomData, time::Instant};
+use std::{
+    cell::RefCell,
+    marker::PhantomData,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
+};
+
+// Queued work can outlive a session, even when its run label is reused.
+static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+
+enum Link {
+    None,
+    Request,
+    Wait(Option<u64>),
+}
 
 struct Main {
     run: RunId,
     origin: Instant,
     track: Track,
     next_id: u64,
+    first_request: u64,
     components: Box<[Box<str>]>,
     sources: Option<SourceSummary>,
 }
@@ -62,6 +77,7 @@ fn install(run: RunId, origin: Instant, main: &mut Track) -> Result<(), CaptureE
             origin,
             track: std::mem::replace(main, empty),
             next_id: 1,
+            first_request: NEXT_REQUEST.load(Ordering::Relaxed),
             components: Box::default(),
             sources: Some(SourceSummary {
                 hooks: Vec::with_capacity(HOOKS),
@@ -254,6 +270,7 @@ impl Main {
         &mut self,
         phase: Phase,
         owner: Option<(u32, Option<u32>)>,
+        link: Link,
         now: impl FnOnce() -> Instant,
     ) -> Option<u64> {
         if self.track.end_us.is_some() {
@@ -267,6 +284,22 @@ impl Main {
         let start = self.timestamp(now())?;
         self.next_id += 1;
         let mut meta = SpanMeta::new(id, phase);
+        // Each iteration is its own tick, including multiple steps in one frame.
+        meta.tick_id = if phase == Phase::Tick {
+            Some(id)
+        } else {
+            self.track
+                .active()
+                .last()
+                .and_then(|span| span.meta.tick_id)
+        };
+        meta.request_id = match link {
+            Link::Request if self.track.start_us.is_some() => {
+                Some(NEXT_REQUEST.fetch_add(1, Ordering::Relaxed))
+            }
+            Link::Wait(token) => token.filter(|&request| request >= self.first_request),
+            _ => None,
+        };
         if let Some((module, hook)) = owner {
             meta.mod_id = Some(module);
             meta.hook_id = hook;
@@ -325,7 +358,12 @@ pub fn component_with(
                     main.track.invalidate();
                     return None;
                 };
-                main.enter(Phase::ModCall, Some(((index + 1) as u32, hook)), now)
+                main.enter(
+                    Phase::ModCall,
+                    Some(((index + 1) as u32, hook)),
+                    Link::None,
+                    now,
+                )
             }),
         owner: PhantomData,
     })
@@ -405,9 +443,14 @@ pub(crate) fn probe_at(
             return Err(CaptureError::InvalidState);
         }
         if begin {
-            main.enter(phase, meta.mod_id.map(|id| (id, meta.hook_id)), now)
-                .map(|_| ())
-                .ok_or(CaptureError::Overflow)
+            main.enter(
+                phase,
+                meta.mod_id.map(|id| (id, meta.hook_id)),
+                Link::None,
+                now,
+            )
+            .map(|_| ())
+            .ok_or(CaptureError::Overflow)
         } else {
             let end = main.timestamp(now()).ok_or(CaptureError::TimeReversed)?;
             main.leave(top.id, end)
@@ -430,14 +473,42 @@ pub fn scope(phase: Phase) -> Guard {
 /// Injectable clock for deterministic event sequences.
 #[doc(hidden)]
 pub fn scope_with(phase: Phase, now: impl FnOnce() -> Instant) -> Guard {
+    let link = if phase == Phase::Submit {
+        Link::Request
+    } else {
+        Link::None
+    };
+    linked_scope(phase, link, now)
+}
+
+/// Only a real request for a reply gets an ID, not ordinary packet processing.
+pub fn server_request() -> Guard {
+    linked_scope(Phase::Packets, Link::Request, Instant::now)
+}
+
+/// Pass only the token returned by the corresponding submission.
+pub fn wait(phase: Phase, request: Option<u64>) -> Guard {
+    linked_scope(phase, Link::Wait(request), Instant::now)
+}
+
+fn linked_scope(phase: Phase, link: Link, now: impl FnOnce() -> Instant) -> Guard {
     STATE.with_borrow_mut(|state| Guard {
         generation: state.generation,
         id: state
             .main
             .as_mut()
-            .and_then(|main| main.enter(phase, None, now)),
+            .and_then(|main| main.enter(phase, None, link, now)),
         owner: PhantomData,
     })
+}
+
+/// Actual clock samples, including equal timestamps and a full output buffer.
+/// Only a committed row can be referenced by a check or a subsequent wait.
+pub struct Completion {
+    pub start_us: u64,
+    pub end_us: u64,
+    pub span_id: Option<u64>,
+    pub request_id: Option<u64>,
 }
 
 impl Guard {
@@ -448,6 +519,50 @@ impl Guard {
     #[doc(hidden)]
     pub fn finish_with(mut self, now: impl FnOnce() -> Instant) {
         self.leave(now);
+    }
+
+    /// Reuse an entry timestamp (e.g. control polling) without another clock read.
+    pub fn start_us(&self) -> Option<u64> {
+        let id = self.id?;
+        STATE.with_borrow(|state| {
+            if self.generation != state.generation {
+                return None;
+            }
+            state
+                .main
+                .as_ref()?
+                .track
+                .active()
+                .iter()
+                .rev()
+                .find(|s| s.meta.id == id)
+                .map(|s| s.start_us)
+        })
+    }
+
+    pub fn finish_submission(self) -> Option<u64> {
+        self.finish_recorded_with(Instant::now)?.request_id
+    }
+
+    pub fn finish_recorded_with(mut self, now: impl FnOnce() -> Instant) -> Option<Completion> {
+        let id = self.id.take()?;
+        STATE.with_borrow_mut(|state| {
+            if state.generation != self.generation {
+                return None;
+            }
+            let main = state.main.as_mut()?;
+            let end_us = main.timestamp(now())?;
+            let active = main.track.active().last().copied();
+            let rows = main.track.spans().len();
+            let recorded = main.leave(id, end_us).is_ok() && main.track.spans().len() > rows;
+            let span = active.filter(|s| s.meta.id == id)?;
+            Some(Completion {
+                start_us: span.start_us,
+                end_us,
+                span_id: recorded.then_some(id),
+                request_id: span.meta.request_id.filter(|_| recorded),
+            })
+        })
     }
 
     fn leave(&mut self, now: impl FnOnce() -> Instant) {

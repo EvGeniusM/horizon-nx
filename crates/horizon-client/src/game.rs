@@ -183,6 +183,7 @@ use horizon_core::{
 };
 use horizon_core::{geometry::Vec3, random::RandomSource};
 use horizon_mod_package::selection::{Argument, LaunchArguments};
+use horizon_mod_runtime::frame_bench::{live::scope as frame_scope, spans::Phase as FramePhase};
 pub(crate) use launch_options::Options;
 pub use native_block_entity_draw::BlockEntityDraw;
 pub use native_claimed_items::{HeldItemSlot, ModEvent};
@@ -7930,6 +7931,7 @@ impl Game<'_> {
         &mut self,
         consume: impl FnOnce(&mut Renderer, &Frame<'_>) -> Result<bool>,
     ) -> Result<bool> {
+        let world_prepare = frame_scope(FramePhase::WorldPrepare);
         self.begin_frame_draws();
         let prepare = spans::guard("prepare");
         let mut pr = spans::laps();
@@ -7972,6 +7974,7 @@ impl Game<'_> {
                 );
                 pr.lap("pr_loading");
                 drop(prepare);
+                drop(world_prepare);
                 return consume(renderer, &loading_frame(&hud));
             }
             return Ok(false);
@@ -8007,6 +8010,7 @@ impl Game<'_> {
                     );
                     pr.lap("pr_loading");
                     drop(prepare);
+                    drop(world_prepare);
                     return renderer.render(&loading_frame(&hud));
                 }
                 return Ok(false);
@@ -8051,6 +8055,7 @@ impl Game<'_> {
                 );
                 pr.lap("pr_loading");
                 drop(prepare);
+                drop(world_prepare);
                 return renderer.render(&loading_frame(&hud));
             }
             return Ok(false);
@@ -8072,6 +8077,7 @@ impl Game<'_> {
                 );
                 pr.lap("pr_loading");
                 drop(prepare);
+                drop(world_prepare);
                 return renderer.render(&loading_frame(&hud));
             }
             return Ok(false);
@@ -8101,6 +8107,7 @@ impl Game<'_> {
                 );
                 pr.lap("pr_loading");
                 drop(prepare);
+                drop(world_prepare);
                 return renderer.render(&loading_frame(&hud));
             }
             return Ok(false);
@@ -8511,10 +8518,12 @@ impl Game<'_> {
         let _projection_frame = (!title).then(|| self.activate_projection_frame());
         pr.lap("pr_projection");
         // GUI hooks project against this frame's camera, including its bob/spin and FOV.
+        let hud_prepare = frame_scope(FramePhase::HudPrepare);
         let mut hud = horizon_client::spans::time("hud", || self.hud(size));
         self.flush_ime(&mut hud);
         self.native_gui_render_post(&mut hud, self.ui.hide_gui, self.focused);
         self.resolve_inline_profiles(&hud.inline_profiles);
+        drop(hud_prepare);
         pr.lap("pr_hud");
         self.locator_camera =
             (!title).then_some((camera.to_array(), view_yaw, view_pitch, fov_degrees));
@@ -8557,6 +8566,7 @@ impl Game<'_> {
         } else {
             self.view_frustum
         };
+        let entity_prepare = frame_scope(FramePhase::Entities);
         // Keep the buffer local while builders need mutable access to the game.
         let mut entities = std::mem::take(&mut self.entity_vertices);
         entities.clear();
@@ -8607,6 +8617,7 @@ impl Game<'_> {
             self.dragon_fireball_geometry(camera, alpha, &mut entities);
             self.lit_entity(dragon..entities.len());
         }
+        drop(entity_prepare);
         pr.lap("pr_dragon_bolts");
         let (celestial, stars) = if title {
             (Vec::new(), None)
@@ -8683,6 +8694,7 @@ impl Game<'_> {
         // boundary, not while constructing Frame after geometry has been extracted.
         let fog = self.frame_fog(camera, &sky, biome, water_fog);
         if !title {
+            let _particles = frame_scope(FramePhase::Entities);
             self.client_particle_geometry(camera, alpha, fov_degrees, &mut entities);
         }
         let mut world_geometry = self.world_geometry.take().expect("view storage");
@@ -8873,6 +8885,7 @@ impl Game<'_> {
         pr.lap("pr_frame");
         // Renderer encoding and GPU waiting belong to render, not prepare.
         drop(prepare);
+        drop(world_prepare);
         let debug_passes = self.debug_lists_gpu_passes();
         let mut prepared_draws = std::mem::take(&mut *self.prepared_model_draws.borrow_mut());
         let result = match self.renderer.as_mut() {
@@ -8895,6 +8908,7 @@ impl Game<'_> {
             }
             None => Err("renderer".into()),
         };
+        let _cleanup_phase = frame_scope(FramePhase::Results);
         prepared_draws.clear();
         *self.prepared_model_draws.borrow_mut() = prepared_draws;
         let _cleanup = spans::guard("pr_cleanup");
@@ -10223,7 +10237,9 @@ impl Game<'_> {
                     if spike_log::threshold().is_some() {
                         horizon_client::spans::record_here(true);
                     }
+                    let recovery = frame_scope(FramePhase::Recovery);
                     horizon_client::spans::time("recover_device", || self.recover_device())?;
+                    drop(recovery);
                     self.observe_fullscreen();
                     self.sync_ime();
                     let now = Instant::now();
@@ -10235,6 +10251,7 @@ impl Game<'_> {
                     self.previous = now;
                     self.upload_pace.frame(elapsed);
                     self.update_world_load(now);
+                    let input = frame_scope(FramePhase::Input);
                     self.studio_fly(elapsed);
                     // Arrow-key camera controls belong to gameplay; chat and
                     // other screens use the same keys for their own navigation.
@@ -10256,7 +10273,9 @@ impl Game<'_> {
                             );
                         }
                     }
+                    drop(input);
                     if self.title.is_none() {
+                        let _update = frame_scope(FramePhase::WorldUpdate);
                         horizon_client::spans::time("update_world", || self.update_world());
                         horizon_client::spans::time("spawn_player", || self.spawn_player())?;
                         #[cfg(target_os = "horizon")]
@@ -10276,9 +10295,11 @@ impl Game<'_> {
                     self.client_tick_steps(steps, Some(event_loop))?;
                     self.extras_frame(elapsed);
                     self.extras_retry()?;
+                    let input = frame_scope(FramePhase::Input);
                     self.apply_mouse_look();
                     self.input_look(elapsed.as_secs_f32());
                     self.advance_flight();
+                    drop(input);
                     self.tick_world_icon();
                     let ticked = Instant::now();
                     self.flush_immediate_meshes();
@@ -10288,6 +10309,7 @@ impl Game<'_> {
                         s.drawn();
                     }
                     self.native_frame_end()?;
+                    let profiler = frame_scope(FramePhase::Profiler);
                     // The frame's spans, taken every frame they are recorded so they never
                     // pile up: the slow-frame line's.
                     let frame_spans = if horizon_client::spans::recording_here() {
@@ -10346,6 +10368,7 @@ impl Game<'_> {
                         self.frame_stats.record_gpu(&r.gpu_times);
                         r.gpu_times.clear();
                     }
+                    drop(profiler);
                     self.limit_frame();
                     let paused = self.pauses_game();
                     if paused != self.pause {
@@ -10366,6 +10389,7 @@ impl Game<'_> {
                         server.set_legacy_rules(self.settings.extras.pvp.combat.rules);
                     }
                     self.clock.end_frame(self.pause);
+                    let results = frame_scope(FramePhase::Results);
                     self.poll_screenshot_writes();
                     let mut consumed = !self.ui.screenshot_messages.is_empty();
                     let finished = self
@@ -10407,7 +10431,9 @@ impl Game<'_> {
                     if !consumed && let Some(Err(error)) = finished {
                         log::warn!("Horizon: couldn't save the world icon: {error}");
                     }
+                    drop(results);
                     if rendered {
+                        let profiler = frame_scope(FramePhase::Profiler);
                         self.frame_stats.record(elapsed.as_secs_f32() * 1000.0);
                         if let Some((cpu, gpu)) = perf_times {
                             self.record_perf_frame(
@@ -10456,6 +10482,7 @@ impl Game<'_> {
                             }
                             self.world_frames += 1;
                         }
+                        drop(profiler);
                         self.frames += 1;
                         self.fps_frames += 1;
                         horizon_client::crash::debug_crash_tick();

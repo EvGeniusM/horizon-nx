@@ -1,6 +1,6 @@
 //! Commands from the control socket (`horizon-ctl`), run on the game thread.
 use super::event_loop::EventLoopCtl;
-use super::{Game, Screen};
+use super::{FramePhase, Game, Screen, frame_scope};
 use horizon_client::gfx::pack_timing;
 use horizon_client::held::Source;
 use horizon_client::{Result, items::ItemStack};
@@ -200,6 +200,7 @@ impl Game<'_> {
         }
     }
     pub(super) fn poll_control(&mut self, event_loop: &dyn EventLoopCtl) {
+        let _control = frame_scope(FramePhase::Control);
         if let Some((deadline, reply, raw)) = self.pending_bench.take() {
             if Instant::now() >= deadline {
                 let mut summary = self.summary_with_passes();
@@ -224,6 +225,7 @@ impl Game<'_> {
                 Instant::now(),
             );
         }
+        let _events = frame_scope(FramePhase::Events);
         horizon_client::widgets::end_frame(self.frames);
         self.narrate_screen();
         self.poll_repro(event_loop);

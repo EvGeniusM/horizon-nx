@@ -1,7 +1,7 @@
 //! Frames in flight: the readbacks a submission starts, landing frames the submit thread
 //! submitted, keeping offscreen frames at most two ahead of the GPU, and a screenshot's copy.
 
-use super::{Renderer, ScreenshotRequest, copy_frame, submit};
+use super::{FramePhase, Renderer, ScreenshotRequest, copy_frame, live, submit};
 
 impl Renderer {
     /// The frame's readbacks to start right after its submission (on the submit thread when
@@ -54,7 +54,8 @@ impl Renderer {
             timer.submitted(&self.queue);
         }
         if offscreen && let Some(submission) = submission {
-            self.in_flight.push_back(submission);
+            self.in_flight
+                .push_back((submission, self.queue.request_id()));
             if !self.paced_elsewhere {
                 self.wait_frames();
             }
@@ -74,9 +75,10 @@ impl Renderer {
     }
     pub(super) fn wait_frames(&mut self) {
         while self.in_flight.len() > 2 {
-            let index = self.in_flight.pop_front();
+            let (index, request) = self.in_flight.pop_front().expect("frames in flight");
+            let _wait = live::wait(FramePhase::CompletionWait, request);
             let _ = self.device.poll(wgpu::PollType::Wait {
-                submission_index: index,
+                submission_index: Some(index),
                 timeout: Some(std::time::Duration::from_secs(5)),
             });
         }

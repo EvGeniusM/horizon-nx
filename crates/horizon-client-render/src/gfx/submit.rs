@@ -6,6 +6,7 @@
 //! frame's encoder to [`Queue::submit_later`] and goes on; every use of the queue
 //! ([`Deref`]) first waits for that frame to be submitted, so writes, copies and
 //! submissions keep the order they had on one thread.
+use super::{FramePhase, frame_scope, live};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -58,6 +59,8 @@ pub struct Queue {
     thread: Option<Thread>,
     /// A frame went to the submit thread and has not been waited for.
     pending: AtomicBool,
+    /// Published together with pending. Zero denotes an unrecorded submission.
+    request: AtomicU64,
     landing: Mutex<Option<Landing>>,
     /// Nanoseconds the window's thread waited for the submit thread since the last
     /// [`take_waited`](Self::take_waited): the GPU or the display holding a frame back, not work.
@@ -76,6 +79,7 @@ impl Queue {
             queue,
             thread: None,
             pending: AtomicBool::new(false),
+            request: AtomicU64::new(0),
             landing: Mutex::new(None),
             waited: AtomicU64::new(0),
             lost: Arc::new(AtomicBool::new(false)),
@@ -143,6 +147,21 @@ impl Queue {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+    pub(super) fn submit_encoder(&self, encoder: wgpu::CommandEncoder) {
+        // Preserve the implicit Deref wait before evaluating the argument.
+        let queue: &wgpu::Queue = self;
+        let finish = frame_scope(FramePhase::FinishEncoder);
+        let commands = encoder.finish();
+        drop(finish);
+        let _submit = frame_scope(FramePhase::Submit);
+        queue.submit([commands]);
+    }
+
+    pub(super) fn request_id(&self) -> Option<u64> {
+        let request = self.request.load(Ordering::Relaxed);
+        (request != 0).then_some(request)
+    }
+
     /// Whether frames can go to the submit thread.
     pub fn threaded(&self) -> bool {
         self.thread.is_some()
@@ -170,8 +189,13 @@ impl Queue {
             first,
             device: device.cloned(),
         };
-        match jobs.send(sent) {
+        let submit = frame_scope(FramePhase::Submit);
+        let sent = jobs.send(sent);
+        let request = submit.finish_submission();
+        match sent {
             Ok(()) => {
+                self.request
+                    .store(request.unwrap_or_default(), Ordering::Relaxed);
                 self.pending.store(true, Ordering::Release);
                 Ok(())
             }
@@ -201,10 +225,12 @@ impl Queue {
         if let Some(l) = landing.as_mut() {
             let started = Instant::now();
             // A thread that died (a wgpu panic on it) panics here, as it would have in place.
+            let wait = live::wait(FramePhase::QueueWait, self.request_id());
             let submission = l
                 .done
                 .recv()
                 .expect("Horizon renderer: the submit thread stopped");
+            drop(wait);
             l.landed = Some(submission);
             let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             self.waited.fetch_add(nanos, Ordering::Relaxed);

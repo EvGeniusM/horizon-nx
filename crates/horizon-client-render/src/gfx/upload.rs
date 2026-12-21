@@ -10,6 +10,7 @@
 //! the shared atlas (112 MiB at 4096x7168) stood twice in memory while the
 //! title artwork loaded, and the world renderer staged it again beside the
 //! block sprites (#15608). Phones share that memory with the game.
+use super::{FramePhase, frame_scope, live};
 use std::num::NonZeroU64;
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -296,6 +297,7 @@ impl Uploads {
     /// encoder's submission finishes on the GPU, and stale burst chunks are
     /// gradually released.
     pub fn finish(&mut self, encoder: &wgpu::CommandEncoder) {
+        let _resources = frame_scope(FramePhase::Resources);
         let now = Instant::now();
         self.last_finish_at = now;
         let sender = self
@@ -332,6 +334,7 @@ pub(crate) fn create_texture_with_data(
     desc: &wgpu::TextureDescriptor<'_>,
     data: &[u8],
 ) -> wgpu::Texture {
+    let _textures = frame_scope(FramePhase::Textures);
     create_banded(device, queue, desc, data, BAND)
 }
 
@@ -396,8 +399,11 @@ fn create_banded(
                 );
                 (offset, staged, y) = (offset + bytes, staged + bytes, y + rows);
                 if staged >= band {
+                    let submit = frame_scope(FramePhase::Submit);
                     let index = queue.submit([]);
-                    if let Some(earlier) = previous.replace(index) {
+                    let request = submit.finish_submission();
+                    if let Some((earlier, previous_request)) = previous.replace((index, request)) {
+                        let _wait = live::wait(FramePhase::CompletionWait, previous_request);
                         let _ = device.poll(wgpu::PollType::Wait {
                             submission_index: Some(earlier),
                             timeout: None,
