@@ -11,12 +11,12 @@ use horizon_mod_runtime::frame_bench::{
 use std::{
     io,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{
             AtomicBool, AtomicU64,
             Ordering::{Acquire, Relaxed, Release},
         },
-        mpsc::{Receiver, SyncSender, TryRecvError, sync_channel},
+        mpsc::{Receiver, SyncSender, sync_channel},
     },
     time::Instant,
 };
@@ -42,11 +42,17 @@ struct Shared {
     armed: AtomicBool,
     lost: AtomicU64,
     detached: AtomicBool,
+    // The owner is the only writer. The frame thread only probes with get().
+    delivery: OnceLock<Delivery>,
+}
+
+enum Delivery {
+    Sent(u64),
+    Lost,
 }
 
 struct Reply {
     run: RunId,
-    at_us: u64,
     track: Track,
 }
 
@@ -201,19 +207,20 @@ impl ServerLink {
             None
         }
         .map(|at| at.saturating_add(OWNER_TIMEOUT_US));
-        let reply = rx.try_recv();
-        if matches!(reply, Err(TryRecvError::Empty)) && deadline.is_none_or(|t| now < t) {
-            return Ok(None);
-        }
+        // A message may already be queued while the owner is still publishing
+        // its timestamp. Keep the receiver until confirmation or the deadline.
+        let reply = match s.delivery.get() {
+            None if deadline.is_none_or(|t| now < t) => return Ok(None),
+            Some(Delivery::Sent(at)) if deadline.is_none_or(|t| *at <= t) => rx.try_recv().ok(),
+            _ => None,
+        };
         self.reply = None;
         s.detached.store(true, Release);
-        if let Ok(reply) = reply {
+        if let Some(reply) = reply {
             if reply.run != self.run || reply.track.lane != Lane::Server {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            if deadline.is_none_or(|t| reply.at_us <= t) {
-                return Ok(Some(reply.track));
-            }
+            return Ok(Some(reply.track));
         }
         self.timed_out = true;
         let mut replacement = Self::empty_track();
@@ -316,12 +323,26 @@ impl Owner {
         aborted || self.closed && at > self.shared.close_us.load(Relaxed)
     }
 
-    fn finish(self, at_us: u64) {
-        let _ = self.reply.try_send(Reply {
+    fn finish(mut self, now: impl FnOnce() -> Instant) {
+        let reply = Reply {
             run: self.run,
-            at_us,
-            track: self.track,
-        });
+            track: std::mem::replace(&mut self.track, ServerLink::empty_track()),
+        };
+        // Include time preempted before the send, even if the client first
+        // polls the channel long after the deadline.
+        if self.reply.try_send(reply).is_ok()
+            && let Ok(sent) = at_us(self.origin, now())
+        {
+            let _ = self.shared.delivery.set(Delivery::Sent(sent));
+        }
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        if self.shared.delivery.get().is_none() {
+            let _ = self.shared.delivery.set(Delivery::Lost);
+        }
     }
 }
 
@@ -346,11 +367,7 @@ impl ServerSlot {
         if owner.shared.detached.load(Acquire) {
             self.0 = None;
         } else if owner.poll(at) {
-            // Charge the final clipping and pending flush to the owner deadline.
-            let owner = self.0.take().unwrap();
-            if let Ok(ready) = at_us(owner.origin, Instant::now()) {
-                owner.finish(ready);
-            }
+            self.0.take().unwrap().finish(Instant::now);
         }
     }
 
@@ -400,7 +417,7 @@ mod tests {
     fn delayed_edges() {
         let (link, mut owner) = pair(LIMITS);
         let parent = owner.enter(2_000, Phase::ServerTick).unwrap();
-        let nested = owner.enter(7_000, Phase::TickWork).unwrap();
+        let nested = owner.enter(7_000, Phase::Events).unwrap();
         link.announce();
         owner.leave(nested, 15_000);
         owner.leave(parent, 22_000);
@@ -517,24 +534,51 @@ mod tests {
         assert!(next.armed());
 
         let deadline = 40_000 + OWNER_TIMEOUT_US;
-        for delivered in [None, Some(deadline), Some(deadline + 1)] {
+        // The server can be preempted after preparing the track but before
+        // posting it. A late poll must check delivery independently.
+        let ready = deadline - 1_000;
+        for delivered in [None, Some(deadline), Some(deadline + 100_000)] {
             let (mut link, mut owner) = pair(LIMITS);
             edge(&link, Edge::Open, 10_000);
             edge(&link, Edge::Close, 40_000);
-            assert!(link.try_take_at(deadline - 1).unwrap().is_none());
             if let Some(at) = delivered {
-                assert!(owner.poll(at));
-                owner.finish(at);
+                assert!(owner.poll(ready));
+                let sent = owner.origin + std::time::Duration::from_micros(at);
+                owner.finish(|| {
+                    // A poll between the send and its confirmation must
+                    // leave the channel intact and return immediately.
+                    if at == deadline {
+                        assert!(link.try_take_at(deadline - 1).unwrap().is_none());
+                    }
+                    sent
+                });
+            } else {
+                assert!(link.try_take_at(deadline - 1).unwrap().is_none());
             }
-            let track = link.try_take_at(deadline + 5).unwrap().unwrap();
+            let track = link.try_take_at(deadline + 200_000).unwrap().unwrap();
             assert_eq!(track.complete(), delivered == Some(deadline));
             assert_eq!(link.timed_out(), !track.complete());
             assert!(link.try_take().unwrap().is_none());
         }
 
         let (mut link, mut owner) = pair(LIMITS);
+        edge(&link, Edge::Open, 10_000);
+        edge(&link, Edge::Close, 40_000);
+        assert!(owner.poll(ready));
+        assert!(
+            !link
+                .try_take_at(deadline + 50_000)
+                .unwrap()
+                .unwrap()
+                .complete()
+        );
+        assert!(link.timed_out());
+        owner.finish(|| panic!("a failed send cannot confirm delivery"));
+        assert!(link.try_take().unwrap().is_none());
+
+        let (mut link, mut owner) = pair(LIMITS);
         owner.run = RunId::new("other").unwrap();
-        owner.finish(0);
+        owner.finish(Instant::now);
         assert!(link.try_take().is_err());
         assert!(link.try_take().unwrap().is_none());
     }
@@ -558,14 +602,15 @@ mod tests {
                 slot.install(Box::new(owner));
                 let mut owner = slot.0.take().unwrap();
                 let tick = owner.enter(2_000, Phase::ServerTick).unwrap();
-                let child = owner.enter(7_000, Phase::TickWork).unwrap();
+                let child = owner.enter(7_000, Phase::Events).unwrap();
                 barrier.wait();
                 barrier.wait();
                 assert!(!owner.poll(40_000));
                 owner.leave(child, 40_000);
                 owner.leave(tick, 40_001);
                 assert!(owner.poll(40_001));
-                owner.finish(40_001);
+                let sent = owner.origin + std::time::Duration::from_micros(40_001);
+                owner.finish(|| sent);
             });
             barrier.wait();
             let armed = link.armed();
@@ -607,7 +652,8 @@ mod tests {
         owner.leave(id, 50_000);
         link.abort_at(40_000);
         assert!(owner.poll(51_000));
-        owner.finish(51_000);
+        let sent = owner.origin + std::time::Duration::from_micros(51_000);
+        owner.finish(|| sent);
         let track = link.try_take().unwrap().unwrap();
         assert!(!track.complete() && !link.timed_out());
         assert_eq!(track.lost(), 0);
