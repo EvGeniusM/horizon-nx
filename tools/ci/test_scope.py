@@ -38,7 +38,8 @@ HORIZON_CLIENT = [
     # The registered slot-source test loads its pack and program.
     "tools/fixtures/registered_slot_sources",
     # The daily frame session test reads Rust exports with the PC evidence and trace readers.
-    "tools/nx_frame_evidence.py", "tools/nx_frames.py",
+    "tools/nx_frame_evidence.py", "tools/nx_frames.py", "tools/nx_frame_timing.py",
+    "tools/atlas_bench.py", "tools/nx_profiles.py",
 ]
 # The generator scans these to write the mod API, the points and the host boundary: its own sources, the vocabulary, the
 # engine crates holding hook targets and their manifests.

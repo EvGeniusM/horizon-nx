@@ -2,15 +2,22 @@
 //! Main-client owner of a verified farm run. Only boundary, tick, draw and
 //! exclusion updates run during recording.
 use super::{
-    Game,
+    Game, Renderer,
+    frame_cpu::FrameCpu,
+    frame_diagnostics::{Snapshots, Status},
     frame_evidence::{self, Evidence},
     frame_farm::{self, Farm, FarmError},
+    frame_server::ServerLink,
     frame_window::{Edge, FrameWindow, WRITE_BUFFER_BYTES},
     pad::PadObservation,
 };
 use horizon_mod_runtime::frame_bench::{
-    Draw, flags,
-    gpu::RunId,
+    Boundary, CaptureError, Draw, Mode,
+    cpu::Sample,
+    flags,
+    gpu::{GpuKey, GpuStatus, RunId},
+    live,
+    spans::{self, Track},
     wire::{Check, Metadata, Reason},
 };
 use horizon_mod_runtime::frame_probes::{self as probes, ProbeError, Variant};
@@ -86,7 +93,19 @@ pub(super) struct Session {
     pub(super) origin: Option<Instant>,
     stage: Stage,
     farm: Farm,
-    window: FrameWindow,
+    pub(super) window: FrameWindow,
+    fixed_us: Option<u64>,
+    cpu: Option<FrameCpu>,
+    main_armed: bool,
+    server: Option<ServerLink>,
+    sources: Option<live::SourceSummary>,
+    pub(super) snapshots: Option<Snapshots>,
+    gpu_key: Option<GpuKey>,
+    next_frame: u32,
+    gpu_supported: bool,
+    gpu_coverage: &'static str,
+    device_changed: bool,
+    final_received: bool,
     opened: bool,
     input_observed: bool,
 }
@@ -104,6 +123,7 @@ pub(super) fn record_startup_failure(
     owner: &std::sync::OnceLock<()>,
     result: &std::path::Path,
     meta: Metadata,
+    mode: Mode,
     code: FailureCode,
 ) -> io::Result<()> {
     if owner.set(()).is_err() {
@@ -114,7 +134,7 @@ pub(super) fn record_startup_failure(
         stage: FailureStage::Setup,
         code,
     });
-    frame_evidence::write_once(result, &evidence)
+    frame_evidence::write_once(result, &evidence, mode, None)
 }
 
 #[cfg(target_os = "horizon")]
@@ -125,10 +145,20 @@ pub(crate) fn report_frame_startup_failure(code: FailureCode) {
     if f.requirements.is_none() {
         return;
     }
-    if let Err(err) = launch_metadata(f)
-        .and_then(|meta| record_startup_failure(&RESULT_CLAIMED, &f.result, meta, code))
-    {
+    if let Err(err) = launch_metadata(f).and_then(|meta| {
+        record_startup_failure(&RESULT_CLAIMED, &f.result, meta, launch_mode(f), code)
+    }) {
         eprintln!("Atlas Bench startup record failed: {err}");
+    }
+}
+
+#[cfg(target_os = "horizon")]
+fn launch_mode(f: &crate::atlas_session::FrameLaunch) -> Mode {
+    use crate::atlas_session::FrameMode;
+    match f.mode {
+        FrameMode::Performance => Mode::Performance,
+        FrameMode::Frames => Mode::Frames,
+        FrameMode::Diagnostics => Mode::Diagnostics,
     }
 }
 
@@ -151,6 +181,8 @@ impl Session {
     pub(super) fn new(
         meta: Metadata,
         smoke: bool,
+        mode: Mode,
+        fixed_us: Option<u64>,
         result: PathBuf,
         route_sha256: [u8; 32],
     ) -> Self {
@@ -165,7 +197,19 @@ impl Session {
             origin: None,
             stage: Stage::Armed,
             farm: Farm::new(Vec::new()),
-            window: FrameWindow::new(meta, smoke),
+            window: FrameWindow::new(meta, smoke, mode),
+            fixed_us,
+            cpu: None,
+            main_armed: false,
+            server: None,
+            sources: None,
+            snapshots: None,
+            gpu_key: None,
+            next_frame: 0,
+            gpu_supported: false,
+            gpu_coverage: "unknown",
+            device_changed: false,
+            final_received: false,
             opened: false,
             input_observed: false,
         }
@@ -180,6 +224,8 @@ impl Session {
         let mut session = Self::new(
             Metadata { ..meta },
             f.smoke,
+            launch_mode(f),
+            f.detail.as_ref().and_then(|d| d.cpu_epsilon_us),
             f.result.clone(),
             f.route_sha256,
         );
@@ -246,7 +292,7 @@ impl Session {
             .ok_or_else(|| failed("invalid frame time"))?;
         let expired = match self.stage {
             Stage::Server | Stage::Client | Stage::AwaitSource => at > 120_000_000,
-            Stage::Final(end) => at.saturating_sub(end) > 10_000_000,
+            Stage::Final(end) => !self.final_received && at.saturating_sub(end) > 10_000_000,
             _ => false,
         };
         if expired {
@@ -347,8 +393,44 @@ impl Session {
         if !self.activate(at, |line| game.client_mod_command(line))? {
             return Ok(());
         }
+        if self.window.mode != Mode::Performance && self.cpu.is_none() {
+            if !self.main_armed {
+                let track = self.arm_main()?;
+                self.server = Some(ServerLink::arm(game, self.id, self.origin.unwrap(), track)?);
+            }
+            let link = self.server.as_mut().unwrap();
+            if link.try_take()?.is_some() {
+                self.server = None;
+                return Err(self.reject(FailureCode::Source));
+            }
+            if !link.armed() {
+                return Ok(());
+            }
+            self.select_cpu(FrameCpu::prepare(self.window.mode, self.fixed_us))?;
+        }
+        let at = self.time(Instant::now())?;
         self.client_ready(self.farm.client_check(game, at))
     }
+    pub(super) fn arm_main(&mut self) -> io::Result<Track> {
+        let d = self.window.capture.details.as_mut().unwrap();
+        d.arm_main(self.id, self.origin.unwrap()).map_err(failed)?;
+        self.main_armed = true;
+        if let Some(e) = &self.evidence {
+            let ids: Vec<_> = e.expected.iter().map(|c| c.id.as_str()).collect();
+            live::register_components(&ids).map_err(failed)?;
+        }
+        Ok(std::mem::replace(&mut d.server, ServerLink::empty_track()))
+    }
+    pub(super) fn select_cpu(&mut self, cpu: FrameCpu) -> io::Result<()> {
+        self.window
+            .capture
+            .clock
+            .configure_cpu(cpu.config())
+            .map_err(failed)?;
+        self.cpu = Some(cpu);
+        Ok(())
+    }
+
     pub(super) fn server_ready(&mut self, check: Check) -> io::Result<()> {
         self.window.check(check).map_err(failed)?;
         self.stage = Stage::Client;
@@ -365,12 +447,21 @@ impl Session {
         }
         Ok(())
     }
+    fn losses(&self) -> bool {
+        self.window.overflowed()
+            || self.main_armed && live::lost(self.id).is_some_and(|n| n != 0)
+            || self.server.as_ref().is_some_and(|link| link.lost() != 0)
+    }
     pub(super) fn fail_once(&mut self, code: FailureCode) {
         if self.failure.is_some() {
             return;
         }
         // A guest may already have failed before this input/exit event.
-        let code = self.pending_probe_error().unwrap_or(code);
+        let code = if self.losses() {
+            FailureCode::Overflow
+        } else {
+            self.pending_probe_error().unwrap_or(code)
+        };
         let stage = match self.stage {
             Stage::Armed | Stage::Server | Stage::Client => FailureStage::Setup,
             Stage::AwaitSource => FailureStage::Activation,
@@ -447,27 +538,91 @@ impl Session {
         }
         self.window.draw(Draw::Drawn)
     }
-    fn boundary(&mut self, game: &Game<'_>, now: Instant) -> io::Result<()> {
+    pub(super) fn announce(&mut self) {
+        // A draw that never made it to the renderer still owns a GPU row.
+        if let Some(key) = self.take_key() {
+            self.receive_gpu(key, Err(GpuStatus::Cancelled), 0);
+        }
+        if self.window.needs_sample()
+            && let Some(server) = &self.server
+        {
+            server.announce();
+        }
+    }
+
+    pub(super) fn sample_with(&self, read: impl FnOnce(&FrameCpu) -> Sample) -> Sample {
+        if self.stage == Stage::Measuring && self.window.needs_sample() {
+            read(self.cpu.as_ref().expect("prepared before warmup"))
+        } else {
+            Sample::Disabled
+        }
+    }
+
+    fn boundary(&mut self, game: &Game<'_>, now: Instant, cpu: Sample) -> io::Result<()> {
         if self.stage != Stage::Measuring {
             return Ok(());
         }
-        let at = self.time(now)?;
-        self.exclude_world(frame_farm::flags(game));
-        self.advance_window(at, |farm| farm.client_check(game, at))
+        let at = match self.time(now) {
+            Ok(at) => at,
+            Err(error) => {
+                self.publish(spans::Edge::Cancel, 0)?;
+                return Err(error);
+            }
+        };
+        self.advance(Boundary { at_us: at, cpu }, |farm| {
+            farm.client_check(game, at)
+        })
     }
-    pub(super) fn advance_window(
+    fn publish(&self, edge: spans::Edge, at: u64) -> io::Result<()> {
+        if self.main_armed {
+            if let Some(link) = &self.server {
+                link.publish(edge, at);
+            }
+            match live::edge(self.id, edge, at) {
+                Ok(()) | Err(CaptureError::Overflow) => (),
+                Err(error) => return Err(failed(error)),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn advance(
         &mut self,
-        at: u64,
+        now: Boundary,
         client_check: impl FnOnce(&Farm) -> Result<Check, FarmError>,
     ) -> io::Result<()> {
+        let at = now.at_us;
         if !self.opened
             && let Some(code) = self.pending_probe_error()
         {
+            self.publish(spans::Edge::Cancel, at)?;
             return Err(self.reject(code));
         }
-        let edge = self.window.boundary(at).map_err(failed)?;
-        if matches!(edge, Edge::Advanced | Edge::Closed) && self.window.overflowed() {
+        let attempt = self.window.boundary(now);
+        // No validation, farm command or I/O between the decision and publication.
+        let transition = match attempt {
+            Ok(Edge::Opened) => {
+                self.opened = true;
+                spans::Edge::Open
+            }
+            Ok(Edge::Closed) => spans::Edge::Close,
+            _ => spans::Edge::Cancel,
+        };
+        self.publish(transition, at)?;
+        let edge = attempt.map_err(failed)?;
+        if self.losses() {
             self.fail_once(FailureCode::Overflow);
+        }
+        if matches!(edge, Edge::Opened | Edge::Advanced)
+            && let Some(d) = &mut self.window.capture.details
+        {
+            let frame = self.next_frame;
+            self.next_frame += 1;
+            match d.gpu.issue(frame, None) {
+                Ok(key) => self.gpu_key = Some(key),
+                Err(CaptureError::Overflow) => self.fail_once(FailureCode::Overflow),
+                Err(error) => return Err(failed(error)),
+            }
         }
         match edge {
             Edge::CheckBeforeOpen | Edge::Closed => {
@@ -477,9 +632,7 @@ impl Session {
                         e.armed = false;
                         match probes::close(self.id) {
                             Ok(counts) => e.counts = Some(counts),
-                            Err(err) => {
-                                self.fail_once(Self::probe_code(err));
-                            }
+                            Err(err) => self.fail_once(Self::probe_code(err)),
                         }
                     }
                     self.stage = Stage::Final(at);
@@ -490,37 +643,140 @@ impl Session {
             }
             Edge::Opened => {
                 if let Some(e) = &mut self.evidence {
+                    e.start_us = Some(at);
                     if let Err(err) = probes::open(self.id) {
                         return Err(self.reject(Self::probe_code(err)));
                     }
-                    e.start_us = Some(at);
                 }
-                self.opened = true;
+                if self.window.mode == Mode::Diagnostics && !self.window.smoke {
+                    self.snapshots = Some(Snapshots::new(self.window.mode, false, at));
+                }
             }
             _ => {}
         }
         Ok(())
     }
-    pub(super) fn final_reply(&mut self, reply: Option<Check>) -> io::Result<bool> {
-        let Some(check) = reply else { return Ok(false) };
-        self.window.check(check).map_err(failed)?;
-        self.finish(Reason::Complete)?;
-        Ok(true)
+
+    pub(super) fn take_key(&mut self) -> Option<GpuKey> {
+        self.gpu_key.take()
     }
+
+    pub(super) fn receive_gpu(&mut self, key: GpuKey, answer: Result<u64, GpuStatus>, at: u64) {
+        let Some(d) = &mut self.window.capture.details else {
+            return;
+        };
+        let received_in = match self.stage {
+            Stage::Measuring if self.opened => self
+                .next_frame
+                .checked_sub(1)
+                .filter(|&id| (id as usize) < d.gpu.records().len()),
+            Stage::Final(end) if at.saturating_sub(end) <= 1_000_000 => None,
+            _ => return,
+        };
+        // Old runs and duplicate replies cannot mutate the ledger.
+        let _ = d.gpu.resolve(key, received_in, answer);
+    }
+
+    pub(super) fn drain_renderer(&mut self, renderer: &mut Renderer, lost: bool) {
+        if self.window.mode == Mode::Performance || !self.opened || self.stage == Stage::Finished {
+            return;
+        }
+        let origin = self.origin.unwrap();
+        renderer.drain_frame_gpu(|key, result| {
+            if let Ok(at) = live::at_us(origin, Instant::now()) {
+                self.receive_gpu(key, result, at);
+            }
+        });
+        if lost {
+            self.device_changed = true;
+            self.gpu_coverage = "unknown";
+            let expired = matches!(self.stage, Stage::Final(end)
+                if live::at_us(origin, Instant::now()).is_ok_and(|at| at.saturating_sub(end) > 1_000_000));
+            if !expired && let Some(d) = &mut self.window.capture.details {
+                let received = if matches!(self.stage, Stage::Measuring) {
+                    self.next_frame
+                        .checked_sub(1)
+                        .filter(|&id| (id as usize) < d.gpu.records().len())
+                } else {
+                    None
+                };
+                d.gpu.cancel_pending(received);
+            }
+        } else if !self.device_changed {
+            self.gpu_supported = renderer.frame_gpu_supported();
+            self.gpu_coverage = renderer.frame_gpu_coverage();
+        }
+    }
+
+    pub(super) fn record_snapshot(&mut self, check: Option<Check>) {
+        if let Some(check) = check
+            && let Err(error) = self.window.capture.check(check)
+        {
+            self.fail_once(if error == CaptureError::Overflow {
+                FailureCode::Overflow
+            } else {
+                FailureCode::Source
+            });
+        }
+    }
+
+    fn take_server(&mut self) -> io::Result<()> {
+        if let Some(link) = &mut self.server
+            && let Some(track) = link.try_take()?
+        {
+            let timed_out = link.timed_out();
+            self.window.capture.details.as_mut().unwrap().server = track;
+            self.server = None;
+            if timed_out {
+                self.fail_once(FailureCode::Timeout);
+            } else if self.losses() {
+                self.fail_once(FailureCode::Overflow);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn drain(
+        &mut self,
+        at: u64,
+        request: impl FnOnce(&mut Farm) -> Result<Option<Check>, FarmError>,
+    ) -> io::Result<bool> {
+        let Stage::Final(end) = self.stage else {
+            return Ok(false);
+        };
+        if !self.final_received
+            && let Some(check) = request(&mut self.farm).map_err(failed)?
+        {
+            self.window.check(check).map_err(failed)?;
+            self.final_received = true;
+        }
+        self.take_server()?;
+        if let Some(d) = &mut self.window.capture.details {
+            if d.gpu.pending() > 0 && at.saturating_sub(end) < 1_000_000 {
+                return Ok(false);
+            }
+            d.gpu.seal();
+        }
+        Ok(self.final_received && self.server.is_none())
+    }
+
     fn poll(&mut self, game: &Game<'_>, now: Instant) -> io::Result<bool> {
+        if self.main_armed && self.losses() {
+            self.fail_once(FailureCode::Overflow);
+        }
         if self.preparing() {
             self.time(now)?;
         }
         if let Stage::Final(_) = self.stage {
             let at = self.time(now)?;
-            let reply = self.farm.finish(game, at).map_err(failed)?;
-            if reply.is_some()
-                && let Some(e) = &mut self.evidence
-            {
-                let observed = e.inspect(game);
-                self.confirm_final(observed);
+            if self.drain(at, |farm| farm.finish(game, at))? {
+                if let Some(e) = &mut self.evidence {
+                    let observed = e.inspect(game);
+                    self.confirm_final(observed);
+                }
+                self.finish(Reason::Complete)?;
+                return Ok(true);
             }
-            return self.final_reply(reply);
         }
         Ok(false)
     }
@@ -540,6 +796,58 @@ impl Session {
             log::error!("Atlas Bench export failed: {err}");
         }
     }
+    fn reclaim(&mut self) {
+        let interrupted = self.window.interrupted_at();
+        if let Some(link) = &self.server {
+            if let Some(end) = interrupted {
+                link.abort_at(end);
+            } else if !self.opened {
+                link.abort();
+            }
+        }
+        if self.main_armed {
+            if matches!(self.stage, Stage::Final(_)) {
+                match live::take_sources(self.id) {
+                    Ok(sources) => self.sources = Some(sources),
+                    Err(error) => self.fail_once(if error == CaptureError::Overflow {
+                        FailureCode::Overflow
+                    } else {
+                        FailureCode::Source
+                    }),
+                }
+            }
+            match live::take(self.id) {
+                Ok(track) => self.window.capture.details.as_mut().unwrap().main = track,
+                Err(_) => self.fail_once(FailureCode::Source),
+            }
+            self.main_armed = false;
+        }
+        if !self.opened {
+            // No trace to recover. Dropping the detached link releases its slot.
+            self.server = None;
+            return;
+        }
+        // Normal completion drains from the event loop. On terminal shutdown
+        // there is no further poll, but the integrated thread is still alive.
+        while self.server.is_some() {
+            if self.take_server().is_err() {
+                self.server = None;
+                self.fail_once(FailureCode::Source);
+            } else if self.server.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        if interrupted.is_some() {
+            self.window.capture.interrupt();
+        }
+        if let Some(d) = &mut self.window.capture.details {
+            d.gpu.seal();
+        }
+        if self.losses() {
+            self.fail_once(FailureCode::Overflow);
+        }
+    }
+
     pub(super) fn finish(&mut self, reason: Reason) -> io::Result<()> {
         if self.stage == Stage::Finished {
             return Ok(());
@@ -557,6 +865,35 @@ impl Session {
             if reason == Reason::Complete && (!e.confirmed || e.counts.is_none() || !e.drawn) {
                 self.fail_once(FailureCode::Incomplete);
             }
+        }
+        self.reclaim();
+        let mut snapshots = self.snapshots.as_ref().and_then(Snapshots::finish);
+        if let Some(end) = self.window.interrupted_at()
+            && let Some(entries) = &mut snapshots
+        {
+            for snapshot in entries {
+                if snapshot.at_us.is_some_and(|at| at >= end) {
+                    snapshot.status = Status::Missed;
+                    snapshot.at_us = None;
+                    snapshot.end_us = None;
+                    snapshot.span_id = None;
+                } else if snapshot.end_us.is_some_and(|at| at > end) {
+                    snapshot.status = Status::Failed;
+                    snapshot.end_us = Some(end);
+                }
+            }
+        }
+        if reason == Reason::Complete
+            && (!self.final_received
+                || !self
+                    .window
+                    .capture
+                    .view()
+                    .is_ok_and(|view| view.footer.reason == Reason::Complete)
+                || snapshots
+                    .is_some_and(|entries| entries.iter().any(|entry| entry.status != Status::Ok)))
+        {
+            self.fail_once(FailureCode::Incomplete);
         }
         self.stage = Stage::Finished;
         if reason != Reason::Complete {
@@ -579,7 +916,20 @@ impl Session {
             }
             e.failure = self.failure;
             e.input = self.input;
-            frame_evidence::write_once(&self.result, e)
+            let detail =
+                self.window
+                    .capture
+                    .details
+                    .as_ref()
+                    .map(|tracks| frame_evidence::Detail {
+                        tracks,
+                        cpu: self.cpu.as_ref(),
+                        sources: self.sources.as_ref(),
+                        gpu_supported: self.gpu_supported,
+                        gpu_coverage: self.gpu_coverage,
+                        snapshots,
+                    });
+            frame_evidence::write_once(&self.result, e, self.window.mode, detail)
                 .inspect_err(|err| log::error!("Atlas Bench host record failed: {err}"))?;
         }
         csv?;
@@ -591,21 +941,7 @@ impl Session {
     }
     fn write_csv(&self, reason: Reason) -> io::Result<()> {
         let path = self.result.join("frames-v1.csv");
-        let mut out = VerifiedWriter {
-            dest: BufWriter::with_capacity(WRITE_BUFFER_BYTES, File::create_new(&path)?),
-            hash: Sha256::new(),
-            len: 0,
-        };
-        self.window.write(&mut out, reason)?;
-        out.flush()?;
-        out.dest.get_ref().sync_all()?;
-        drop(out.dest);
-        let mut hash = Sha256::new();
-        let len = io::copy(&mut File::open(path)?, &mut hash)?;
-        if len != out.len || hash.finalize() != out.hash.finalize() {
-            return Err(failed("frame export mismatch"));
-        }
-        Ok(())
+        write_verified(&path, |out| self.window.write(out, reason))
     }
     fn write_done(&self) -> io::Result<()> {
         let path = self.result.join("route.done");
@@ -622,7 +958,28 @@ impl Session {
     }
 }
 
-struct VerifiedWriter {
+pub(super) fn write_verified(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut VerifiedWriter) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut out = VerifiedWriter {
+        dest: BufWriter::with_capacity(WRITE_BUFFER_BYTES, File::create_new(path)?),
+        hash: Sha256::new(),
+        len: 0,
+    };
+    write(&mut out)?;
+    out.flush()?;
+    out.dest.get_ref().sync_all()?;
+    drop(out.dest);
+    let mut hash = Sha256::new();
+    let len = io::copy(&mut File::open(path)?, &mut hash)?;
+    if len != out.len || hash.finalize() != out.hash.finalize() {
+        return Err(failed("frame export mismatch"));
+    }
+    Ok(())
+}
+
+pub(super) struct VerifiedWriter {
     dest: BufWriter<File>,
     hash: Sha256,
     len: u64,
@@ -640,9 +997,29 @@ impl Write for VerifiedWriter {
 }
 
 impl Game<'_> {
+    pub(super) fn announce_frame(&mut self) {
+        self.observe_frame();
+        if let Some(s) = &mut self.frame_session {
+            s.announce();
+        }
+    }
+
+    pub(super) fn frame_snapshot(&mut self, control_us: u64) {
+        if let Some(mut s) = self.frame_session.take() {
+            if s.stage == Stage::Measuring
+                && let Some(snapshots) = &mut s.snapshots
+            {
+                let check = snapshots.poll(control_us, s.origin.unwrap(), self);
+                s.record_snapshot(check);
+            }
+            self.frame_session = Some(s);
+        }
+    }
+
     pub(super) fn frame_boundary(&mut self, now: Instant) -> crate::Result<()> {
         if let Some(mut s) = self.frame_session.take() {
-            let result = s.boundary(self, now);
+            let cpu = s.sample_with(FrameCpu::sample);
+            let result = s.boundary(self, now, cpu);
             if result.is_err() {
                 s.fail_step();
             }
@@ -697,6 +1074,42 @@ impl Game<'_> {
 
 #[cfg(test)]
 impl Session {
+    pub(super) fn test_arm(&mut self, available: bool) -> super::frame_server::ServerSlot {
+        let track = self.arm_main().unwrap();
+        let (link, slot) =
+            super::frame_server::ServerSlot::armed(self.id, self.origin.unwrap(), track);
+        self.server = Some(link);
+        self.select_cpu(if available {
+            FrameCpu::fixed_test()
+        } else {
+            FrameCpu::prepare(self.window.mode, None)
+        })
+        .unwrap();
+        self.gpu_supported = true;
+        slot
+    }
+
+    pub(super) fn advance_window(
+        &mut self,
+        at_us: u64,
+        client_check: impl FnOnce(&Farm) -> Result<Check, FarmError>,
+    ) -> io::Result<()> {
+        self.announce();
+        let cpu = self.sample_with(FrameCpu::sample);
+        self.advance(Boundary { at_us, cpu }, client_check)
+    }
+
+    pub(super) fn final_reply(&mut self, reply: Option<Check>) -> io::Result<bool> {
+        let Stage::Final(at) = self.stage else {
+            return Ok(false);
+        };
+        if !self.drain(at, |_| Ok(reply))? {
+            return Ok(false);
+        }
+        self.finish(Reason::Complete)?;
+        Ok(true)
+    }
+
     pub(super) fn ready(
         at_us: u64,
         source: horizon_mod_runtime::frame_bench::wire::CheckSource,
@@ -721,6 +1134,8 @@ impl Session {
                 manifest_sha256: [0; 32],
             },
             true,
+            Mode::Performance,
+            None,
             result,
             [0; 32],
         );
@@ -736,26 +1151,89 @@ impl Session {
         use horizon_mod_runtime::frame_bench::wire::CheckSource::*;
         self.window.check(Self::ready(1, Server)).unwrap();
         self.window.check(Self::ready(2, Client)).unwrap();
-        self.window.boundary(3).unwrap();
+        self.window
+            .boundary(Boundary {
+                at_us: 3,
+                cpu: Sample::Disabled,
+            })
+            .unwrap();
         self.stage = Stage::Measuring;
     }
     pub(super) fn open_test(&mut self) {
         use horizon_mod_runtime::frame_bench::wire::CheckSource::Client;
         self.warmup_test();
-        assert_eq!(self.window.boundary(5000003), Ok(Edge::CheckBeforeOpen));
+        assert_eq!(
+            self.window.boundary(Boundary {
+                at_us: 5000003,
+                cpu: Sample::Disabled
+            }),
+            Ok(Edge::CheckBeforeOpen)
+        );
         self.window.check(Self::ready(5000004, Client)).unwrap();
-        assert_eq!(self.window.boundary(5000005), Ok(Edge::Opened));
+        assert_eq!(
+            self.window.boundary(Boundary {
+                at_us: 5000005,
+                cpu: Sample::Disabled
+            }),
+            Ok(Edge::Opened)
+        );
         self.opened = true;
     }
     pub(super) fn close_test(&mut self) {
         use horizon_mod_runtime::frame_bench::wire::CheckSource::Client;
-        self.window.boundary(5020005).unwrap();
+        self.window
+            .boundary(Boundary {
+                at_us: 5020005,
+                cpu: Sample::Disabled,
+            })
+            .unwrap();
         self.tick();
         self.tick();
-        self.window.boundary(5040005).unwrap();
+        self.window
+            .boundary(Boundary {
+                at_us: 5040005,
+                cpu: Sample::Disabled,
+            })
+            .unwrap();
         self.tick();
-        assert_eq!(self.window.boundary(11200005), Ok(Edge::Closed));
+        assert_eq!(
+            self.window.boundary(Boundary {
+                at_us: 11200005,
+                cpu: Sample::Disabled
+            }),
+            Ok(Edge::Closed)
+        );
         self.window.check(Self::ready(11200006, Client)).unwrap();
         self.stage = Stage::Final(11200005);
+    }
+}
+
+#[cfg(test)]
+impl Session {
+    pub(super) fn log_test_sources(&self) -> [u64; 4] {
+        let summary = self.sources.as_ref().unwrap();
+        let names = summary.hook_names().collect::<Vec<_>>();
+        println!("hooks {names:?}");
+        let mut atlas = [0u64; 4];
+        for src in &summary.sources {
+            if src.mod_id == Some(2) && src.phase == spans::Phase::ModCall {
+                let name = names
+                    .iter()
+                    .find(|(id, _)| Some(*id) == src.hook_id)
+                    .map(|(_, name)| *name);
+                let group = match name {
+                    Some("client_tick_post") => 0,
+                    Some("render_frame_pre") => 1,
+                    Some("render_gui_post") => 2,
+                    _ => 3,
+                };
+                atlas[group] += src.starts;
+            }
+            println!(
+                "{:?} {:?} {:?} starts={} rows={} zero_us={}",
+                src.phase, src.mod_id, src.hook_id, src.starts, src.rows, src.zero_us
+            );
+        }
+        atlas
     }
 }

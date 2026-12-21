@@ -132,7 +132,34 @@ impl GpuLedger {
         self.pending
     }
 
+    /// Slots owned by a lost device will never resolve on the replacement.
+    pub fn cancel_pending(&mut self, received_in: Option<u32>) {
+        for row in &mut self.entries.rows {
+            if row.status == GpuStatus::Pending {
+                row.status = GpuStatus::Cancelled;
+                row.received_in = received_in;
+            }
+        }
+        self.pending = 0;
+    }
+
+    /// Only closed intervals survive an interruption. A useful answer may
+    /// already have arrived during the discarded interval.
+    pub(super) fn truncate(&mut self, frames: usize) {
+        self.entries.rows.truncate(frames);
+        self.pending = 0;
+        for row in &mut self.entries.rows {
+            if row.received_in.is_some_and(|id| id as usize >= frames) {
+                row.received_in = None;
+            }
+            self.pending += usize::from(row.status == GpuStatus::Pending);
+        }
+    }
+
     pub fn seal(&mut self) {
+        if self.sealed {
+            return;
+        }
         for record in &mut self.entries.rows {
             if record.status == GpuStatus::Pending {
                 record.status = GpuStatus::PendingAtClose;

@@ -111,6 +111,17 @@ pub fn edge(run: RunId, edge: Edge, at_us: u64) -> Result<(), CaptureError> {
     })
 }
 
+/// Hot-path loss count while the main track is outside Capture.
+pub fn lost(run: RunId) -> Option<u64> {
+    STATE.with_borrow(|state| {
+        state
+            .main
+            .as_ref()
+            .filter(|main| main.run == run)
+            .map(|main| main.track.lost())
+    })
+}
+
 pub fn take(run: RunId) -> Result<Track, CaptureError> {
     STATE.with_borrow_mut(|state| {
         state
@@ -193,6 +204,17 @@ impl SourceSummary {
         });
         Ok(self.sources.last_mut().unwrap())
     }
+}
+
+/// Maximum preallocated storage, before installing a main owner.
+pub const fn storage_bytes(detailed: bool) -> usize {
+    size_of::<RefCell<State>>()
+        + size_of::<AtomicU64>()
+        + if detailed {
+            HOOKS * size_of::<&str>() + SOURCES * size_of::<Source>() + 3 * size_of::<Box<str>>()
+        } else {
+            0
+        }
 }
 
 /// TLS and live source buffers, excluding the track's already budgeted storage.

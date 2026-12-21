@@ -73,6 +73,7 @@ impl<T> Buffer<T> {
 pub struct FrameClock {
     mode: Mode,
     cpu: CpuConfig,
+    configured: bool,
     frames: Buffer<Frame>,
     current: Option<Boundary>,
     start_us: Option<u64>,
@@ -83,12 +84,23 @@ impl FrameClock {
         Self {
             mode,
             cpu,
+            configured: false,
             frames: Buffer::new(capacity),
             current: None,
             start_us: None,
             end_us: None,
         }
     }
+    /// The frame thread selects the counter after allocation and farm setup.
+    pub fn configure_cpu(&mut self, config: CpuConfig) -> Result<(), CaptureError> {
+        if self.configured || self.start_us.is_some() || self.mode == Mode::Performance {
+            return Err(CaptureError::InvalidState);
+        }
+        self.cpu = config;
+        self.configured = true;
+        Ok(())
+    }
+
     pub fn open(&mut self, first: Boundary) -> Result<(), CaptureError> {
         if self.start_us.is_some() {
             return Err(CaptureError::InvalidState);

@@ -75,6 +75,18 @@ impl Snapshots {
         self.collect_with(ordinal, origin, || game.memory_value(), Instant::now)
     }
 
+    #[cfg(test)]
+    pub(super) fn poll_test(
+        &mut self,
+        control_us: u64,
+        origin: Instant,
+        collect: impl FnOnce() -> Value,
+        now: impl FnMut() -> Instant,
+    ) -> Option<Check> {
+        let ordinal = self.due(control_us)?;
+        self.collect_with(ordinal, origin, collect, now)
+    }
+
     fn collect_with(
         &mut self,
         ordinal: u32,

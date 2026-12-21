@@ -84,7 +84,22 @@ pub struct TraceView<'a> {
     end: u64,
 }
 impl Capture {
-    pub fn new(meta: Metadata, mode: Mode, cpu: CpuConfig, mut caps: Capacities) -> Self {
+    pub fn new(meta: Metadata, mode: Mode, cpu: CpuConfig, caps: Capacities) -> Self {
+        Self::allocate(meta, mode, cpu, caps, false)
+    }
+
+    /// Compact only the live main track. General captures retain full-width fields.
+    pub fn live(meta: Metadata, mode: Mode, cpu: CpuConfig, caps: Capacities) -> Self {
+        Self::allocate(meta, mode, cpu, caps, true)
+    }
+
+    fn allocate(
+        meta: Metadata,
+        mode: Mode,
+        cpu: CpuConfig,
+        mut caps: Capacities,
+        live: bool,
+    ) -> Self {
         if mode == Mode::Performance {
             caps.main = Limits {
                 spans: 0,
@@ -97,7 +112,11 @@ impl Capture {
         Self {
             clock: FrameClock::new(mode, cpu, caps.frames),
             details: (mode != Mode::Performance).then(|| Details {
-                main: Track::new(Lane::Main, caps.main),
+                main: if live {
+                    Track::live_main(caps.main)
+                } else {
+                    Track::new(Lane::Main, caps.main)
+                },
                 server: Track::new(Lane::Server, caps.server),
                 gpu: GpuLedger::new(meta.run_id, caps.gpu),
             }),
@@ -132,8 +151,27 @@ impl Capture {
     /// Only finalization uses a temporary index, bounded by the two output capacities.
     pub fn export_index_bytes(&self) -> usize {
         self.details.as_ref().map_or(0, |d| {
-            (d.main.output_capacity() + d.server.output_capacity()) * size_of::<usize>()
+            (d.main.output_capacity() + d.server.output_capacity()) * size_of::<u32>()
         })
+    }
+
+    /// Call after retrieving both owners, before sealing GPU results.
+    pub fn interrupt(&mut self) {
+        let (Some(start), Some(last), Some(d)) =
+            (self.clock.start_us, self.clock.current, &mut self.details)
+        else {
+            return;
+        };
+        let end = last.at_us;
+        d.main.interrupt(start, end);
+        d.server.interrupt(start, end);
+        d.gpu.truncate(self.clock.frames().len());
+        self.checks.rows.retain(|check| match *check {
+            Check::Ready { .. } => true,
+            Check::Snapshot { at_us, span_id, .. } => {
+                at_us < end && d.main.spans().any(|s| s.meta.id == span_id)
+            }
+        });
     }
 
     /// Losses are observable before the GPU ledger is sealed.
@@ -232,14 +270,19 @@ fn cpu_status(s: cpu::CpuStatus) -> &'static str {
 fn write_details(out: &mut impl Write, d: &Details) -> io::Result<()> {
     // One flat offset addresses the main prefix or the server suffix.
     let main_len = d.main.spans().len();
-    let locate = |i: usize| {
+    let locate = |index: u32| {
+        let i = index as usize;
         if i < main_len {
             (&d.main, i)
         } else {
             (&d.server, i - main_len)
         }
     };
-    let mut spans: Vec<usize> = (0..main_len + d.server.spans().len()).collect();
+    let count = main_len
+        .checked_add(d.server.spans().len())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| io::Error::other("span index overflow"))?;
+    let mut spans: Vec<u32> = (0..count).collect();
     spans.sort_unstable_by_key(|&i| {
         let (track, index) = locate(i);
         track.span_id(index)

@@ -201,6 +201,10 @@ impl Game<'_> {
     }
     pub(super) fn poll_control(&mut self, event_loop: &dyn EventLoopCtl) {
         let _control = frame_scope(FramePhase::Control);
+        #[cfg(any(test, target_os = "horizon"))]
+        if let Some(at) = _control.start_us() {
+            self.frame_snapshot(at);
+        }
         if let Some((deadline, reply, raw)) = self.pending_bench.take() {
             if Instant::now() >= deadline {
                 let mut summary = self.summary_with_passes();

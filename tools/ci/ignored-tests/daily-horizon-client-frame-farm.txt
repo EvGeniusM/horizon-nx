@@ -1,2 +1,3 @@
 horizon-client game::frame_farm_tests::integrated_owner_commands_and_population lib daily resources
 horizon-client game::integrated::tests::frame_snapshot_waits_only_for_a_sent_server_request lib daily resources
+horizon-client game::frame_session_tests::frame_detail_density lib daily resources

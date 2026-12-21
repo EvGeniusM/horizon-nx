@@ -415,6 +415,9 @@ impl Game<'_> {
         if self.frame_session.is_some() {
             let _scene = frame_scope(FramePhase::SceneControl);
             self.observe_frame();
+            if let (Some(s), Some(r)) = (&mut self.frame_session, &mut self.renderer) {
+                s.drain_renderer(r, false);
+            }
             if let Err(e) = self.poll_frame(Instant::now()) {
                 self.stop_frame(false);
                 self.error = Some(e);

@@ -18,7 +18,7 @@ use pack::Pack;
 #[path = "atlas_session/frame_profile.rs"]
 mod frame_profile;
 #[cfg(target_os = "horizon")]
-pub use frame_profile::{FrameDetail, FrameMode};
+pub use frame_profile::FrameMode;
 pub use frame_profile::{FrameLaunch, FrameRequirements};
 
 // Value normally keeps only the last occurrence of a key. Reject duplicates
@@ -279,14 +279,6 @@ impl Session {
         let frame = v3
             .then(|| frame_profile::validate(&meta, &profile, smoke, &mark, &route))
             .transpose()?;
-        // Until Session owns the detailed tracks, never silently record performance.
-        #[cfg(target_os = "horizon")]
-        if let Some(frame) = &frame {
-            check(
-                frame.mode == FrameMode::Performance,
-                "detailed frame recording is not connected",
-            )?;
-        }
         let game = root.join("play");
         scratch(&game)?;
         for dir in profile.index.dirs.iter().chain(&seed.index.dirs) {

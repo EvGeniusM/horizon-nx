@@ -391,6 +391,30 @@ impl ServerSlot {
 }
 
 #[cfg(test)]
+impl ServerSlot {
+    pub(super) fn armed(run: RunId, origin: Instant, track: Track) -> (ServerLink, Self) {
+        let (link, owner) = ServerLink::pair(run, origin, track);
+        let mut slot = Self::default();
+        slot.install(Box::new(owner));
+        assert!(link.armed());
+        (link, slot)
+    }
+
+    pub(super) fn tick_at(&mut self, start: u64, end: u64) {
+        let owner = self.0.as_mut().unwrap();
+        let id = owner.enter(start, Phase::ServerTick).unwrap();
+        owner.leave(id, end);
+    }
+
+    pub(super) fn return_at(&mut self, at: u64) {
+        let mut owner = self.0.take().unwrap();
+        assert!(owner.poll(at));
+        let sent = owner.origin + std::time::Duration::from_micros(at);
+        owner.finish(|| sent);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

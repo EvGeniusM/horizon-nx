@@ -365,3 +365,134 @@ fn unavailable_round_trip() {
         assert!(text.contains("frame,0,1000,1010,drawn,0,0,,unavailable,\n"));
     }
 }
+
+fn live_capture(main: Limits) -> Capture {
+    Capture::live(
+        Metadata {
+            run_id: RunId::new("live").unwrap(),
+            variant: Variant::B,
+            probes: 1,
+            manifest_sha256: [0; 32],
+        },
+        Mode::Diagnostics,
+        CPU,
+        Capacities {
+            frames: 4096,
+            main,
+            server: Limits {
+                spans: 2048,
+                depth: 16,
+                transition: 128,
+            },
+            gpu: 4096,
+            checks: 7,
+        },
+    )
+}
+
+#[test]
+fn live_density_reserves_twenty_percent() {
+    // Measured 1068 positive rows per 24 offscreen frames. Also allow
+    // 24 loop spans and three probe pairs per frame outside this fixture.
+    let projected = (1068 + 24 * (24 + 3)) * 1800 / 24;
+    let capacity = 176_000;
+    assert!(projected * 5 <= capacity * 4);
+    let c = live_capture(Limits {
+        spans: capacity,
+        depth: 64,
+        transition: 128,
+    });
+    let reserved = c.reserved_bytes() + c.export_index_bytes();
+    println!(
+        "live slots {} forecast {} bytes {} index {}",
+        capacity,
+        projected,
+        reserved,
+        c.export_index_bytes()
+    );
+    assert!(reserved < 8 * 1024 * 1024);
+    assert_eq!(c.export_index_bytes(), (capacity + 2048) * 4);
+    assert_eq!(
+        c.reserved_bytes()
+            - live_capture(Limits {
+                spans: 0,
+                depth: 64,
+                transition: 128
+            })
+            .reserved_bytes(),
+        capacity * 36
+    );
+}
+
+#[test]
+fn live_main_limit_preserves_links_and_rejects_wider_rows() {
+    let mut c = live_capture(MAIN);
+    let d = c.details.as_mut().unwrap();
+    let top = u64::from(u32::MAX);
+    let max_field = u32::from(u16::MAX);
+    c.clock.open(at(top - 5, 0)).unwrap();
+    edge(&mut d.main, Edge::Open, top - 5);
+    edge(&mut d.server, Edge::Open, top - 5);
+    let server_id = u64::MAX;
+    d.server
+        .enter(top - 3, SpanMeta::new(server_id, Phase::ServerTick))
+        .unwrap();
+    d.main
+        .enter(top - 5, SpanMeta::new(0, Phase::Frame))
+        .unwrap();
+    d.main
+        .enter(
+            top - 4,
+            SpanMeta {
+                id: top,
+                phase: Phase::ModCall,
+                start_frame_id: Some(0),
+                tick_id: Some(top),
+                mod_id: Some(max_field),
+                hook_id: Some(0),
+                request_id: Some(u64::MAX),
+            },
+        )
+        .unwrap();
+    d.main.leave(top, top).unwrap();
+    d.main.leave(0, top).unwrap();
+    d.server.leave(server_id, top).unwrap();
+    edge(&mut d.main, Edge::Close, top);
+    edge(&mut d.server, Edge::Close, top);
+    d.gpu.issue(0, None).unwrap();
+    d.gpu.seal();
+    c.clock.close(at(top, 0), DRAW).unwrap();
+    let mut out = vec![];
+    write_v1(&mut out, c.view().unwrap()).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let lines: Vec<_> = text.lines().filter(|l| l.starts_with("span,")).collect();
+    assert_eq!(lines[0], "span,main,0,,1,4294967290,4294967295,0,0,,,,,");
+    assert_eq!(
+        lines[1],
+        "span,main,4294967295,0,12,4294967291,4294967295,0,0,0,4294967295,65535,0,18446744073709551615"
+    );
+    assert!(lines[2].starts_with("span,server,18446744073709551615,"));
+    for (field, id, end) in [
+        ("id", top + 1, 2),
+        ("end", 1, top + 1),
+        ("tick", 1, 2),
+        ("frame", 1, 2),
+        ("hook", 1, 2),
+        ("module", 1, 2),
+    ] {
+        let mut c = live_capture(MAIN);
+        let t = &mut c.details.as_mut().unwrap().main;
+        edge(t, Edge::Open, 0);
+        let mut meta = SpanMeta::new(id, Phase::ModCall);
+        match field {
+            "tick" => meta.tick_id = Some(top + 1),
+            "frame" => meta.start_frame_id = Some(max_field + 1),
+            "hook" => meta.hook_id = Some(max_field + 1),
+            "module" => meta.mod_id = Some(max_field + 1),
+            _ => (),
+        }
+        t.enter(1, meta).unwrap();
+        assert_eq!(t.leave(id, end), Err(CaptureError::Overflow), "{field}");
+        assert_eq!((t.lost(), t.spans().len()), (1, 0));
+    }
+}

@@ -7235,6 +7235,10 @@ impl Game<'_> {
         if !self.renderer.as_ref().is_some_and(Renderer::device_lost) {
             return Ok(());
         }
+        #[cfg(any(test, target_os = "horizon"))]
+        if let (Some(s), Some(renderer)) = (&mut self.frame_session, &mut self.renderer) {
+            s.drain_renderer(renderer, true);
+        }
         // Split-screen compositors and guests share the device; rebuilding one
         // renderer alone would leave the other windows using invalid resources.
         if self.options.paced_by_split {
@@ -7920,9 +7924,36 @@ impl Game<'_> {
         Ok(rendered)
     }
     fn render_frame(&mut self) -> Result<bool> {
-        self.render_with(|renderer, frame| {
-            horizon_client::spans::time("renderer", || renderer.render(frame))
-        })
+        #[cfg(any(test, target_os = "horizon"))]
+        let mut key = self.frame_session.as_mut().and_then(|s| s.take_key());
+        let result = self.render_with(|renderer, frame| {
+            #[cfg(any(test, target_os = "horizon"))]
+            let keyed = key.take();
+            #[cfg(any(test, target_os = "horizon"))]
+            if keyed.is_some() {
+                renderer.set_frame_key(keyed);
+            }
+            let rendered = horizon_client::spans::time("renderer", || renderer.render(frame));
+            #[cfg(any(test, target_os = "horizon"))]
+            if keyed.is_some() {
+                renderer.set_frame_key(None);
+            }
+            rendered
+        });
+        #[cfg(any(test, target_os = "horizon"))]
+        if let Some(s) = &mut self.frame_session {
+            if let Some(key) = key {
+                s.receive_gpu(
+                    key,
+                    Err(horizon_mod_runtime::frame_bench::gpu::GpuStatus::Cancelled),
+                    0,
+                );
+            }
+            if let Some(renderer) = &mut self.renderer {
+                s.drain_renderer(renderer, false);
+            }
+        }
+        result
     }
 
     /// Build the complete frame before handing its borrowed geometry and lighting to
@@ -10242,6 +10273,8 @@ impl Game<'_> {
                     drop(recovery);
                     self.observe_fullscreen();
                     self.sync_ime();
+                    #[cfg(any(test, target_os = "horizon"))]
+                    self.announce_frame();
                     let now = Instant::now();
                     #[cfg(any(test, target_os = "horizon"))]
                     self.frame_boundary(now)?;

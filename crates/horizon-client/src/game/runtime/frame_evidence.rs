@@ -3,15 +3,28 @@
 //! Only fixed-size times and counters change in between.
 use super::{
     Game,
+    frame_cpu::{CalibrationKind, FrameCpu, ObservationError, Work},
+    frame_diagnostics::{SnapshotSummary, Status},
     frame_session::{Failure, FailureCode},
     pad::PadObservation,
 };
 use crate::frame_offline::OfflineStatus;
 use horizon_mod_runtime::{
-    frame_bench::wire::{Metadata, Variant},
+    frame_bench::{
+        Mode,
+        cpu::Source,
+        gpu::GpuStatus,
+        live::SourceSummary,
+        spans::{Phase, Track},
+        wire::{Details, Metadata, Variant},
+    },
     frame_probes::{Counts, Pair},
 };
-use serde_json::json;
+use serde::{
+    Serialize, Serializer,
+    ser::{SerializeMap, SerializeSeq},
+};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -194,7 +207,162 @@ pub(super) fn observe_components(game: &Game<'_>) -> Result<Vec<Component>, Fail
     Ok(components)
 }
 
-pub(super) fn write_once(result: &Path, e: &Evidence) -> io::Result<()> {
+pub(super) struct Detail<'a> {
+    pub tracks: &'a Details,
+    pub sources: Option<&'a SourceSummary>,
+    pub cpu: Option<&'a FrameCpu>,
+    pub gpu_supported: bool,
+    pub gpu_coverage: &'static str,
+    pub snapshots: SnapshotSummary,
+}
+
+// Stream source tables. Constructing a JSON map per row for all 1024
+// sources at once would exceed the reserved export space.
+struct Sources<'a>(&'a SourceSummary);
+impl Serialize for Sources<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.sources.len()))?;
+        for source in &self.0.sources {
+            seq.serialize_element(&json!({
+                "phase":source.phase as u8, "mod_id":source.mod_id, "hook_id":source.hook_id,
+                "starts":source.starts,"zero_us":source.zero_us,
+                "clipped_start":source.clipped_start,"rows":source.rows,
+            }))?;
+        }
+        seq.end()
+    }
+}
+struct Hooks<'a>(&'a SourceSummary);
+impl Serialize for Hooks<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.hook_names())
+    }
+}
+
+fn lane(track: &Track) -> Value {
+    let c = track.counts();
+    json!({"confirmed":track.complete(),"starts":c.starts,"zero_us":c.zero_us,
+        "clipped_start":c.clipped_start,"rows":c.rows,"lost":c.lost,
+        "stack_peak":c.stack_peak,"transition_peak":c.transition_peak,"output_peak":c.output_peak})
+}
+
+fn calibration(cpu: &FrameCpu) -> Value {
+    let config = cpu.config();
+    let c = cpu.calibration();
+    let kind = match c.kind {
+        CalibrationKind::Fixed => "fixed",
+        CalibrationKind::Pilot => "pilot",
+        CalibrationKind::Unavailable => "unavailable",
+        CalibrationKind::Disabled => "disabled",
+    };
+    let pairs = c.pairs.as_ref().map(|pairs| {
+        pairs
+            .iter()
+            .map(|p| {
+                let error = match p.error {
+                    None => Value::Null,
+                    Some(ObservationError::CounterRollback) => json!("counter_rollback"),
+                    Some(ObservationError::Read { start, end }) => {
+                        json!({"kind":"read","start":start,"end":end})
+                    }
+                };
+                let work = match p.kind {
+                    Work::Busy => "busy",
+                    Work::Sleep => "sleep",
+                };
+                json!({"kind":work, "requested_us":p.requested_us, "wall_us":p.wall_us,
+            "delta_ticks":p.delta_ticks,"error":error})
+            })
+            .collect::<Vec<_>>()
+    });
+    let available = config.source != Source::Unavailable;
+    json!({"kind":kind,"freq_hz":available.then_some(config.freq_hz),
+        "epsilon_us":available.then_some(config.epsilon_us),
+        "thread_ticks_error":c.thread_ticks_error,"deprecated_error":c.deprecated_error,
+        "pairs":pairs})
+}
+
+fn pair(p: Pair) -> Value {
+    json!({"calls":p.calls,"replies":p.replies})
+}
+
+fn detail_fields(record: &mut Value, d: &Detail<'_>, counts: Option<Counts>) {
+    if let Some(cpu) = d.cpu {
+        record["cpu"] = json!(match cpu.config().source {
+            Source::ThreadTicks => "thread_ticks",
+            Source::Deprecated => "deprecated",
+            Source::Unavailable => "unavailable",
+        });
+        record["calibration"] = calibration(cpu);
+    }
+    let mut statuses = std::collections::BTreeMap::new();
+    for row in d.tracks.gpu.records() {
+        let status = match row.status {
+            GpuStatus::Ok => "ok",
+            GpuStatus::Unsupported => "unsupported",
+            GpuStatus::Busy => "busy",
+            GpuStatus::Cancelled => "cancelled",
+            GpuStatus::ReadError => "read_error",
+            GpuStatus::InvalidTicks => "invalid_ticks",
+            GpuStatus::PendingAtClose => "pending_at_close",
+            GpuStatus::Pending => unreachable!("sealed ledger"),
+        };
+        *statuses.entry(status).or_insert(0_u64) += 1;
+    }
+    record["gpu_support"] = json!(d.gpu_supported);
+    record["gpu_coverage"] = json!(d.gpu_coverage);
+    record["gpu_statuses"] = json!(statuses);
+    record["lanes"] = json!({"main":lane(&d.tracks.main),"server":lane(&d.tracks.server)});
+    if let Some(c) = counts {
+        record["sampled"] = json!(c.sampled.map(pair));
+        record["pairs"] = json!(c.pairs.map(|row| row.map(pair)));
+    }
+    let wait = |phase| {
+        let calls = d
+            .sources
+            .into_iter()
+            .flat_map(|s| &s.sources)
+            .filter(|s| s.phase == phase)
+            .map(|s| s.starts)
+            .sum::<u64>();
+        if calls == 0 {
+            json!({"status":"unobserved"})
+        } else {
+            json!({"status":"measured","pairs":calls})
+        }
+    };
+    record["wait_sources"] =
+        json!({"events":wait(Phase::EventWait),"server":wait(Phase::ServerWait)});
+    record["snapshots"] = Value::Array(
+        d.snapshots
+            .into_iter()
+            .flatten()
+            .map(|snap| {
+                let status = match snap.status {
+                    Status::Ok => "ok",
+                    Status::Failed => "failed",
+                    Status::ZeroUs => "zero_us",
+                    Status::Missed => "missed",
+                };
+                json!({"ordinal":snap.ordinal,"status":status,"at_us":snap.at_us,
+            "end_us":snap.end_us,"span_id":snap.span_id})
+            })
+            .collect(),
+    );
+}
+
+pub(super) fn write_once(
+    result: &Path,
+    e: &Evidence,
+    mode: Mode,
+    detail: Option<Detail<'_>>,
+) -> io::Result<()> {
+    let detailed = mode != Mode::Performance;
+    let mode = match mode {
+        Mode::Performance => "performance",
+        Mode::Frames => "frames",
+        Mode::Diagnostics => "diagnostics",
+    };
     let variant = match e.meta.variant {
         Variant::A => "A",
         Variant::B => "B",
@@ -205,7 +373,6 @@ pub(super) fn write_once(result: &Path, e: &Evidence) -> io::Result<()> {
         PadObservation::Unavailable => "unavailable",
         PadObservation::Active => "active",
     };
-    let pair = |p: Pair| json!({"calls":p.calls,"replies":p.replies});
     let hooks = e
         .counts
         .map(|c| json!({"tick":pair(c.tick),"frame":pair(c.frame),"hud":pair(c.hud)}));
@@ -218,32 +385,39 @@ pub(super) fn write_once(result: &Path, e: &Evidence) -> io::Result<()> {
     });
     let rendered = e.renderer && e.drawn;
     let digest = sha2::digest::Output::<Sha256>::from(e.meta.manifest_sha256);
-    let record = json!({
+    let mut record = json!({
         "schema": 1, "capture": e.meta.run_id.as_str(),
         "manifest_sha256": format!("{digest:x}"),
-        "variant": variant, "mode": "performance",
+        "variant": variant, "mode": mode,
         "components": e.observed, "runtime_sha256": e.runtime_hash,
         "render_path": rendered.then_some("wgpu"), "backend": rendered.then_some("deko3d"),
         "offline": e.offline, "input": input, "camera": e.start_us.map(|_|"first_person"),
-        "cpu": "disabled", "gpu": "disabled", "gpu_coverage": "unmeasured",
+        "cpu": (!detailed).then_some("disabled"),
+        "gpu": if detailed {"frame_total"} else {"disabled"},
+        "gpu_coverage": if detailed {"unknown"} else {"unmeasured"},
         "start_us": e.start_us, "end_us": e.end_us,
         "activation_us": e.activation_us, "ready_us": e.ready_us,
         "hooks": hooks, "atlas": atlas, "failure": e.failure,
     });
-    let mut bytes = serde_json::to_vec(&record)?;
-    bytes.push(b'\n');
+    if let Some(d) = &detail {
+        detail_fields(&mut record, d, e.counts);
+    }
     let logs = result.join("logs");
     if !logs.try_exists()? {
         std::fs::create_dir(&logs)?;
     }
     let path = logs.join("frame-host-v1.jsonl");
-    let mut file = File::create_new(&path)?;
-    file.write_all(&bytes)?;
-    file.flush()?;
-    file.sync_all()?;
-    drop(file);
-    if std::fs::read(path)? != bytes {
-        return Err(io::Error::other("host record mismatch"));
-    }
-    Ok(())
+    super::frame_session::write_verified(&path, |out| {
+        let mut json = serde_json::Serializer::new(&mut *out);
+        let mut fields = json.serialize_map(None)?;
+        for (name, value) in record.as_object().unwrap() {
+            fields.serialize_entry(name, value)?;
+        }
+        if let Some(sources) = detail.and_then(|d| d.sources) {
+            fields.serialize_entry("hook_names", &Hooks(sources))?;
+            fields.serialize_entry("sources", &Sources(sources))?;
+        }
+        SerializeMap::end(fields)?;
+        out.write_all(b"\n")
+    })
 }

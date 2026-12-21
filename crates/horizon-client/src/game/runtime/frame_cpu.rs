@@ -116,6 +116,18 @@ impl FrameCpu {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn fixed_test() -> Self {
+        Self::prepare_with(
+            Some(0),
+            1,
+            19_200_000,
+            |_, _| Ok(0),
+            || 0,
+            |_| unreachable!(),
+        )
+    }
+
     fn prepare_with(
         fixed_us: Option<u64>,
         handle: u32,

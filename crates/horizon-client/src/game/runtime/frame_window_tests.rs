@@ -2,7 +2,9 @@
 #![cfg(test)]
 use super::frame_window::{Edge, FrameWindow};
 use horizon_mod_runtime::frame_bench::{
-    CaptureError, Draw, flags,
+    Boundary, CaptureError, Draw, Mode,
+    cpu::Sample,
+    flags,
     gpu::RunId,
     wire::{
         Check, CheckSource,
@@ -23,7 +25,18 @@ fn ready(at_us: u64, source: CheckSource) -> Check {
     }
 }
 
+fn at(at_us: u64) -> Boundary {
+    Boundary {
+        at_us,
+        cpu: Sample::Disabled,
+    }
+}
+
 fn prepared(smoke: bool) -> FrameWindow {
+    prepared_mode(smoke, Mode::Performance)
+}
+
+fn prepared_mode(smoke: bool, mode: Mode) -> FrameWindow {
     let mut w = FrameWindow::new(
         Metadata {
             run_id: RunId::new("farm").unwrap(),
@@ -32,19 +45,20 @@ fn prepared(smoke: bool) -> FrameWindow {
             manifest_sha256: [0; 32],
         },
         smoke,
+        mode,
     );
     w.check(ready(890_000, Server)).unwrap();
     w.check(ready(900_000, Client)).unwrap();
     w.tick();
-    assert_eq!(w.boundary(1_000_000), Ok(Edge::Waiting));
+    assert_eq!(w.boundary(at(1_000_000)), Ok(Edge::Waiting));
     w
 }
 
 fn warmed(smoke: bool) -> FrameWindow {
     let mut w = prepared(smoke);
     let end = if smoke { 6_000_000 } else { 16_000_000 };
-    assert_eq!(w.boundary(end - 1), Ok(Edge::Waiting));
-    assert_eq!(w.boundary(end), Ok(Edge::CheckBeforeOpen));
+    assert_eq!(w.boundary(at(end - 1)), Ok(Edge::Waiting));
+    assert_eq!(w.boundary(at(end)), Ok(Edge::CheckBeforeOpen));
     w.check(ready(end + 10, Client)).unwrap();
     w
 }
@@ -58,16 +72,16 @@ fn csv(w: &FrameWindow, reason: Reason) -> String {
 #[test]
 fn late_tick_and_long_tail() {
     let mut w = warmed(true);
-    assert_eq!(w.boundary(6_020_000), Ok(Edge::Opened));
+    assert_eq!(w.boundary(at(6_020_000)), Ok(Edge::Opened));
     w.draw(Draw::Drawn);
-    assert_eq!(w.boundary(6_040_000), Ok(Edge::Advanced));
+    assert_eq!(w.boundary(at(6_040_000)), Ok(Edge::Advanced));
     w.tick();
     w.tick();
-    assert_eq!(w.boundary(12_019_999), Ok(Edge::Advanced));
+    assert_eq!(w.boundary(at(12_019_999)), Ok(Edge::Advanced));
     w.tick();
     w.draw(Draw::Drawn);
-    assert_eq!(w.boundary(12_250_000), Ok(Edge::Closed));
-    assert_eq!(w.boundary(12_260_000), Ok(Edge::Waiting));
+    assert_eq!(w.boundary(at(12_250_000)), Ok(Edge::Closed));
+    assert_eq!(w.boundary(at(12_260_000)), Ok(Edge::Waiting));
     w.check(ready(12_270_000, Client)).unwrap();
     w.check(ready(12_280_000, Server)).unwrap();
     assert!(!w.overflowed());
@@ -87,10 +101,10 @@ fn late_tick_and_long_tail() {
 #[test]
 fn normal_deadline() {
     let mut w = warmed(false);
-    assert_eq!(w.boundary(17_000_000), Ok(Edge::Opened));
-    assert_eq!(w.boundary(46_999_999), Ok(Edge::Advanced));
-    assert_eq!(w.boundary(47_000_000), Ok(Edge::Closed));
-    assert_eq!(w.boundary(47_000_001), Ok(Edge::Waiting));
+    assert_eq!(w.boundary(at(17_000_000)), Ok(Edge::Opened));
+    assert_eq!(w.boundary(at(46_999_999)), Ok(Edge::Advanced));
+    assert_eq!(w.boundary(at(47_000_000)), Ok(Edge::Closed));
+    assert_eq!(w.boundary(at(47_000_001)), Ok(Edge::Waiting));
     w.check(ready(47_000_002, Client)).unwrap();
     w.check(ready(47_000_003, Server)).unwrap();
     let trace = csv(&w, Reason::Complete);
@@ -101,10 +115,10 @@ fn normal_deadline() {
 #[test]
 fn one_frame_with_exclusions() {
     let mut w = warmed(true);
-    assert_eq!(w.boundary(7_000_000), Ok(Edge::Opened));
+    assert_eq!(w.boundary(at(7_000_000)), Ok(Edge::Opened));
     w.exclude(flags::FOCUS_LOST);
     w.exclude(flags::INTERVENTION);
-    assert_eq!(w.boundary(13_000_000), Ok(Edge::Closed));
+    assert_eq!(w.boundary(at(13_000_000)), Ok(Edge::Closed));
     w.check(ready(13_000_001, Client)).unwrap();
     w.check(ready(13_000_002, Server)).unwrap();
     let trace = csv(&w, Reason::Complete);
@@ -117,20 +131,23 @@ fn one_frame_with_exclusions() {
 fn interrupt_overflow_and_retry() {
     let mut early = warmed(true);
     early.exclude(flags::INTERVENTION);
-    assert_eq!(early.boundary(7_000_000), Err(CaptureError::InvalidState));
+    assert_eq!(
+        early.boundary(at(7_000_000)),
+        Err(CaptureError::InvalidState)
+    );
     let mut out = Vec::new();
     assert!(early.write(&mut out, Reason::Incomplete).is_err());
     assert!(out.is_empty());
 
     let mut w = warmed(true);
-    assert_eq!(w.boundary(7_000_000), Ok(Edge::Opened));
+    assert_eq!(w.boundary(at(7_000_000)), Ok(Edge::Opened));
     w.tick();
-    assert_eq!(w.boundary(7_100_000), Ok(Edge::Advanced));
-    assert_eq!(w.boundary(7_099_999), Err(CaptureError::TimeReversed));
+    assert_eq!(w.boundary(at(7_100_000)), Ok(Edge::Advanced));
+    assert_eq!(w.boundary(at(7_099_999)), Err(CaptureError::TimeReversed));
     let partial = csv(&w, Reason::Incomplete);
     assert!(partial.contains("end,farm,7100000,1,0,0,3,"));
     assert!(partial.ends_with(",incomplete\n"));
-    assert_eq!(w.boundary(13_000_000), Ok(Edge::Closed));
+    assert_eq!(w.boundary(at(13_000_000)), Ok(Edge::Closed));
     w.check(ready(13_000_001, Client)).unwrap();
     assert_eq!(
         w.check(ready(13_000_002, Client)),
@@ -141,12 +158,12 @@ fn interrupt_overflow_and_retry() {
     assert!(w.write(&mut out, Reason::Complete).is_err());
 
     let mut full = warmed(true);
-    assert_eq!(full.boundary(7_000_000), Ok(Edge::Opened));
+    assert_eq!(full.boundary(at(7_000_000)), Ok(Edge::Opened));
     for i in 1..=4097 {
-        assert_eq!(full.boundary(7_000_000 + i), Ok(Edge::Advanced));
+        assert_eq!(full.boundary(at(7_000_000 + i)), Ok(Edge::Advanced));
     }
-    assert_eq!(full.boundary(13_000_000), Ok(Edge::Closed));
-    assert_eq!(full.boundary(14_000_000), Ok(Edge::Waiting));
+    assert_eq!(full.boundary(at(13_000_000)), Ok(Edge::Closed));
+    assert_eq!(full.boundary(at(14_000_000)), Ok(Edge::Waiting));
     full.check(ready(14_000_001, Client)).unwrap();
     full.check(ready(14_000_002, Server)).unwrap();
     assert!(full.overflowed());
@@ -278,5 +295,93 @@ fn frame_wait_links_only_a_recorded_request_in_this_run() {
             previous.is_none().then_some(current)
         );
         previous = Some(current);
+    }
+}
+
+#[test]
+fn frame_window_budget_at_density() {
+    for (mode, smoke, checks) in [
+        (Mode::Frames, false, 5),
+        (Mode::Diagnostics, true, 5),
+        (Mode::Diagnostics, false, 7),
+    ] {
+        let mut w = prepared_mode(smoke, mode);
+        let budget = w.reserved_bytes();
+        assert!(budget + 24 * w.component_budget() <= 8 << 20);
+        assert!(budget > 176_000 * 36);
+        assert!(!w.needs_sample());
+        let cpu = super::frame_cpu::FrameCpu::prepare(mode, None).config();
+        w.capture.clock.configure_cpu(cpu).unwrap();
+        assert!(w.capture.clock.configure_cpu(cpu).is_err());
+        assert_eq!(w.boundary(at(16_000_000)), Ok(Edge::CheckBeforeOpen));
+        w.check(ready(16_000_001, Client)).unwrap();
+        assert!(w.needs_sample());
+        assert_eq!(w.boundary(at(16_000_002)), Ok(Edge::Opened));
+        assert!(w.capture.clock.configure_cpu(cpu).is_err());
+        w.capture.details.as_mut().unwrap().gpu.seal();
+        assert!(csv(&w, Reason::Incomplete).contains(&format!(",4096,176000,2048,4096,{checks},")));
+        println!(
+            "{mode:?} smoke={smoke} recording={} peak={budget} text_budget={}",
+            w.recording_bytes(),
+            w.component_budget()
+        );
+    }
+}
+
+#[test]
+fn interrupt_discards_open_tail() {
+    use horizon_mod_runtime::frame_bench::{
+        gpu::GpuStatus,
+        spans::{self, Phase, SpanMeta},
+    };
+    for completed in [false, true] {
+        let mut w = prepared_mode(false, Mode::Diagnostics);
+        assert_eq!(w.boundary(at(16_000_000)), Ok(Edge::CheckBeforeOpen));
+        w.check(ready(16_000_001, Client)).unwrap();
+        let start = 16_000_002;
+        assert_eq!(w.boundary(at(start)), Ok(Edge::Opened));
+        let d = w.capture.details.as_mut().unwrap();
+        let key = d.gpu.issue(0, None).unwrap();
+        for t in [&mut d.main, &mut d.server] {
+            t.begin_transition().unwrap();
+            t.publish(spans::Edge::Open, start).unwrap();
+            t.enter(start + 1, SpanMeta::new(1, Phase::Frame)).unwrap();
+            t.enter(start + 2, SpanMeta::new(2, Phase::Events)).unwrap();
+            t.leave(2, start + 8).unwrap();
+            t.enter(start + 9, SpanMeta::new(3, Phase::MemorySnapshot))
+                .unwrap();
+            t.leave(3, start + 10).unwrap();
+        }
+        w.capture
+            .check(Check::Snapshot {
+                at_us: start + 9,
+                span_id: 3,
+                ordinal: 1,
+                ok: true,
+            })
+            .unwrap();
+        if completed {
+            assert_eq!(w.boundary(at(start + 5)), Ok(Edge::Advanced));
+            let ledger = &mut w.capture.details.as_mut().unwrap().gpu;
+            ledger.issue(1, None).unwrap();
+            ledger.resolve(key, Some(1), Ok(17)).unwrap();
+        }
+        w.capture.interrupt();
+        let d = w.capture.details.as_mut().unwrap();
+        for t in [&d.main, &d.server] {
+            assert_eq!(t.spans().len(), if completed { 2 } else { 0 });
+            assert!(t.spans().all(|s| s.clipped_end && s.end_us == start + 5));
+        }
+        assert_eq!(d.gpu.pending(), 0);
+        d.gpu.seal();
+        assert_eq!(d.gpu.records().len(), usize::from(completed));
+        if completed {
+            assert_eq!(d.gpu.records()[0].status, GpuStatus::Ok);
+            assert_eq!(d.gpu.records()[0].received_in, None);
+        }
+        let partial = csv(&w, Reason::Incomplete);
+        assert_eq!(partial.matches("gpu,").count(), usize::from(completed));
+        assert!(!partial.contains("check,snapshot"));
+        assert!(partial.ends_with(",incomplete\n"));
     }
 }

@@ -96,23 +96,27 @@ use super::Buffer;
 // Six independent presence bits preserve both zero and the full ID range.
 // Only completed rows use this layout. Mutable stacks keep ordinary spans.
 #[derive(Clone, Copy)]
-struct PackedSpan {
-    id: u64,
-    parent: u64,
-    start_us: u64,
-    end_us: u64,
-    tick: u64,
-    request: u64,
-    frame: u32,
-    module: u32,
-    hook: u32,
+struct PackedSpan<T = u64, F = u32> {
+    id: T,
+    parent: T,
+    start_us: T,
+    end_us: T,
+    tick: T,
+    // Byte alignment keeps the request full-width even in 36-byte rows.
+    request: [u8; 8],
+    frame: F,
+    module: F,
+    hook: F,
     phase: Phase,
     flags: u8,
 }
 
 const _: () = assert!(size_of::<PackedSpan>() <= 64);
 
-impl PackedSpan {
+type MainSpan = PackedSpan<u32, u16>;
+const _: () = assert!(size_of::<MainSpan>() == 36);
+
+impl<T: Copy + TryFrom<u64> + Into<u64>, F: Copy + TryFrom<u32> + Into<u32>> PackedSpan<T, F> {
     const PARENT: u8 = 1;
     const FRAME: u8 = 1 << 1;
     const TICK: u8 = 1 << 2;
@@ -122,7 +126,7 @@ impl PackedSpan {
     const CLIPPED_START: u8 = 1 << 6;
     const CLIPPED_END: u8 = 1 << 7;
 
-    fn pack(span: Span) -> Self {
+    fn pack(span: Span) -> Option<Self> {
         let m = span.meta;
         let mut flags = 0;
         for (present, bit) in [
@@ -139,38 +143,123 @@ impl PackedSpan {
                 flags |= bit;
             }
         }
-        Self {
-            id: m.id,
-            parent: span.parent_id.unwrap_or_default(),
-            start_us: span.start_us,
-            end_us: span.end_us,
-            tick: m.tick_id.unwrap_or_default(),
-            request: m.request_id.unwrap_or_default(),
-            frame: m.start_frame_id.unwrap_or_default(),
-            module: m.mod_id.unwrap_or_default(),
-            hook: m.hook_id.unwrap_or_default(),
+        Some(Self {
+            id: T::try_from(m.id).ok()?,
+            parent: T::try_from(span.parent_id.unwrap_or_default()).ok()?,
+            start_us: T::try_from(span.start_us).ok()?,
+            end_us: T::try_from(span.end_us).ok()?,
+            tick: T::try_from(m.tick_id.unwrap_or_default()).ok()?,
+            request: m.request_id.unwrap_or_default().to_ne_bytes(),
+            frame: F::try_from(m.start_frame_id.unwrap_or_default()).ok()?,
+            module: F::try_from(m.mod_id.unwrap_or_default()).ok()?,
+            hook: F::try_from(m.hook_id.unwrap_or_default()).ok()?,
             phase: m.phase,
             flags,
-        }
+        })
     }
 
     fn unpack(&self) -> Span {
         let has = |bit| self.flags & bit != 0;
         Span {
             meta: SpanMeta {
-                id: self.id,
+                id: self.id.into(),
                 phase: self.phase,
-                start_frame_id: has(Self::FRAME).then_some(self.frame),
-                tick_id: has(Self::TICK).then_some(self.tick),
-                mod_id: has(Self::MODULE).then_some(self.module),
-                hook_id: has(Self::HOOK).then_some(self.hook),
-                request_id: has(Self::REQUEST).then_some(self.request),
+                start_frame_id: has(Self::FRAME).then_some(self.frame.into()),
+                tick_id: has(Self::TICK).then_some(self.tick.into()),
+                mod_id: has(Self::MODULE).then_some(self.module.into()),
+                hook_id: has(Self::HOOK).then_some(self.hook.into()),
+                request_id: has(Self::REQUEST).then_some(u64::from_ne_bytes(self.request)),
             },
-            parent_id: has(Self::PARENT).then_some(self.parent),
-            start_us: self.start_us,
-            end_us: self.end_us,
+            parent_id: has(Self::PARENT).then_some(self.parent.into()),
+            start_us: self.start_us.into(),
+            end_us: self.end_us.into(),
             clipped_start: has(Self::CLIPPED_START),
             clipped_end: has(Self::CLIPPED_END),
+        }
+    }
+
+    fn push(output: &mut Buffer<Self>, span: Span) -> Result<(), CaptureError> {
+        let Some(row) = Self::pack(span) else {
+            output.lost = output.lost.saturating_add(1);
+            return Err(CaptureError::Overflow);
+        };
+        output.push(row)
+    }
+
+    fn clear_end(rows: &mut [Self], id: u64, depth: usize) {
+        if let Some(saved) = rows
+            .iter_mut()
+            .rev()
+            .take(depth)
+            .find(|s| s.id.into() == id)
+        {
+            saved.flags &= !Self::CLIPPED_END;
+        }
+    }
+
+    fn trim(row: &mut Self, end: u64) -> bool {
+        if row.start_us.into() >= end {
+            return false;
+        }
+        if row.end_us.into() > end {
+            // The replacement is smaller than the value already stored.
+            row.end_us = T::try_from(end).ok().expect("smaller timestamp");
+            row.flags |= Self::CLIPPED_END;
+        }
+        true
+    }
+}
+
+// General callers and the server (bit 63 set) retain their full ID domains.
+// Only the live main lane uses a 600-second epoch, local sequential IDs,
+// 4096 frame IDs, three components and up to 256 named hooks. The checked
+// conversions above charge any unexpected wider value as a visible loss.
+enum Output {
+    Full(Buffer<PackedSpan>),
+    Main(Buffer<MainSpan>),
+}
+
+impl Output {
+    fn push(&mut self, span: Span) -> Result<(), CaptureError> {
+        match self {
+            Self::Full(out) => PackedSpan::push(out, span),
+            Self::Main(out) => MainSpan::push(out, span),
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Full(out) => out.rows.len(),
+            Self::Main(out) => out.rows.len(),
+        }
+    }
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Full(out) => out.rows.capacity(),
+            Self::Main(out) => out.rows.capacity(),
+        }
+    }
+    fn lost(&self) -> u64 {
+        match self {
+            Self::Full(out) => out.lost,
+            Self::Main(out) => out.lost,
+        }
+    }
+    fn reserved_bytes(&self) -> usize {
+        match self {
+            Self::Full(out) => out.reserved_bytes(),
+            Self::Main(out) => out.reserved_bytes(),
+        }
+    }
+    fn clear_end(&mut self, id: u64, depth: usize) {
+        match self {
+            Self::Full(out) => PackedSpan::clear_end(&mut out.rows, id, depth),
+            Self::Main(out) => MainSpan::clear_end(&mut out.rows, id, depth),
+        }
+    }
+    fn trim(&mut self, end: u64) {
+        match self {
+            Self::Full(out) => out.rows.retain_mut(|r| PackedSpan::trim(r, end)),
+            Self::Main(out) => out.rows.retain_mut(|r| MainSpan::trim(r, end)),
         }
     }
 }
@@ -208,7 +297,7 @@ pub struct Track {
     pub lane: Lane,
     stack: Buffer<Span>,
     pending: Buffer<Span>,
-    output: Buffer<PackedSpan>,
+    output: Output,
     positive_starts: u64,
     short: ZeroCalls,
     clipped_start: u64,
@@ -236,8 +325,11 @@ pub struct Counts {
 }
 
 impl Track {
+    pub const ROW_BYTES: usize = size_of::<PackedSpan>();
+    pub const LIVE_MAIN_BYTES: usize = size_of::<MainSpan>();
+
     pub fn counts(&self) -> Counts {
-        let rows = self.output.rows.len();
+        let rows = self.output.len();
         let zero_us = self.short.count(self.start_us, self.end_us);
         Counts {
             starts: self.positive_starts + zero_us,
@@ -252,11 +344,19 @@ impl Track {
     }
 
     pub fn new(lane: Lane, limits: Limits) -> Self {
+        Self::allocated(lane, limits, Output::Full(Buffer::new(limits.spans)))
+    }
+
+    pub(super) fn live_main(limits: Limits) -> Self {
+        Self::allocated(Lane::Main, limits, Output::Main(Buffer::new(limits.spans)))
+    }
+
+    fn allocated(lane: Lane, limits: Limits, output: Output) -> Self {
         Self {
             lane,
             stack: Buffer::new(limits.depth),
             pending: Buffer::new(limits.transition),
-            output: Buffer::new(limits.spans),
+            output,
             positive_starts: 0,
             short: ZeroCalls::default(),
             clipped_start: 0,
@@ -277,25 +377,31 @@ impl Track {
     }
 
     pub fn spans(&self) -> impl ExactSizeIterator<Item = Span> + '_ {
-        self.output.rows.iter().map(PackedSpan::unpack)
+        (0..self.output.len()).map(|index| self.span(index))
     }
     pub(super) fn span_id(&self, index: usize) -> u64 {
-        self.output.rows[index].id
+        match &self.output {
+            Output::Full(out) => out.rows[index].id,
+            Output::Main(out) => u64::from(out.rows[index].id),
+        }
     }
     pub(super) fn span(&self, index: usize) -> Span {
-        self.output.rows[index].unpack()
+        match &self.output {
+            Output::Full(out) => out.rows[index].unpack(),
+            Output::Main(out) => out.rows[index].unpack(),
+        }
     }
     pub(super) fn reserved_bytes(&self) -> usize {
         self.stack.reserved_bytes() + self.pending.reserved_bytes() + self.output.reserved_bytes()
     }
     pub(super) fn output_capacity(&self) -> usize {
-        self.output.rows.capacity()
+        self.output.capacity()
     }
     pub fn lost(&self) -> u64 {
         self.stack
             .lost
             .saturating_add(self.pending.lost)
-            .saturating_add(self.output.lost)
+            .saturating_add(self.output.lost())
     }
     pub fn complete(&self) -> bool {
         self.end_us.is_some() && self.lost() == 0 && !self.timed_out && !self.invalid
@@ -342,16 +448,8 @@ impl Track {
         let mut span = self.stack.rows.pop().expect("checked stack top");
         // A leave delivered after publication can still round to the exact
         // close time. Only the active stack was appended at finalization.
-        if self.end_us == Some(at_us)
-            && let Some(saved) = self
-                .output
-                .rows
-                .iter_mut()
-                .rev()
-                .take(self.stack.rows.capacity())
-                .find(|s| s.id == id)
-        {
-            saved.flags &= !PackedSpan::CLIPPED_END;
+        if self.end_us == Some(at_us) {
+            self.output.clear_end(id, self.stack.rows.capacity());
         }
         if self.end_us.is_some() || self.timed_out {
             return Ok(());
@@ -391,7 +489,7 @@ impl Track {
             self.last_us = self.last_us.max(at_us);
         }
         // Process the entire batch so every loss counts, even when output is full.
-        let before = self.output.lost;
+        let before = self.output.lost();
         for i in 0..self.pending.rows.len() {
             let _ = self.record(self.pending.rows[i]);
         }
@@ -404,7 +502,7 @@ impl Track {
                 let _ = self.record(span);
             }
         }
-        if self.output.lost != before {
+        if self.output.lost() != before {
             Err(CaptureError::Overflow)
         } else {
             Ok(())
@@ -437,9 +535,38 @@ impl Track {
             } else {
                 self.positive_starts += 1;
             }
-            self.output.push(PackedSpan::pack(span))?;
+            self.output.push(span)?;
         }
         Ok(())
+    }
+
+    /// The owner has stopped. Retain the completed prefix, including parents
+    /// which ended after the last accepted boundary or are still active.
+    /// This is deliberately separate from publishing an in-order Close.
+    pub(super) fn interrupt(&mut self, start: u64, end: u64) {
+        if self.timed_out || self.end_us.is_some() {
+            return;
+        }
+        self.start_us = Some(start);
+        self.end_us = Some(end);
+        self.invalid = true;
+        self.transition_floor = None;
+        self.output.trim(end);
+        self.clipped_start = self.spans().filter(|s| s.clipped_start).count() as u64;
+        self.positive_starts = self.output.len() as u64 - self.clipped_start;
+        for i in 0..self.pending.rows.len() {
+            let _ = self.record(self.pending.rows[i]);
+        }
+        self.pending.rows.clear();
+        for i in 0..self.stack.rows.len() {
+            let mut active = self.stack.rows[i];
+            if active.start_us < end {
+                active.end_us = end;
+                active.clipped_end = true;
+                let _ = self.record(active);
+            }
+        }
+        self.stack.rows.clear();
     }
 
     pub fn timeout(&mut self) {

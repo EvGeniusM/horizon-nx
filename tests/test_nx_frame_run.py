@@ -98,7 +98,7 @@ class FrameRun(ControlFixture, unittest.TestCase):
         frame_cpu = "thread_ticks,19200000," + str(epsilon if epsilon is not None else 10)
         frames = [
             f"run,nx-frame-v1,{result.name},{mode},farm-idle-v1,B,{start},{end-start},1,"
-            f"{frame_cpu},frame_total,4096,96000,2048,4096,{7 if memory else 5},"
+            f"{frame_cpu},frame_total,4096,176000,2048,4096,{7 if memory else 5},"
             + record["manifest_sha256"],
             f"frame,0,{start},{end},drawn,1,0,0,ok,",
             "gpu,0,frame_total,,,unsupported,",

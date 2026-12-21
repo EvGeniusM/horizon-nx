@@ -89,7 +89,7 @@ def check_window(trace, meta, errors):
         errors.add("trace mode, variant or probes differ from bench.json")
     memory = meta["mode"] == "diagnostics" and not meta["smoke"]
     capacities = ((4096, 0, 0, 0, 5) if meta["mode"] == "performance"
-                  else (4096, 96_000, 2048, 4096, 7 if memory else 5))
+                  else (4096, 176_000, 2048, 4096, 7 if memory else 5))
     if run.capacities != capacities:
         errors.add("unexpected frame capacities")
     if sum(f.wall_us for f in trace.frames) != run.duration_us:

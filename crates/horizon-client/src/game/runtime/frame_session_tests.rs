@@ -1,7 +1,7 @@
 // game-module-cfg: any(test, target_os = "horizon")
 #![cfg(test)]
 use super::*;
-use horizon_mod_runtime::frame_bench::flags;
+use horizon_mod_runtime::frame_bench::{Mode, flags};
 
 #[test]
 fn v3_suppresses_capture_before_world_entry() {
@@ -531,7 +531,14 @@ fn synthetic(result: &std::path::Path) -> Session {
         },
     )
     .unwrap();
-    let mut s = Session::new(Metadata { ..e.meta }, false, result.into(), [0; 32]);
+    let mut s = Session::new(
+        Metadata { ..e.meta },
+        false,
+        Mode::Performance,
+        None,
+        result.into(),
+        [0; 32],
+    );
     s.evidence = Some(e);
     s.start(vec![], "atlas-farm-dense-v3".into());
     s
@@ -730,6 +737,118 @@ assert not errors,errors
                     .success()
             );
         }
+        for (mode, smoke, available, fault) in [
+            (Mode::Frames, false, true, "none"),
+            (Mode::Frames, true, false, "none"),
+            (Mode::Diagnostics, false, true, "none"),
+            (Mode::Diagnostics, false, false, "none"),
+            (Mode::Diagnostics, true, false, "none"),
+            (Mode::Diagnostics, false, true, "missed"),
+            (Mode::Diagnostics, false, true, "failed"),
+            (Mode::Frames, false, true, "focus"),
+        ] {
+            let dir = tempdir().unwrap();
+            let path = dir.path();
+            let (mut s, mut owner, start) = detailed(path, mode, smoke, available);
+            let mut reads = 0;
+            boundary(&mut s, start, &mut reads);
+            let first = s.take_key().unwrap();
+            synthetic_b(&mut s, start, true);
+            let origin = s.origin.unwrap();
+            let t = |dt| move || origin + Duration::from_micros(start + dt);
+            let parent = live::scope_with(Phase::Events, t(998));
+            let child = live::scope_with(Phase::Input, t(999));
+            boundary(&mut s, start + 1000, &mut reads);
+            child.finish_with(t(1002));
+            parent.finish_with(t(1003));
+            let second = s.take_key().unwrap();
+            synthetic_b(&mut s, start + 1010, false);
+            owner.tick_at(start - 200, start + 1500);
+            s.receive_gpu(first, Ok(300), start + 1100);
+            let end = start + if smoke { 6_400_000 } else { 30_400_000 };
+            if !smoke {
+                if fault != "missed" {
+                    snapshot(&mut s, start + 10_000_001, fault == "failed");
+                }
+                snapshot(&mut s, start + 21_000_001, false);
+            }
+            boundary(&mut s, end, &mut reads);
+            s.receive_gpu(second, Ok(900), end + 100);
+            owner.return_at(end + 110);
+            s.confirm_final(Ok(()));
+            if fault == "focus" {
+                s.exclude(flags::FOCUS_LOST);
+            }
+            assert!(
+                s.final_reply(Some(Session::ready(end + 200, Server)))
+                    .unwrap()
+            );
+            assert_eq!(path.join("route.done").exists(), fault == "none");
+            let script = r#"
+from pathlib import Path
+import sys
+sys.path.insert(0,str(Path(sys.argv[2]).parent))
+import nx_frames, nx_frame_evidence as reader
+from nx_frame_timing import breakdown
+path=Path(sys.argv[1])
+smoke,available,fault=sys.argv[3]=='true',sys.argv[4]=='true',sys.argv[5]
+record=reader.read_evidence(path)
+trace=nx_frames.read_trace(path/'frames-v1.csv',run_id='farm',manifest_sha256='2a'*32)
+assert trace.complete, trace.issues
+mode=trace.run.mode
+assert record['mode']==mode and mode in ('frames','diagnostics')
+result=breakdown(trace)
+assert [f.wall_us for f in result.frames]==[1000,(6400000 if smoke else 30400000)-1000]
+assert [f.server_us for f in result.frames]==[1000,500]
+assert [f.server_starts for f in result.frames]==[0,0]
+assert [f.phase_us[10] for f in result.frames]==[1,1]
+assert [f.phase_us[18] for f in result.frames]==[1,2]
+for f in result.frames:
+    assert sum(f.phase_us.values())+sum(g.duration_us for g in f.gaps)==f.wall_us
+    assert f.frame.cpu_status==('ok' if available else 'unavailable')
+assert [trace.gpus[i].received_in for i in range(2)]==[1,None]
+assert [trace.gpus[i].duration_us for i in range(2)]==[300,900]
+ticks=[s for s in trace.spans.values() if s.lane=='server']
+assert len(ticks)==1 and ticks[0].tick_id==1 and ticks[0].clipped_start
+assert [f.ticks for f in trace.frames]==[1,0]
+assert [c.source for c in trace.checks if c.stage=='ready']==['server','client','client','client','server']
+assert record['sampled'][3]==dict(calls=2,replies=2)
+assert record['lanes']['main']['zero_us']>=2
+memory=mode=='diagnostics' and not smoke
+assert len(record['snapshots'])==(2 if memory else 0)
+assert len(trace.checks)==5+(2-(fault=='missed') if memory else 0)
+if memory:
+    assert record['snapshots'][0]['status']==('ok' if fault=='none' else fault)
+    assert record['wait_sources']['server']==dict(status='measured',pairs=2-(fault=='missed'))
+for c in trace.checks:
+    if c.stage=='snapshot':
+        s=trace.spans[c.span_id]
+        assert record['snapshots'][c.ordinal-1]==dict(ordinal=c.ordinal,status=c.status,
+            at_us=s.start_us,end_us=s.end_us,span_id=c.span_id)
+req=dict(components=[dict(id=name,version='1',sha256='a'*64,execution='wasm',probes=name=='world_atlas')
+    for name in ('appleskin_hzn','world_atlas','zoom')],runtime_sha256='b'*64,
+    render_path='wgpu',backend='deko3d',auto=True,radar_mask=0,expected_blips=0)
+meta=dict(capture='farm',variant='B',mode=mode,frame_requirements=req,smoke=smoke,
+          frame_detail=dict(cpu_epsilon_us=0 if available else None))
+errors=reader.validate_evidence(record,meta,trace,'2a'*32)
+assert bool(errors)==(fault!='none'),errors
+if fault=='focus':
+    assert record['failure']==dict(stage='final',code='focus')
+elif fault!='none':
+    assert any('snapshot' in problem for problem in errors),errors
+print('frame evidence',mode,smoke,available,fault,'verified',len(trace.frames),'intervals')
+"#;
+            assert!(
+                std::process::Command::new("python3")
+                    .args(["-B", "-c", script])
+                    .arg(path)
+                    .arg(manifest.join("../../tools/nx_frame_timing.py"))
+                    .args([&smoke.to_string(), &available.to_string(), fault])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
     });
 }
 
@@ -829,7 +948,14 @@ fn startup_error_after_reservation_records_failure_without_a_game() {
     fs::write(dir.path().join("horizon-resources.json"), b"{").unwrap();
     let owner = std::sync::OnceLock::new();
     if missing_resources(dir.path(), None).is_some() {
-        frame_session::record_startup_failure(&owner, &result, meta, FailureCode::Loading).unwrap();
+        frame_session::record_startup_failure(
+            &owner,
+            &result,
+            meta,
+            Mode::Frames,
+            FailureCode::Loading,
+        )
+        .unwrap();
     }
     let log = result.join("logs/frame-host-v1.jsonl");
     let bytes = fs::read(&log).unwrap();
@@ -840,12 +966,14 @@ fn startup_error_after_reservation_records_failure_without_a_game() {
         record["failure"],
         serde_json::json!({"stage":"setup","code":"loading"})
     );
+    assert_eq!(record["mode"], "frames");
     assert!(record["components"].is_null() && record["start_us"].is_null());
     assert!(!result.join("frames-v1.csv").exists() && !result.join("route.done").exists());
     frame_session::record_startup_failure(
         &owner,
         &result,
         profile(Variant::B).meta,
+        Mode::Performance,
         FailureCode::Failed,
     )
     .unwrap();
@@ -877,7 +1005,8 @@ fn component_text_budget_accounts_for_export() {
     let mut s = Session::preparing_test(Default::default());
     let e = profile(Variant::A);
     let mut components = e.expected;
-    let limit = frame_window::FrameWindow::new(Metadata { ..e.meta }, false).component_budget();
+    let limit = frame_window::FrameWindow::new(Metadata { ..e.meta }, false, Mode::Performance)
+        .component_budget();
     let fixed = components
         .iter()
         .map(|c| c.id.len() + c.execution.len() + c.sha256.len() + c.version.len())
@@ -891,4 +1020,530 @@ fn component_text_budget_accounts_for_export() {
     components[0].version.push('x');
     assert_eq!(evidence.verify(Ok(components)), Err(FailureCode::Overflow));
     assert!(evidence.observed.is_none());
+}
+
+use horizon_mod_runtime::frame_bench::{
+    Boundary,
+    cpu::{Sample, Source},
+    gpu::{GpuKey, GpuStatus},
+    live,
+    spans::Phase,
+    wire::CheckSource::Client,
+};
+
+fn detailed(
+    path: &std::path::Path,
+    mode: Mode,
+    smoke: bool,
+    available: bool,
+) -> (Session, frame_server::ServerSlot, u64) {
+    let mut e = profile(Variant::B);
+    e.expected = vec![
+        component("appleskin_hzn"),
+        Component {
+            probes: true,
+            ..component("world_atlas")
+        },
+        component("zoom"),
+    ];
+    e.verify(Ok(e.expected.clone())).unwrap();
+    e.verify_environment(
+        e.runtime.clone(),
+        true,
+        crate::frame_offline::OfflineStatus {
+            single_player: true,
+            updates_blocked: true,
+            services_blocked: true,
+        },
+    )
+    .unwrap();
+    let mut s = Session::new(
+        Metadata { ..e.meta },
+        smoke,
+        mode,
+        available.then_some(0),
+        path.into(),
+        [0; 32],
+    );
+    s.evidence = Some(e);
+    s.start(vec![], "atlas-farm-dense-v3".into());
+    s.server_ready(Session::ready(1, Server)).unwrap();
+    assert!(!s.activate(2, |_| true).unwrap());
+    response(false);
+    assert!(s.activate(3, |_| unreachable!()).unwrap());
+    let owner = s.test_arm(available);
+    s.client_ready(Ok(Session::ready(4, Client))).unwrap();
+    s.advance_window(4, |_| unreachable!()).unwrap();
+    let start = if smoke { 5_000_005 } else { 15_000_005 };
+    s.advance_window(start - 1, |_| Ok(Session::ready(start - 1, Client)))
+        .unwrap();
+    s.observe_input(PadObservation::Neutral);
+    (s, owner, start)
+}
+
+fn boundary(s: &mut Session, at_us: u64, reads: &mut u64) {
+    s.announce();
+    let cpu = s.sample_with(|cpu| {
+        *reads += 1;
+        let config = cpu.config();
+        if config.source == Source::Unavailable {
+            cpu.sample()
+        } else {
+            Sample::Reading {
+                thread_id: config.thread_id,
+                source: config.source,
+                ticks: at_us * 10,
+            }
+        }
+    });
+    s.advance(Boundary { at_us, cpu }, |_| {
+        Ok(Session::ready(at_us, Client))
+    })
+    .unwrap();
+}
+
+fn synthetic_b(s: &mut Session, start: u64, tick: bool) {
+    let origin = s.origin.unwrap();
+    let at = |dt| move || origin + Duration::from_micros(start + dt);
+    if tick {
+        let ticking = live::scope_with(Phase::Tick, at(1));
+        let call = live::component_with("world_atlas", Some("client_tick_post"), at(2));
+        response(false);
+        call.finish_with(at(7));
+        ticking.finish_with(at(8));
+        s.tick();
+    }
+    let hud = live::scope_with(Phase::HudPrepare, at(10));
+    for (i, (hook, name, tag)) in [
+        (probes::Hook::Frame, "render_frame_pre", 6),
+        (probes::Hook::Hud, "render_gui_post", 7),
+        (probes::Hook::Other, "render_level_stage", 12),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let offset = 11 + 10 * i as u64;
+        let scope = live::component_with("world_atlas", Some(name), at(offset));
+        let call = probes::enter(hook);
+        let mut words = [0; 12];
+        words[0] = tag;
+        probes::observe(words).unwrap();
+        for edge in [1, 2] {
+            words[0] = edge;
+            words[1] = 1;
+            probes::observe_with(words, at(offset + edge as u64)).unwrap();
+        }
+        call.finish(true);
+        scope.finish_with(at(offset + 3));
+    }
+    live::component_with("zoom", None, at(35)).finish_with(at(35));
+    live::component_with("appleskin_hzn", Some("render_gui_post"), at(36)).finish_with(at(37));
+    hud.finish_with(at(40));
+    s.drawn();
+}
+
+fn snapshot(s: &mut Session, at: u64, failed: bool) {
+    let origin = s.origin.unwrap();
+    let instant = |t| origin + Duration::from_micros(t);
+    let control = live::scope_with(Phase::Control, || instant(at));
+    let mut times = [instant(at + 1), instant(at + 50)].into_iter();
+    if let Some(snapshots) = &mut s.snapshots {
+        let check = snapshots.poll_test(
+            control.start_us().unwrap(),
+            origin,
+            || {
+                let wait = live::scope_with(Phase::ServerWait, || instant(at + 2));
+                wait.finish_with(|| instant(at + 9));
+                if failed {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!({"server_columns":{"columns":0}})
+                }
+            },
+            || times.next().unwrap(),
+        );
+        s.record_snapshot(check);
+    }
+    control.finish_with(|| instant(at + 51));
+}
+
+#[test]
+fn detailed_session_waits_for_each_owner() {
+    isolated_owner(|| {
+        for (server_first, focus) in [(true, false), (false, false), (false, true)] {
+            let dir = tempdir().unwrap();
+            let (mut s, mut owner, start) = detailed(dir.path(), Mode::Frames, true, true);
+            let mut reads = 0;
+            let mut keys = vec![];
+            for i in 0..4 {
+                let t = start + i * 1000;
+                boundary(&mut s, t, &mut reads);
+                synthetic_b(&mut s, t, true);
+                let key = s.take_key().unwrap();
+                assert_eq!(key.frame_id, u32::try_from(i).unwrap());
+                assert!(s.take_key().is_none());
+                keys.push(key);
+            }
+            s.receive_gpu(
+                GpuKey {
+                    run_id: RunId::new("other").unwrap(),
+                    ..keys[0]
+                },
+                Ok(99),
+                start + 3050,
+            );
+            s.receive_gpu(keys[1], Ok(13), start + 3100);
+            s.receive_gpu(keys[0], Ok(7), start + 3200);
+            let end = start + 6_000_000;
+            owner.tick_at(start - 5, start + 2500);
+            boundary(&mut s, end, &mut reads);
+            assert!(!s.window.needs_sample());
+            assert!(s.take_key().is_none());
+            let mut requests = 0;
+            assert!(
+                !s.drain(end + 1, |_| {
+                    requests += 1;
+                    Ok(Some(Session::ready(end + 1, Server)))
+                })
+                .unwrap()
+            );
+            if focus {
+                s.exclude(flags::FOCUS_LOST);
+            }
+            if server_first {
+                owner.return_at(end + 10);
+                assert!(!s.drain(end + 10, |_| unreachable!()).unwrap());
+            }
+            s.receive_gpu(keys[2], Ok(20), end + 1_000_000);
+            s.receive_gpu(keys[3], Ok(22), end + 1_000_001);
+            if !server_first {
+                assert!(!s.drain(end + 1_100_000, |_| unreachable!()).unwrap());
+                owner.return_at(end + 2_000_000);
+            }
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+            assert!(s.drain(end + 2_000_001, |_| unreachable!()).unwrap());
+            s.confirm_final(Ok(()));
+            s.finish(Reason::Complete).unwrap();
+            s.finish(Reason::Incomplete).unwrap();
+            let trace = fs::read_to_string(dir.path().join("frames-v1.csv")).unwrap();
+            assert!(trace.ends_with(",complete\n"));
+            let intervals = trace.matches("frame,").count();
+            assert_eq!(reads as usize, intervals + 1);
+            assert_eq!(keys.len(), intervals);
+            assert_eq!(requests, 1);
+            let d = s.window.capture.details.as_ref().unwrap();
+            let [first, second, late, expired] = d.gpu.records() else {
+                panic!()
+            };
+            assert_eq!((first.duration_us, second.duration_us), (Some(7), Some(13)));
+            assert_eq!((first.received_in, second.received_in), (Some(3), Some(3)));
+            assert_eq!(late.status, GpuStatus::Ok);
+            assert_eq!(late.received_in, None);
+            assert_eq!(expired.status, GpuStatus::PendingAtClose);
+            assert_eq!(dir.path().join("route.done").exists(), !focus);
+            if focus {
+                assert_eq!(s.failure.unwrap().stage, FailureStage::Final);
+            }
+        }
+    });
+}
+
+#[test]
+fn detailed_overflow_and_owner_timeout() {
+    isolated_owner(|| {
+        let before = tempdir().unwrap();
+        let (mut s, mut owner, _) = detailed(before.path(), Mode::Frames, true, false);
+        s.exclude(flags::FOCUS_LOST);
+        s.fail_step();
+        owner.poll();
+        assert!(owner.begin_tick().is_none());
+        assert!(live::lost(RunId::new("farm").unwrap()).is_none());
+        assert!(!before.path().join("frames-v1.csv").exists());
+        let record: serde_json::Value = serde_json::from_slice(
+            &fs::read(before.path().join("logs/frame-host-v1.jsonl")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["mode"], "frames");
+        assert_eq!(record["failure"]["code"], "focus");
+
+        for overflow in [false, true] {
+            let dir = tempdir().unwrap();
+            let (mut s, mut owner, start) = detailed(dir.path(), Mode::Frames, true, false);
+            let mut reads = 0;
+            boundary(&mut s, start, &mut reads);
+            synthetic_b(&mut s, start, true);
+            if overflow {
+                for i in 1..=4100 {
+                    boundary(&mut s, start + 100 + i, &mut reads);
+                    assert_eq!(
+                        s.take_key().map(|k| k.frame_id),
+                        (i < 4096).then_some(i as u32)
+                    );
+                }
+            }
+            owner.tick_at(start, start + 100);
+            let end = start + 6_000_000;
+            boundary(&mut s, end, &mut reads);
+            if overflow {
+                owner.return_at(end + 1);
+            } else {
+                drop(owner);
+            }
+            assert!(
+                s.drain(end + 1_000_000, |_| Ok(Some(Session::ready(
+                    end + 1,
+                    Server
+                ))))
+                .unwrap()
+            );
+            s.confirm_final(Ok(()));
+            s.finish(Reason::Complete).unwrap();
+            let view = s.window.capture.view().unwrap();
+            if overflow {
+                assert_eq!((view.footer.lost_frames, view.footer.lost_gpu), (5, 5));
+                assert_eq!(view.footer.reason, Reason::Overflow);
+            } else {
+                assert_eq!(view.footer.reason, Reason::Timeout);
+                assert_eq!(s.failure.unwrap().code, FailureCode::Timeout);
+            }
+            assert!(!dir.path().join("route.done").exists());
+        }
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn frame_detail_density() {
+    use horizon_mod_runtime::frame_bench::{
+        gpu::GpuRecord,
+        spans::{Span, Track},
+        wire::Check,
+    };
+    isolated_owner(|| {
+        let dir = tempdir().unwrap();
+        for mode in [Mode::Performance, Mode::Frames, Mode::Diagnostics] {
+            let w = frame_window::FrameWindow::new(profile(Variant::A).meta, false, mode);
+            println!(
+                "{mode:?} recording={} peak={} component_budget={}",
+                w.recording_bytes(),
+                w.reserved_bytes(),
+                w.component_budget()
+            );
+        }
+        let (mut s, mut owner, start) = detailed(dir.path(), Mode::Diagnostics, false, false);
+        let mut reads = 0;
+        for i in 0..1800 {
+            let at = start + i * 30_000_000 / 1800;
+            boundary(&mut s, at, &mut reads);
+            synthetic_b(&mut s, at, i % 3 == 0);
+            let key = s.take_key().unwrap();
+            s.receive_gpu(key, Ok(42), at + 100);
+            if i % 3 == 0 {
+                owner.tick_at(at, at + 500);
+            }
+            if i == 600 || i == 1200 {
+                snapshot(&mut s, at + 200, false);
+            }
+        }
+        let end = start + 30_000_000;
+        boundary(&mut s, end, &mut reads);
+        owner.return_at(end + 1);
+        s.confirm_final(Ok(()));
+        assert!(
+            s.final_reply(Some(Session::ready(end + 2, Server)))
+                .unwrap()
+        );
+        assert_eq!(s.failure, None);
+        let f = s.window.capture.view().unwrap().footer;
+        let d = s.window.capture.details.as_ref().unwrap();
+        let m = d.main.counts();
+        let server = d.server.counts();
+        assert_eq!(
+            (reads, f.frames, f.gpus, f.checks, server.rows),
+            (1801, 1800, 1800, 7, 600)
+        );
+        assert_eq!(s.evidence.as_ref().unwrap().counts.unwrap().tick.calls, 600);
+        assert!(dir.path().join("route.done").exists());
+        println!(
+            "synthetic B {f:?} main={m:?} server={server:?} recording={} peak={} row_bytes frame={} main={} server={} open={} gpu={} check={} index={}",
+            s.window.recording_bytes(),
+            s.window.reserved_bytes(),
+            size_of::<horizon_mod_runtime::frame_bench::Frame>(),
+            Track::LIVE_MAIN_BYTES,
+            Track::ROW_BYTES,
+            size_of::<Span>(),
+            size_of::<GpuRecord>(),
+            size_of::<Check>(),
+            size_of::<u32>()
+        );
+        for (used, capacity) in [
+            (f.frames, 4096),
+            (f.gpus, 4096),
+            (m.output_peak, frame_window::MAIN_SPANS),
+            (server.output_peak, 2048),
+            (m.stack_peak, 64),
+            (server.stack_peak, 16),
+            (m.transition_peak, 128),
+            (server.transition_peak, 128),
+        ] {
+            assert!(used * 5 <= capacity * 4);
+        }
+    });
+    let loaded = density_components();
+    mod_platform::testing::with_mods(loaded.into(), || {
+        native_entity_refs::tests::with_client_game(|game| {
+            let report = game.memory_value();
+            let flattened = memory::flatten_report(&report);
+            let rows = flattened.capacity() * size_of::<(String, f64)>()
+                + flattened
+                    .iter()
+                    .map(|(key, _)| key.capacity())
+                    .sum::<usize>();
+            let json = serde_json::to_vec(&report).unwrap().len();
+            println!(
+                "memory snapshot {} flattened fields, {} B flat, {} B serialized",
+                flattened.len(),
+                rows,
+                json
+            );
+            // The daily resource shard needs neither a display nor a Wasm package.
+            // A local opt-in additionally captures the actual offscreen renderer.
+            if let Some(result) = std::env::var_os("HORIZON_DETAIL_TRACE") {
+                let _event_loop = native_hooks::particle_count_tests::frame_scene(game);
+                density_render(game, result.into());
+            }
+        });
+    });
+}
+
+fn density_components() -> Vec<mod_api::ModEntry> {
+    use sha2::{Digest, Sha256};
+    let Some(dir) = std::env::var_os("HORIZON_DETAIL_PACKAGES") else {
+        return vec![];
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let read = |name: &str, digest: &str| {
+        let bytes = fs::read(dir.join(name)).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest);
+        bytes
+    };
+    let std = read(
+        "horizon-wasm-std.wasm",
+        "c1d04e08fb402134fb849ae6cb5d5af518c1e5612d715a75b3757c2a5bd3ec5f",
+    );
+    let packages = [
+        (
+            "horizon-mods/appleskin_hzn-0.2.3.hmod",
+            "afcdd7a6ff98f3e1118775299e9391512ffe28bfcbbe322ea458fe2ea36d099e",
+        ),
+        (
+            "horizon-mods/world_atlas-0.4.1.hmod",
+            "a45f432babc8350c6b3dbdf3b824bf7a67278344021b94f6b2f5cb80e4387d76",
+        ),
+        (
+            "horizon-mods/zoom-3.0.3.hmod",
+            "53935d0af3307bbe8fa5057103a62b13a8cb6a69431b3058f3981b9c1313d348",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, digest)| {
+        drop(read(name, digest));
+        let path = dir.join(name);
+        let pkg = horizon_mod_package::Package::read(&path).unwrap();
+        let module = pkg.wasm(&path).unwrap();
+        horizon_mod_wasm::WasmPackage {
+            manifest: pkg.manifest,
+            module,
+        }
+    })
+    .collect();
+    let loaded = horizon_mod_wasm::load(&std, packages);
+    assert!(loaded.refused.is_empty(), "{:?}", loaded.refused);
+    loaded.initialize(&[]).unwrap();
+    assert_eq!(loaded.mods.len(), 3);
+    loaded.mods
+}
+
+fn density_render(game: &mut Game<'_>, result: std::path::PathBuf) {
+    let packages = std::env::var_os("HORIZON_DETAIL_PACKAGES").is_some();
+    let mut s = Session::new(
+        profile(Variant::B).meta,
+        false,
+        Mode::Frames,
+        None,
+        result.clone(),
+        [0; 32],
+    );
+    let elapsed = Duration::from_secs_f64(1.0 / 60.0);
+    game.extras_frame(elapsed);
+    game.render_and_flip(elapsed).unwrap();
+    s.start(vec![], "fixture".into());
+    let origin = Instant::now() - Duration::from_secs(16);
+    s.origin = Some(origin);
+    s.server_ready(Session::ready(1, Server)).unwrap();
+    let mut owner = s.test_arm(false);
+    live::register_components(&["appleskin_hzn", "world_atlas", "zoom"]).unwrap();
+    s.client_ready(Ok(Session::ready(2, Client))).unwrap();
+    s.advance_window(3, |_| unreachable!()).unwrap();
+    s.advance_window(15_000_003, |_| Ok(Session::ready(15_000_003, Client)))
+        .unwrap();
+    let mut reads = 0;
+    let mut drawn = 0;
+    for i in 0..24 {
+        let at = live::at_us(origin, Instant::now()).unwrap();
+        boundary(&mut s, at, &mut reads);
+        if i % 3 == 0 {
+            game.client_tick_steps(1, None).unwrap();
+            s.tick();
+            // The offscreen client has no integrated thread. Synthetic owner
+            // work never contributes to the measured main lane.
+            owner.tick_at(at, at + 1);
+        }
+        game.frame_session = Some(Box::new(s));
+        game.extras_frame(elapsed);
+        let shown = game.render_and_flip(elapsed).unwrap();
+        s = *game.frame_session.take().unwrap();
+        if shown {
+            s.drawn();
+            drawn += 1;
+        }
+    }
+    let end = live::at_us(origin, Instant::now()).unwrap();
+    s.window.stop_after_current_test();
+    boundary(&mut s, end, &mut reads);
+    owner.return_at(end + 1);
+    assert!(
+        s.drain(end + 1_000_000, |_| Ok(Some(Session::ready(
+            end + 2,
+            Server
+        ))))
+        .unwrap()
+    );
+    s.finish(Reason::Complete).unwrap();
+    let f = s.window.capture.view().unwrap().footer;
+    let d = s.window.capture.details.as_ref().unwrap();
+    let m = d.main.counts();
+    let server = d.server.counts();
+    let calls = d
+        .main
+        .spans()
+        .filter(|s| s.meta.phase == Phase::ModCall)
+        .count();
+    println!(
+        "offscreen packages={packages} drawn={drawn} ticks=8 {f:?} main={m:?} server={server:?} ModCall_rows={calls} projected_main_1800={}",
+        m.rows * 1800 / 24
+    );
+    let atlas = s.log_test_sources();
+    assert_eq!(drawn, 24);
+    assert_eq!(reads, 25);
+    assert_eq!(f.reason, Reason::Complete);
+    if packages {
+        assert_eq!(&atlas[..3], &[8, 24, 24]);
+        assert!(atlas[3] > 0);
+        // Re-evaluate the forecast with this sample and a separate allowance
+        // for markers not driven by the offscreen fixture.
+        let projected = (m.rows + 24 * (24 + 3)) * 1800 / 24;
+        println!("external B projected main={projected} including 27 additional operations/frame");
+        assert!(projected * 5 <= frame_window::MAIN_SPANS as u64 * 4);
+    }
 }
