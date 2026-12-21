@@ -27,9 +27,55 @@ finally:
     sys.path.pop(0)
 
 
+def detailed_trace(record, fault):
+    start, end = record["start_us"], record["end_us"]
+    capture, mode = record["capture"], record["mode"]
+    hook_names = {"4": "client_tick_post", "5": "render_frame_pre", "6": "render_gui_post"}
+    sources = [dict(phase=36, mod_id=None, hook_id=None, starts=1, zero_us=0, clipped_start=0, rows=1),
+               dict(phase=3, mod_id=None, hook_id=None, starts=1, zero_us=1, clipped_start=0, rows=0)]
+    sources += [dict(phase=12, mod_id=2, hook_id=hook, starts=1, zero_us=1, clipped_start=0, rows=0)
+                for hook in (4, 5, 6)]
+    main = dict(confirmed=True, starts=5, zero_us=4, clipped_start=0, rows=1,
+                lost=0, output_peak=1, stack_peak=2, transition_peak=0)
+    server = dict(main, starts=0, zero_us=0, clipped_start=1, stack_peak=1)
+    gpu_support = fault in ("available", "gpu-missing")
+    gpu_status = {"available": "ok", "gpu-missing": "pending_at_close"}.get(fault, "unsupported")
+    cpu = "thread_ticks" if fault == "available" else "unavailable"
+    calibration = (dict(kind="fixed", freq_hz=19200000, epsilon_us=7) if fault == "available"
+                   else dict(kind="unavailable", thread_ticks_error=12, deprecated_error=13))
+    record.update(cpu=cpu, gpu="frame_total", gpu_support=gpu_support,
+                  gpu_coverage="complete" if fault == "available" else "unknown",
+                  gpu_statuses={gpu_status: 1}, calibration=calibration, snapshots=[],
+                  lanes=dict(main=main, server=server), sources=sources, hook_names=hook_names,
+                  sampled=[dict(calls=int(i < 3), replies=0) for i in range(4)],
+                  pairs=[[dict(calls=0, replies=0) for _ in range(4)] for _ in range(4)],
+                  wait_sources={k: dict(status="unobserved") for k in ("events", "server")})
+    if fault == "host-detail":
+        del record["wait_sources"]
+    run_cpu = "thread_ticks,19200000,7" if fault == "available" else "unavailable,,"
+    frame_cpu = "0,ok" if fault == "available" else ",unavailable"
+    rows = [
+        f"run,nx-frame-v1,{capture},{mode},farm-idle-v1,B,{start},{end-start},1,"
+        f"{run_cpu},frame_total,4096,176000,2048,4096,5,{record['manifest_sha256']}",
+        f"frame,0,{start},{end},drawn,1,0,{frame_cpu},",
+        f"span,main,1,,36,{start},{end},0,0,,,,,",
+        f"span,server,9223372036854775809,,20,{start},{end},1,1,,1,,,",
+    ]
+    if gpu_status == "ok":
+        rows.append(f"gpu,0,frame_total,,500,ok,")
+    if gpu_status == "unsupported":
+        rows.append("gpu,0,frame_total,,,unsupported,")
+    footer = f"end,{capture},{end},1,2,1,5,0,0,0,0,0,1,1,1,1,5,complete"
+    return rows, footer
+
+
 def emit(run, folder, digit, fault=None):
     meta = json.loads((run / "bench.json").read_bytes())
     variant = meta["variant"]
+    if fault == "mode":
+        meta["mode"] = "diagnostics" if meta["mode"] == "frames" else "frames"
+        meta["frame_detail"] = bench.frame_detail(meta["mode"], 7)
+    mode = meta["mode"]
     capture = meta["capture"] = f"dense_{variant}_" + digit * 32
     result = folder / "results" / capture
     (result / "logs").mkdir(parents=True)
@@ -43,13 +89,12 @@ def emit(run, folder, digit, fault=None):
     manifest.write_text(json.dumps(meta))
     checks = [(890000, "server"), (900000, "client"), (6000010, "client"),
               (12270000, "client"), (12280000, "server")]
-    (result / "frames-v1.csv").write_text(
+    rows = [
         f"run,nx-frame-v1,{capture},performance,farm-idle-v1,{variant},6020000,6230000,{meta['probes']},"
-        f"disabled,,,disabled,4096,0,0,0,5,{bench.digest(manifest)}\n"
-        "frame,0,6020000,12250000,drawn,0,0,,disabled,\n"
-        + "".join(f"check,ready,{t},1456.5,205,1068.5,-180,45,0,100,100,0,{side},,,ok\n"
-                  for t, side in checks)
-        + f"end,{capture},12250000,1,0,0,5,0,0,0,0,0,1,0,0,0,5,complete\n")
+        f"disabled,,,disabled,4096,0,0,0,5,{bench.digest(manifest)}",
+        "frame,0,6020000,12250000,drawn,0,0,,disabled,",
+    ]
+    footer = f"end,{capture},12250000,1,0,0,5,0,0,0,0,0,1,0,0,0,5,complete"
     if "frame_requirements" in meta:
         req = meta["frame_requirements"]
         enabled = variant == "B"
@@ -57,7 +102,7 @@ def emit(run, folder, digit, fault=None):
         if fault == "hooks":
             del hooks["hud"]
         record = dict(schema=1, capture="other" if fault == "host" else capture,
-                      manifest_sha256=bench.digest(manifest), variant=variant, mode="performance",
+                      manifest_sha256=bench.digest(manifest), variant=variant, mode=mode,
                       components=req["components"], runtime_sha256=req["runtime_sha256"],
                       render_path="wgpu", backend="deko3d", input="neutral", camera="first_person",
                       cpu="disabled", gpu="disabled", gpu_coverage="unmeasured", failure=None,
@@ -67,10 +112,17 @@ def emit(run, folder, digit, fault=None):
         if enabled:
             record["atlas"] = dict(auto=True, radar_mask=0, radar_calls=0, queries=0,
                                    min_entities=None, min_blips=0, max_blips=0, visible_peak=0)
-        (result / "logs/frame-host-v1.jsonl").write_text(json.dumps(record) + "\n")
-    if fault == "window":
-        trace = result / "frames-v1.csv"
-        trace.write_text(trace.read_text().rsplit("end,", 1)[0])
+        if fault == "input-unavailable":
+            record["input"] = "unavailable"
+        if mode != "performance":
+            rows, footer = detailed_trace(record, fault)
+        if fault != "no-evidence":
+            (result / "logs/frame-host-v1.jsonl").write_text(json.dumps(record) + "\n")
+    rows.extend(f"check,ready,{t},1456.5,205,1068.5,-180,45,0,100,100,0,{side},,,ok"
+                for t, side in checks)
+    if fault != "window":
+        rows.append(footer)
+    (result / "frames-v1.csv").write_text("\n".join(rows) + "\n")
     return result
 
 
@@ -216,7 +268,7 @@ class FrameSmoke(ControlFixture, unittest.TestCase):
                     profile = Path(tempfile.mkdtemp(dir=self.root))
                     (profile / "sdcard").mkdir(parents=True)
                     (profile / "Config.json").write_text(json.dumps(ryujinx.OFFLINE))
-                    prepared = (profile, run / "bench.json", {}, {}, False)
+                    prepared = (profile, run / "bench.json", {}, {}, False, "performance")
                     with patch.object(nx_frame_smoke, "prepare", return_value=prepared), redirect_stdout(io.StringIO()):
                         self.assertNotEqual(nx_frame_smoke.main(), 0)
                     self.assertEqual(calls, ["cold"] if phase == "cold" else ["cold", "repeat"])
@@ -237,17 +289,23 @@ class FrameSmoke(ControlFixture, unittest.TestCase):
     def test_verified_pair_b(self):
         self.exercise_pair("B", True)
 
-    def exercise_pair(self, variant, verified):
-        nro = self.frame_binary(evidence=verified)
+    def test_detailed_pair(self):
+        for mode in ("frames", "diagnostics"):
+            with self.subTest(mode=mode):
+                self.exercise_pair("B", True, mode)
+
+    def exercise_pair(self, variant, verified, mode="performance"):
+        detailed = mode != "performance"
+        nro = self.frame_binary(evidence=verified, detailed=detailed)
         root = self.root / "bench"
-        root.mkdir()
+        root.mkdir(exist_ok=True)
         os.environ["HORIZON_BENCH_ROOT"] = str(root)
-        source, run = Path("source"), root / "run"
+        source, run = Path(f"source-{mode}"), root / f"run-{mode}"
         member = self.frame_member(evidence=True) if variant == "B" else None
         bench.stage(source, nro, member, self.city, variant, True, runtime=self.runtime,
-                    scenario="farm-idle-v1", mode="performance")
+                    scenario="farm-idle-v1", mode=mode, cpu_epsilon_us=7 if detailed else None)
         nx_profiles.new(root / source, run)
-        private = self.root / "HorizonNX"
+        private = self.root / f"HorizonNX-{mode}"
         template = private / "Ryujinx"
         (template / "bis/system/Contents/registered").mkdir(parents=True)
         (template / "system").mkdir()
@@ -259,7 +317,7 @@ class FrameSmoke(ControlFixture, unittest.TestCase):
         exe = self.root / "fake.exe"
         exe.touch()
         nro_arg = os.path.relpath(nro) if verified and variant == "A" else str(nro)
-        argv = ["smoke", "run", "--nro", nro_arg, "--resources", str(self.city), "--exe", str(exe)]
+        argv = ["smoke", run.name, "--nro", nro_arg, "--resources", str(self.city), "--exe", str(exe)]
         self.enterContext(patch.object(ryujinx, "profile_root", return_value=private, create=True))
         self.enterContext(patch.object(ryujinx, "windows", str))
         self.enterContext(patch.object(sys, "argv", argv))
@@ -337,6 +395,63 @@ class FrameSmoke(ControlFixture, unittest.TestCase):
 
         self.enterContext(patch.object(subprocess, "run", launch))
         fail_first = False
+        if detailed:
+            check_run = nx_frame_smoke.nx_frame_run.check_run
+
+            def check(result, template):
+                report = check_run(result, template)
+                if ((fault, len(calls)) in (("report-detail", 1), ("report-detail-repeat", 2))
+                        and result.name.endswith("1" * 32)):
+                    self.assertTrue(report["valid"], report)
+                    del report["balance_errors"]
+                return report
+
+            cases = ((False, None), (False, "available"), (False, "mode"), (False, "first"),
+                     (False, "no-evidence"), (False, "gpu-missing"), (True, "no-evidence"),
+                     (True, "host-detail"), (True, "report-detail"), (False, "report-detail-repeat"),
+                     (True, "input-unavailable"))
+            with patch.object(nx_frame_smoke.nx_frame_run, "check_run", check):
+                for fail_first, fault in cases:
+                    calls = []
+                    with self.subTest(fault=fault, first=fail_first), redirect_stdout(io.StringIO()) as out:
+                        status = nx_frame_smoke.main()
+                        output = json.loads(out.getvalue())
+                        self.assertEqual(len(calls), 1 if fail_first else 2, output)
+                        if fault in (None, "available"):
+                            self.assertEqual(status, 0, output)
+                            reports = output["results"]
+                            self.assertEqual(len({r["capture"] for r in reports}), 2)
+                            self.assertTrue(all(r["valid"] and r["evidence_verified"] and r["smoke"] for r in reports))
+                            self.assertFalse(any(r["eligible"] or r["balance_errors"] for r in reports))
+                            self.assertTrue(all(r["complete"] and r["mode"] == mode for r in reports))
+                            self.assertEqual(calls[0].nro_sha256, calls[1].nro_sha256)
+                            self.assertEqual(reports[0]["all_frames"]["gpu_statuses"], {"unsupported": 1})
+                            self.assertEqual(reports[0]["calibration"]["kind"], "unavailable")
+                            if fault == "available":
+                                self.assertEqual(reports[1]["all_frames"]["gpu_statuses"], {"ok": 1})
+                                self.assertEqual(reports[1]["calibration"]["kind"], "fixed")
+                            cold = json.loads((calls[0].profile / "cold/run.json").read_text())
+                            repeat = json.loads((calls[0].profile / "repeat/run.json").read_text())
+                            self.assertEqual(cold["checks"], reports[:1])
+                            self.assertEqual(repeat["checks"], reports)
+                        else:
+                            self.assertNotEqual(status, 0, output)
+                            phase = "cold" if fail_first else "repeat"
+                            record = json.loads((calls[0].profile / phase / "run.json").read_text())
+                            self.assertIn("error", record)
+                            if fault in ("report-detail", "report-detail-repeat"):
+                                self.assertNotIn("balance_errors", record["checks"][0])
+            passport = nro.parent / "build.json"
+            original = passport.read_text()
+            passport.write_text(original.replace('"frame_evidence": 1',
+                                                 '"frame_evidence": 0, "frame_evidence": 1'))
+            calls = []
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertNotEqual(nx_frame_smoke.main(), 0, out.getvalue())
+            self.assertFalse(calls)
+            self.assertNotIn("profile", json.loads(out.getvalue()))
+            return
+
         if verified:
             for fail_first, fault in ((False, None), (True, "host"), (True, "hooks"), (True, "window"),
                                       (False, "host"), (False, "hooks"), (False, "window"),

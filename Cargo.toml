@@ -86,7 +86,7 @@ resolver = "2"
 [workspace.metadata.switch]
 capture-log = true
 frame-route-version = 3
-frame-modes = ["performance"]
+frame-modes = ["performance", "frames", "diagnostics"]
 frame-evidence = 1
 lock = "Cargo.switch.lock"
 patches = "switch-patches"

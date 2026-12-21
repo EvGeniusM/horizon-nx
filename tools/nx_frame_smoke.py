@@ -22,6 +22,10 @@ import ryujinx
 STORE = Path("switch/Horizon-036M-Atlas-Bench-Smoke")
 BOOT = ("args.txt", "env.txt", "client.txt", "horizon.nro")
 ARCHIVES = ("world.hzb", "profile.hzb")
+DETAIL_REPORT_FIELDS = {
+    "cpu", "freq_hz", "epsilon_us", "calibration", "cpu_complete",
+    "gpu_support", "gpu_coverage", "p95_us", "coverage_ok", "all_frames", "long",
+}
 
 
 def digest(path):
@@ -50,9 +54,13 @@ def prepare(args, output):
     if (original, release) != (meta["original"], meta["release"]):
         raise ValueError("Wrong original M build")
     with nx_profiles.local_file(args.nro.absolute().parent / "build.json") as stream:
-        build = atlas_farm.build_info(json.load(stream), meta["variant"], release["revision"], original)
+        passport = json.load(stream, object_pairs_hook=atlas_bench.object_fields)
+    build = atlas_farm.build_info(passport, meta["variant"], release["revision"], original)
     if json.dumps(build, sort_keys=True) != json.dumps(meta["build"], sort_keys=True):
         raise ValueError("Original M build.json differs from the staged profile")
+    mode = meta["mode"]
+    if mode not in build.get("frame_modes", ("performance",)):
+        raise ValueError("Frame mode unsupported by the original M build")
     expected = hashlib.sha256(atlas_bench.benchmark_nro(args.nro, release)).hexdigest()
     if expected != meta["sha256"]["horizon.nro"]:
         raise ValueError("Staged NRO does not match the retitled original")
@@ -84,7 +92,7 @@ def prepare(args, output):
             nx_profiles.transfer(source.parent, sd / STORE, [name])
         nx_profiles.transfer(boot, sd, BOOT)
         nx_profiles.transfer(resources, sd / "resources", [*assets["dirs"], *assets["files"]])
-    return profile, template, inputs, assets, "frame_evidence" in build
+    return profile, template, inputs, assets, "frame_evidence" in build, mode
 
 
 def check_inputs(sd, inputs, assets):
@@ -278,13 +286,25 @@ def check_offline_logs(evidence, folder, before, errors):
             errors.append(f"{path.name}: {exc}")
 
 
-def attempt(args, profile, template, inputs, assets, require_evidence, phase, previous):
+def valid_report(report, mode, require_evidence):
+    if not (report["valid"] and report["complete"] and report["smoke"] and not report["eligible"]):
+        return False
+    if require_evidence and not (report["evidence_verified"] and report["input"] == "neutral"):
+        return False
+    if mode == "performance":
+        return report.get("mode", "performance") == mode
+    return (report["evidence_verified"] and report.get("mode") == mode
+            and report.get("balance_errors") == [] and report.get("snapshots_ok") == 0
+            and DETAIL_REPORT_FIELDS <= report.keys())
+
+
+def attempt(args, profile, template, inputs, assets, require_evidence, mode, phase, previous):
     sd = profile / "sdcard"
     folder = sd / STORE / "results"
     evidence = profile / phase
     evidence.mkdir()
     log = evidence / "ryujinx.log"
-    record = dict(phase=phase, inputs={str(k): v for k, v in inputs.items()}, timeout=660,
+    record = dict(phase=phase, mode=mode, inputs={str(k): v for k, v in inputs.items()}, timeout=660,
                   resources_sha256=fingerprint(assets), results_sha256=previous,
                   offline_config=dict(before=None, after=None), offline_errors=[])
     path = evidence / "run.json"
@@ -344,8 +364,7 @@ def attempt(args, profile, template, inputs, assets, require_evidence, phase, pr
         reports = [dict(nx_frame_run.check_run(folder / name, template), path=str(folder / name))
                    for name in previous]
         record["checks"] = reports
-        if not all(r["valid"] and r["smoke"] and (not require_evidence or r["evidence_verified"])
-                   for r in reports):
+        if not all(valid_report(report, mode, require_evidence) for report in reports):
             raise ValueError(f"Invalid frame run. See {path}")
         return reports
     except (Exception, KeyboardInterrupt) as exc:
