@@ -5,7 +5,35 @@ use serde::ser::{Serialize, SerializeMap, Serializer};
 use std::io;
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FrameMode {
+    Performance,
+    Frames,
+    Diagnostics,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrameDetail {
+    pub cpu_epsilon_us: Option<u64>,
+    pub gpu: String,
+    pub diagnostics: Vec<String>,
+    pub memory_period_us: Option<u64>,
+}
+
+pub(super) struct Validated {
+    pub variant: char,
+    pub probes: u32,
+    pub mode: FrameMode,
+    pub detail: Option<FrameDetail>,
+    pub requirements: Option<FrameRequirements>,
+}
+
 pub struct FrameLaunch {
+    #[cfg_attr(not(target_os = "horizon"), allow(dead_code))]
+    pub mode: FrameMode,
+    #[cfg_attr(not(target_os = "horizon"), allow(dead_code))]
+    pub detail: Option<FrameDetail>,
     #[cfg_attr(not(target_os = "horizon"), allow(dead_code))]
     pub requirements: Option<super::FrameRequirements>,
     pub capture: String,
@@ -39,13 +67,42 @@ pub struct FrameComponent {
     pub probes: bool,
 }
 
+fn detailed_build(build: &Value) -> bool {
+    build["frame_modes"] == serde_json::json!(["performance", "frames", "diagnostics"])
+}
+
+fn detail(meta: &Value, mode: FrameMode) -> io::Result<Option<FrameDetail>> {
+    if mode == FrameMode::Performance {
+        check(
+            meta.get("frame_detail").is_none(),
+            "unexpected frame detail",
+        )?;
+        return Ok(None);
+    }
+    check(detailed_build(&meta["build"]), "unsupported frame mode")?;
+    let raw = &meta["frame_detail"];
+    let detail: FrameDetail = serde_json::from_value(raw.clone())?;
+    check(
+        serde_json::to_value(&detail)? == *raw
+            && detail.gpu == "frame_total"
+            && if mode == FrameMode::Diagnostics {
+                detail.diagnostics == ["memory"] && detail.memory_period_us == Some(10_000_000)
+            } else {
+                detail.diagnostics.is_empty() && detail.memory_period_us.is_none()
+            },
+        "invalid frame detail",
+    )?;
+    Ok(Some(detail))
+}
+
 pub(super) fn check_capabilities(build: &Value) -> io::Result<()> {
     if build.get("frame_evidence").is_none() && build.get("frame_modes").is_none() {
         return Ok(());
     }
     check(
         build["frame_evidence"] == 1
-            && build["frame_modes"] == serde_json::json!(["performance"])
+            && (build["frame_modes"] == serde_json::json!(["performance"])
+                || detailed_build(build))
             && build["frame_route_version"] == 3
             && build["capture_log"] == true
             && build["features"].as_array().is_some_and(|features| {
@@ -220,7 +277,7 @@ pub(super) fn validate(
     smoke: bool,
     marker: &str,
     route: &str,
-) -> io::Result<(char, u32, Option<FrameRequirements>)> {
+) -> io::Result<Validated> {
     let (variant, probes) = match meta["variant"].as_str() {
         Some("A") => ('A', 0),
         Some("B") => ('B', 1),
@@ -231,7 +288,6 @@ pub(super) fn validate(
     check(
         meta["farm"] == "dense"
             && meta["scenario"] == "farm-idle-v1"
-            && meta["mode"] == "performance"
             && meta["smoke"] == smoke
             && meta["probes"] == probes
             && build["frame_route_version"] == 3
@@ -297,5 +353,17 @@ pub(super) fn validate(
         serde_json::to_string_pretty(&expected)? == route,
         "unexpected frame route",
     )?;
-    Ok((variant, probes, requirements(meta, profile, variant)?))
+    let mode = match meta["mode"].as_str() {
+        Some("performance") => FrameMode::Performance,
+        Some("frames") => FrameMode::Frames,
+        Some("diagnostics") => FrameMode::Diagnostics,
+        _ => return Err(io::Error::other("unknown frame mode")),
+    };
+    Ok(Validated {
+        variant,
+        probes,
+        mode,
+        detail: detail(meta, mode)?,
+        requirements: requirements(meta, profile, variant)?,
+    })
 }

@@ -1,11 +1,13 @@
 """Read the host's single record independently of the mod-visible game log."""
 
+from bisect import bisect_right
+from collections import Counter
 import json
 from pathlib import Path
 import re
 
 import nx_profiles
-from nx_frames import Trace
+from nx_frames import GPU_MISSING, MEASURED, SERVER_TICK, SNAPSHOT, WRAPPERS, Trace
 
 HOST_LOG = "logs/frame-host-v1.jsonl"
 
@@ -99,12 +101,245 @@ def identity_errors(record, meta, manifest_sha256):
     return mismatches(record, expected)
 
 
-def validate_evidence(record: dict, meta: dict, trace: Trace | None, manifest_sha256: str) -> list[str]:
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def error_code(value):
+    return u64(value) and value < 2**32
+
+
+def check_pilot(pairs, frequency):
+    require(isinstance(pairs, list) and len(pairs) == 36, "expected 36 calibration pairs")
+    excess, sleep = [], []
+    usable = True
+    for i, pair in enumerate(pairs):
+        kind, duration = ("busy", 1000) if i < 32 else ("sleep", 10000)
+        require(pair["kind"] == kind and u64(pair["requested_us"]) and pair["requested_us"] == duration
+                and u64(pair["wall_us"]), "invalid calibration workload")
+        ticks, error, wall = pair["delta_ticks"], pair["error"], pair["wall_us"]
+        if error is not None:
+            if error != "counter_rollback":
+                require(error["kind"] == "read" and any(error[k] is not None for k in ("start", "end"))
+                        and all(error[k] is None or error_code(error[k]) for k in ("start", "end")),
+                        "invalid calibration read error")
+            require(ticks is None, "unexpected failed calibration value")
+            usable = False
+            if kind == "sleep":
+                sleep.append(None)
+            continue
+        require(u64(ticks), "invalid calibration ticks")
+        cpu = ticks * 1_000_000 // frequency
+        if kind == "busy":
+            excess.append(max(0, cpu - wall))
+            usable &= cpu > 0
+        else:
+            sleep.append(max(0, wall - cpu))
+            usable &= wall > cpu
+    return dict(pilot_ok=usable, max_busy_excess_us=max(excess, default=None), sleep_off_cpu_us=sleep)
+
+
+def calibration(data, run, detail):
+    current, old = data.get("thread_ticks_error"), data.get("deprecated_error")
+    require(all(v is None or error_code(v) for v in (current, old)), "invalid CPU selection errors")
+    if run.cpu_source == "unavailable":
+        require(data["kind"] == "unavailable" and (current is None) == (old is None)
+                and all(data.get(k) is None for k in ("freq_hz", "epsilon_us", "pairs")),
+                "unexpected unavailable CPU readings")
+        return data
+    fixed = detail["cpu_epsilon_us"]
+    require(old is None and (current is not None) == (run.cpu_source == "deprecated")
+            and run.freq_hz == 19_200_000 and run.epsilon_us == (10 if fixed is None else fixed)
+            and not mismatches(data, dict(freq_hz=run.freq_hz, epsilon_us=run.epsilon_us,
+                                          kind="pilot" if fixed is None else "fixed")),
+            "CPU calibration differs from launch or trace")
+    if fixed is None:
+        return data | check_pilot(data["pairs"], run.freq_hz)
+    require(data.get("pairs") is None, "unexpected pilot measurements")
+    return data
+
+
+COUNT_FIELDS = ("starts", "zero_us", "clipped_start", "rows")
+
+
+def counts(data, rows, clipped):
+    require(all(u64(data[k]) for k in COUNT_FIELDS)
+            and data["rows"] == rows and data["clipped_start"] == clipped
+            and data["starts"] + clipped == rows + data["zero_us"],
+            "inconsistent source counts")
+
+
+def lanes(record, trace):
+    for index, (name, depth) in enumerate((("main", 64), ("server", 16)), 1):
+        lane = record["lanes"][name]
+        spans = [s for s in trace.spans.values() if s.lane == name]
+        counts(lane, len(spans), sum(s.clipped_start for s in spans))
+        require(lane["confirmed"] is True and u64(lane["lost"]) and lane["lost"] == trace.end.losses[index]
+                and u64(lane["output_peak"]) and lane["output_peak"] == trace.end.peaks[index]
+                and u64(lane["stack_peak"]) and 0 < lane["stack_peak"] <= depth
+                and u64(lane["transition_peak"]) and lane["transition_peak"] <= 128,
+                f"unconfirmed or inconsistent {name} lane")
+        for span in spans:
+            parent = span
+            for _ in range(lane["stack_peak"]):
+                if parent.parent_id is None:
+                    break
+                parent = trace.spans[parent.parent_id]
+            else:
+                raise ValueError(f"{name} stack peak below observed depth")
+        if name == "server":
+            require(any(s.phase == SERVER_TICK for s in spans), "missing server ticks")
+
+
+def probe_counts(record, calls, pairs):
+    sampled, actual = record["sampled"], record["pairs"]
+    require(isinstance(sampled, list) and isinstance(actual, list) and len(sampled) == len(actual) == 4
+            and all(isinstance(row, list) and len(row) == 4 for row in actual),
+            "invalid probe tables")
+    for i, count in enumerate(calls):
+        sample = sampled[i]
+        require(u64(sample["calls"]) and u64(sample["replies"]) and sample["replies"] <= sample["calls"]
+                and sample["calls"] == count, "invalid sampled call counts")
+        for j, pair in enumerate(actual[i]):
+            require(u64(pair["replies"]) and u64(pair["calls"])
+                    and pair["replies"] == pairs[i, j] and pair["calls"] <= min(count, pair["replies"])
+                    and bool(pair["calls"]) == bool(pair["replies"]), "invalid probe pair counts")
+
+
+MOD_CALL = 12
+PROBES = range(40, 44)
+HOOKS = {"client_tick_post": 0, "render_frame_pre": 1, "render_gui_post": 2}
+
+
+def sources(record, trace):
+    components = {i: item["id"] for i, item in enumerate(record["components"], 1)}
+    names = record["hook_names"]
+    require(isinstance(names, dict) and len(names) <= 256
+            and all(isinstance(v, str) and v for v in names.values())
+            and len(set(names.values())) == len(names), "invalid hook names")
+    rows, clipped, ticks = Counter(), Counter(), Counter()
+    ends = [f.end_us for f in trace.frames]
+    for span in trace.spans.values():
+        if span.lane != "main":
+            continue
+        key = span.phase, span.mod_id, span.hook_id
+        rows[key] += 1
+        clipped[key] += span.clipped_start
+        if span.phase == 3 and not span.clipped_start:
+            ticks[bisect_right(ends, span.start_us)] += 1
+        if span.phase in PROBES:
+            parent = trace.spans.get(span.parent_id)
+            require(parent and (parent.phase == MOD_CALL or parent.phase in PROBES)
+                    and (parent.mod_id, parent.hook_id) == key[1:], "invalid probe parent")
+
+    table = record["sources"]
+    require(isinstance(table, list) and len(table) <= 1024, "invalid source table")
+    totals, starts, calls, pairs = Counter(), Counter(), [0] * 4, Counter()
+    used, seen = set(), set()
+    dispatches = {(s["mod_id"], s["hook_id"]) for s in table if s["phase"] == MOD_CALL}
+    for entry in table:
+        phase, mod, hook = key = entry["phase"], entry["mod_id"], entry["hook_id"]
+        require(u64(phase) and phase in MEASURED | WRAPPERS and key not in seen,
+                "invalid or repeated main source")
+        seen.add(key)
+        counts(entry, rows[key], clipped[key])
+        require(entry["rows"] + entry["zero_us"] > 0, "empty main source")
+        totals.update({k: entry[k] for k in COUNT_FIELDS})
+        starts[phase] += entry["starts"]
+        if phase != MOD_CALL and phase not in PROBES:
+            require(mod is None and hook is None, "unexpected component ID")
+            continue
+        require(u64(mod) and mod in components, "unknown component")
+        if hook is not None:
+            require(u64(hook) and 1 <= hook <= 256 and str(hook) in names, "unknown hook")
+            used.add(str(hook))
+        group = HOOKS.get(names.get(str(hook)), 3)
+        if phase in PROBES:
+            require(components[mod] == "world_atlas" and (mod, hook) in dispatches,
+                    "probe without Atlas dispatch")
+            pairs[group, phase - 40] += entry["starts"]
+        elif components[mod] == "world_atlas":
+            calls[group] += entry["starts"]
+
+    require(used == names.keys() and rows.keys() <= seen
+            and all(totals[k] == record["lanes"]["main"][k] for k in COUNT_FIELDS),
+            "incomplete source table")
+    require(starts[3] == sum(f.ticks for f in trace.frames)
+            and all(ticks[f.id] <= f.ticks for f in trace.frames), "client tick mismatch")
+    for i, name in enumerate(("tick", "frame", "hud")):
+        require(record["hooks"][name]["calls"] == calls[i], "hook calls differ from ModCall")
+    require(starts[SNAPSHOT] == sum(c.stage == "snapshot" for c in trace.checks),
+            "unreported memory snapshot calls")
+    probe_counts(record, calls, pairs)
+    for name, phase in (("events", 33), ("server", 34)):
+        observed = record["wait_sources"][name]
+        n = starts[phase]
+        if n:
+            require(observed["status"] == "measured" and u64(observed["pairs"]) and observed["pairs"] == n,
+                    f"invalid {name} wait count")
+        else:
+            require(observed == {"status": "unobserved"}, f"unexpected {name} wait estimate")
+
+
+def detailed_evidence(record, meta, trace):
+    require(trace and trace.complete and trace.run.mode == meta["mode"], "missing complete detailed trace")
+    run = trace.run
+    require(record["cpu"] == run.cpu_source and record["gpu"] == run.gpu_scheme
+            and record["gpu_coverage"] in ("unknown", "partial", "complete"), "inconsistent timers")
+    supported = record["gpu_support"]
+    actual = Counter(g.status for g in trace.gpus.values())
+    statuses = record["gpu_statuses"]
+    require(type(supported) is bool and isinstance(statuses, dict)
+            and statuses.keys() <= GPU_MISSING | {"ok"} and all(u64(v) for v in statuses.values())
+            and Counter(statuses) == actual and len(trace.gpus) == len(trace.frames)
+            and all((f.gpu_status != "unsupported") == supported for f in trace.frames if f.draw == "drawn"),
+            "invalid GPU evidence")
+    lanes(record, trace)
+    sources(record, trace)
+    return calibration(record["calibration"], run, meta["frame_detail"])
+
+
+def snapshots(trace, meta):
+    """Match the two planned checks to source spans, before any frame splitting."""
+    expected = []
+    memory = meta["mode"] == "diagnostics" and not meta["smoke"]
+    checks = sorted((c for c in trace.checks if c.stage == "snapshot"), key=lambda c: c.ordinal)
+    require(len(checks) == (2 if memory else 0), "unexpected snapshot count")
+    recorded = {s.id for s in trace.spans.values() if s.phase == SNAPSHOT}
+    require(recorded == {c.span_id for c in checks}, "unexpected memory snapshot spans")
+    for ordinal, check in enumerate(checks, 1):
+        span = trace.spans[check.span_id]
+        parent = trace.spans.get(span.parent_id)
+        start = trace.run.start_us + ordinal * 10_000_000
+        require(check.ordinal == ordinal and check.at_us == span.start_us and check.status == "ok"
+                and span.phase == SNAPSHOT and not span.clipped_end and parent and parent.phase == 4
+                and start <= parent.start_us <= span.start_us < start + 10_000_000
+                and span.start_us < span.end_us, "invalid scheduled memory snapshot")
+        expected.append(dict(ordinal=ordinal, at_us=check.at_us, end_us=span.end_us,
+                             status="ok", span_id=span.id))
+    return expected
+
+
+def validate_evidence(record: dict, meta: dict, trace: Trace | None, manifest_sha256: str,
+                      *, report=None) -> list[str]:
     errors = identity_errors(record, meta, manifest_sha256)
     req = meta["frame_requirements"]
-    expected = dict(camera="first_person", cpu="disabled",
-                    gpu="disabled", gpu_coverage="unmeasured",
+    expected = dict(camera="first_person",
                     offline=dict(single_player=True, updates_blocked=True, services_blocked=True))
+    if meta["mode"] == "performance":
+        expected.update(cpu="disabled", gpu="disabled", gpu_coverage="unmeasured")
+    else:
+        try:
+            calibration_data = detailed_evidence(record, meta, trace)
+            expected["snapshots"] = snapshots(trace, meta)
+            if report is not None:
+                report.update(calibration=calibration_data, gpu_support=record["gpu_support"],
+                              gpu_coverage=record["gpu_coverage"])
+                if not mismatches(record, {"snapshots": expected["snapshots"]}):
+                    report["snapshots_ok"] = len(expected["snapshots"])
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            errors.append(f"invalid detailed evidence: {exc}")
     for key in ("components", "runtime_sha256", "render_path", "backend"):
         expected[key] = req[key]
     errors.extend(mismatches(record, expected))

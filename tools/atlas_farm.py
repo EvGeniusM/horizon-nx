@@ -9,6 +9,7 @@ VERSION = 2
 POSITION = (1456.5, 205, 1068.5)
 EMPTY = ("BASE", "M0")
 ATLAS = ("B", "C")
+FRAME_MODES = ("performance", "frames", "diagnostics")
 
 
 def common_mods():
@@ -18,11 +19,11 @@ def common_mods():
 def frame_capabilities(build):
     if not {"frame_modes", "frame_evidence"}.intersection(build):
         return {}
-    if (build.get("frame_modes") != ["performance"] or type(build.get("frame_evidence")) is not int
+    if (build.get("frame_modes") not in (["performance"], list(FRAME_MODES)) or type(build.get("frame_evidence")) is not int
             or build["frame_evidence"] != 1 or build.get("capture_log") is not True
             or type(build.get("frame_route_version")) is not int or build["frame_route_version"] != 3):
         raise ValueError("Invalid frame capabilities")
-    return {"frame_modes": ["performance"], "frame_evidence": 1}
+    return {"frame_modes": build["frame_modes"], "frame_evidence": 1}
 
 
 def build_info(build, variant, revision, original):

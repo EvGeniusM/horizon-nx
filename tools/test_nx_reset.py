@@ -1,5 +1,6 @@
 """Integration checks for the native bench-reset helper. Only temporary SD trees."""
 import hashlib
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -27,12 +28,14 @@ def digest(data):
 
 
 class FrameLaunch(ControlFixture, unittest.TestCase):
-    def profile(self, smoke, variant, *, evidence=False):
-        source = self.root / f"{smoke}-{variant}-{evidence}" / TARGET
+    def profile(self, smoke, variant, *, evidence=False, mode="performance", detailed=False):
+        source = self.root / f"{smoke}-{variant}-{evidence}-{mode}" / TARGET
         (self.city / "level.dat").write_bytes(b"seed")
         member = self.frame_member(evidence=evidence) if variant != "A" else None
-        atlas_bench.stage(source, self.frame_binary(evidence=evidence), member, self.city, variant, smoke, runtime=self.runtime,
-                          scenario="farm-idle-v1", mode="performance")
+        nro = self.frame_binary(evidence=evidence, detailed=detailed)
+        atlas_bench.stage(source, nro, member, self.city, variant, smoke, runtime=self.runtime,
+                          scenario="farm-idle-v1", mode=mode,
+                          cpu_epsilon_us=0 if mode != "performance" and not smoke else None)
         run = source.parent / "run"
         nx_profiles.new(source, run)
         boot = run / "boot"
@@ -52,26 +55,33 @@ class FrameLaunch(ControlFixture, unittest.TestCase):
         return Path(run.stdout.strip())
 
     def test_frame_requirements_round_trip(self):
-        for smoke in (False, True):
-            for variant in "ABC":
-                with self.subTest(smoke=smoke, variant=variant):
-                    root, boot = self.profile(smoke, variant, evidence=True)
-                    template = json.loads((root.parent.parent / TARGET / "bench.json").read_bytes())
-                    self.assertIn("frame_requirements", template)
-                    req = template["frame_requirements"]
-                    ids = ["appleskin_hzn", "zoom"] if variant == "A" else ["appleskin_hzn", "world_atlas", "zoom"]
-                    self.assertEqual([item["id"] for item in req["components"]], ids)
-                    expected = {"A": (None, None, None), "B": (True, 0, 0), "C": (True, 15, 1)}
-                    self.assertEqual((req["auto"], req["radar_mask"], req["expected_blips"]), expected[variant])
-                    self.assertEqual((req["backend"], req["render_path"]), ("deko3d", "wgpu"))
-                    launch = self.launch(root, boot)
-                    result = json.loads((launch / "bench.json").read_bytes())
-                    self.assertEqual(result["frame_requirements"], req)
-                    self.assertEqual(result["probes"], int(variant in ("B", "C")))
-                    self.assertNotEqual(result["capture"], template["capture"])
-                    reserved = json.loads((root.parent / "bench.json").read_bytes())
-                    self.assertNotEqual(result["capture"], reserved["capture"])
-                    self.assertEqual(reserved["frame_requirements"], req)
+        for smoke, variant, mode in product((False, True), "ABC", ("performance", "frames", "diagnostics")):
+            with self.subTest(smoke=smoke, variant=variant, mode=mode):
+                root, boot = self.profile(smoke, variant, evidence=True, mode=mode, detailed=True)
+                template = json.loads((root.parent.parent / TARGET / "bench.json").read_bytes())
+                self.assertIn("frame_requirements", template)
+                req = template["frame_requirements"]
+                ids = ["appleskin_hzn", "zoom"] if variant == "A" else ["appleskin_hzn", "world_atlas", "zoom"]
+                self.assertEqual([item["id"] for item in req["components"]], ids)
+                expected = {"A": (None, None, None), "B": (True, 0, 0), "C": (True, 15, 1)}
+                self.assertEqual((req["auto"], req["radar_mask"], req["expected_blips"]), expected[variant])
+                self.assertEqual((req["backend"], req["render_path"]), ("deko3d", "wgpu"))
+                launch = self.launch(root, boot)
+                result = json.loads((launch / "bench.json").read_bytes())
+                self.assertEqual(result["mode"], mode)
+                if mode == "performance":
+                    self.assertNotIn("frame_detail", result)
+                else:
+                    memory = mode == "diagnostics"
+                    self.assertEqual(result["frame_detail"], dict(
+                        cpu_epsilon_us=None if smoke else 0, gpu="frame_total",
+                        diagnostics=["memory"] if memory else [], memory_period_us=10_000_000 if memory else None))
+                self.assertEqual(result["frame_requirements"], req)
+                self.assertEqual(result["probes"], int(variant in ("B", "C")))
+                self.assertNotEqual(result["capture"], template["capture"])
+                reserved = json.loads((root.parent / "bench.json").read_bytes())
+                self.assertNotEqual(result["capture"], reserved["capture"])
+                self.assertEqual(reserved["frame_requirements"], req)
 
     def test_v3_launch_twice(self):
         for smoke in (False, True):
@@ -113,8 +123,10 @@ class FrameLaunch(ControlFixture, unittest.TestCase):
                 with self.subTest(smoke=smoke, evidence=evidence):
                     self.reject_changes(smoke, evidence)
 
-    def reject_changes(self, smoke, evidence):
-        root, boot = self.profile(smoke, "B", evidence=evidence)
+        self.reject_changes(False, True, "diagnostics")
+
+    def reject_changes(self, smoke, evidence, mode="performance"):
+        root, boot = self.profile(smoke, "B", evidence=evidence, mode=mode, detailed=mode != "performance")
         old = self.launch(root, boot)
         (old / "route.started").touch()
         (root / "play/options.txt").write_bytes(b"keep")
@@ -125,7 +137,9 @@ class FrameLaunch(ControlFixture, unittest.TestCase):
         original = (source / "route.json").read_bytes()
         new_cases = ("no_modes", "no_evidence", "boolean", "unknown", "empty", "wrong_mode", "missing",
                      "id", "hash", "runtime", "mask", "extra_id") if evidence else ()
-        for case in (*new_cases, "mode", "smoke", "variant", "capture", "command", "nbt", "marker", "extra",
+        detail_cases = ("no_detail", "old_modes", "bad_epsilon", "bad_gpu", "bad_period", "extra_source",
+                        "duplicate_modes") if mode != "performance" else ("unexpected_detail",)
+        for case in (*detail_cases, *new_cases, "mode_object", "mode", "smoke", "variant", "capture", "command", "nbt", "marker", "extra",
                      "probes", "world", "nro", "play", "build", "bench/horizon-mods.txt",
                      *atlas_bench.launch_files(smoke, True), "radar"):
             with self.subTest(case=case):
@@ -142,6 +156,24 @@ class FrameLaunch(ControlFixture, unittest.TestCase):
                     changed["sha256"][case] = digest(data)
                     if not case.startswith("bench/"):
                         (boot / case).write_bytes(data)
+                elif case == "mode_object":
+                    changed["mode"] = {mode: None}
+                elif case == "unexpected_detail":
+                    changed["frame_detail"] = None
+                elif case == "no_detail":
+                    del changed["frame_detail"]
+                elif case == "old_modes":
+                    changed["build"]["frame_modes"] = ["performance"]
+                elif case == "duplicate_modes":
+                    changed["build"]["frame_modes"].append("diagnostics")
+                elif case == "bad_epsilon":
+                    changed["frame_detail"]["cpu_epsilon_us"] = True
+                elif case == "bad_gpu":
+                    changed["frame_detail"]["gpu"] = "disabled"
+                elif case == "bad_period":
+                    changed["frame_detail"]["memory_period_us"] = 1
+                elif case == "extra_source":
+                    changed["frame_detail"]["diagnostics"].append("other")
                 elif case == "no_modes":
                     del changed["build"]["frame_modes"]
                 elif case == "no_evidence":

@@ -1,6 +1,7 @@
-"""Verify one local farm performance result against the PC launch inputs."""
+"""Verify one local farm frame result against the PC launch inputs."""
 
 import argparse
+from collections import Counter
 import json
 import math
 import re
@@ -11,6 +12,7 @@ import nx_profiles
 from nx_frame_evidence import (
     HOST_LOG, external_attempts, identity_errors, object_fields, read_evidence, valid_failure, validate_evidence,
 )
+from nx_frame_timing import breakdown
 from nx_frames import read_trace
 
 
@@ -54,7 +56,8 @@ def check_ready(trace, warmup, errors):
     client, server = [], []
     for c in trace.checks:
         if c.stage != "ready":
-            errors.add("unexpected non-ready check")
+            if trace.run.mode == "performance":
+                errors.add("unexpected non-ready check")
             continue
         (client if c.source == "client" else server).append(c.at_us)
         x, y, z, yaw, pitch = c.pose
@@ -82,16 +85,40 @@ def check_ready(trace, warmup, errors):
 
 def check_window(trace, meta, errors):
     run = trace.run
-    if (run.mode, run.variant, run.probes) != ("performance", meta["variant"], meta["probes"]):
+    if (run.mode, run.variant, run.probes) != (meta["mode"], meta["variant"], meta["probes"]):
         errors.add("trace mode, variant or probes differ from bench.json")
-    if run.capacities != (4096, 0, 0, 0, 5):
-        errors.add("unexpected performance capacities")
+    memory = meta["mode"] == "diagnostics" and not meta["smoke"]
+    capacities = ((4096, 0, 0, 0, 5) if meta["mode"] == "performance"
+                  else (4096, 96_000, 2048, 4096, 7 if memory else 5))
+    if run.capacities != capacities:
+        errors.add("unexpected frame capacities")
     if sum(f.wall_us for f in trace.frames) != run.duration_us:
         errors.add("frame times do not cover the recorded duration")
     deadline = run.start_us + (6_000_000 if meta["smoke"] else 30_000_000)
     if not trace.frames or not trace.frames[-1].start_us < deadline <= run.end_us:
         errors.add("window did not close at the first boundary reaching the deadline")
     check_ready(trace, 5_000_000 if meta["smoke"] else 15_000_000, errors)
+
+
+def summarize(timing, errors):
+    def group(quality, frames):
+        longest = max(((gap.duration_us, frame.id, gap.start_us)
+                       for frame in frames for gap in frame.gaps), default=None)
+        return dict(count=quality.count, wall_us=quality.wall_us, covered_us=quality.covered_us,
+                    coverage=quality.coverage, coverage_ok=quality.coverage_ok,
+                    cpu_complete=quality.cpu_complete, cpu_valid=quality.cpu_valid,
+                    clamped_jitter=quality.clamped_jitter, missing_cpu=quality.missing_cpu,
+                    coverage_warnings=[f.id for f in frames if f.coverage_warning],
+                    longest_gap=None if longest is None else dict(duration_us=longest[0], frame_id=longest[1],
+                                                                  start_us=longest[2]),
+                    gpu_statuses=dict(Counter(f.frame.gpu_status for f in frames)))
+
+    balance = [f.id for f in timing.frames if sum(f.self_us.values()) + f.unattributed_us != f.wall_us]
+    if balance:
+        errors.add("exclusive time balance mismatch")
+    return dict(p95_us=timing.p95_us, balance_errors=balance, cpu_complete=timing.long.cpu_complete,
+                coverage_ok=timing.coverage_ok, all_frames=group(timing.all_frames, timing.frames),
+                long=group(timing.long, [f for f in timing.frames if f.wall_us >= timing.p95_us]))
 
 
 def check_run(result: Path, template: Path) -> dict:
@@ -170,6 +197,13 @@ def check_run(result: Path, template: Path) -> dict:
             report.update(duration_us=trace.run.duration_us, variant=trace.run.variant)
             if meta:
                 check_window(trace, meta, errors)
+            if trace.run.mode != "performance":
+                report.update(mode=trace.run.mode, snapshots_ok=0, cpu=trace.run.cpu_source,
+                              epsilon_us=trace.run.epsilon_us, freq_hz=trace.run.freq_hz)
+                if trace.complete:
+                    timing = inspect("breakdown", lambda: breakdown(trace))
+                    if timing:
+                        report.update(summarize(timing, errors))
 
     if expected and "frame_evidence" in expected["build"]:
         if log is not None:
@@ -188,7 +222,7 @@ def check_run(result: Path, template: Path) -> dict:
                     report["warnings"].append("input unavailable; route diagnostics only")
                 if valid_failure(record.get("failure")):
                     report["failure"] = record["failure"]
-                issues = inspect(HOST_LOG, lambda: validate_evidence(record, meta, trace, digest))
+                issues = inspect(HOST_LOG, lambda: validate_evidence(record, meta, trace, digest, report=report))
                 if issues is not None:
                     errors.update(issues)
                     report["evidence_verified"] = not issues
@@ -198,7 +232,9 @@ def check_run(result: Path, template: Path) -> dict:
         errors.add("host evidence requires a matching template")
 
     report["eligible"] = (not errors and report["evidence_verified"] and not report["smoke"]
-                          and report["input"] == "neutral")
+                          and report["input"] == "neutral"
+                          and (meta["mode"] == "performance"
+                               or report["calibration"]["kind"] == "fixed" and report["cpu_complete"]))
     return dict(report, valid=not errors, errors=sorted(errors))
 
 

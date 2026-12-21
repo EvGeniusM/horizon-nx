@@ -152,12 +152,17 @@ printf '%s\\n' "$@" > "$ARGS"
         self.assertEqual(new_build.get("frame_modes"), ["performance"])
         self.assertEqual(new_build["frame_evidence"], 1)
         self.assertNotIn("frame_modes", nx_build.capabilities(self.root, "BASE"))
+        manifest.write_text(header + 'frame-modes = ["performance", "frames", "diagnostics"]\n' + evidence)
+        self.assertEqual(nx_build.capabilities(self.root, "M")["frame_modes"],
+                         ["performance", "frames", "diagnostics"])
         for bad_header in (header.replace("true", "false"), header.replace("3", "2"), header.replace("3", "3.0")):
             manifest.write_text(bad_header + modes + evidence)
             with self.subTest(header=bad_header), self.assertRaises(ValueError):
                 nx_build.capabilities(self.root, "M")
         for invalid in (modes, evidence, modes + "frame-evidence = true", modes + "frame-evidence = 2",
                         evidence + "frame-modes = []", evidence + 'frame-modes = ["frames"]',
+                        evidence + 'frame-modes = ["performance", "frames"]',
+                        evidence + 'frame-modes = ["performance", "frames", "frames"]',
                         evidence + 'frame-modes = ["performance", "performance"]'):
             manifest.write_text(header + invalid)
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):

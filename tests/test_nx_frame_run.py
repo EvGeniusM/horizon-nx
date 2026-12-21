@@ -25,14 +25,14 @@ finally:
 
 
 class FrameRun(ControlFixture, unittest.TestCase):
-    def result(self, variant, smoke, evidence=True):
-        folder = self.root / f"{variant}-{smoke}-{evidence}"
+    def result(self, variant, smoke, evidence=True, mode='performance', epsilon=None):
+        folder = self.root / f"{variant}-{smoke}-{evidence}-{mode}"
         folder.mkdir()
         source, run = folder / bench.FOLDER, folder / "run"
         member = self.frame_member(evidence=evidence) if variant != "A" else None
-        bench.stage(source, self.frame_binary(evidence=evidence), member, self.city, variant, smoke,
+        bench.stage(source, self.frame_binary(evidence=evidence, detailed=mode != "performance"), member, self.city, variant, smoke,
                     runtime=self.runtime,
-                    scenario="farm-idle-v1", mode="performance")
+                    scenario="farm-idle-v1", mode=mode, cpu_epsilon_us=epsilon)
         nx_profiles.new(source, run)
         template = run / "bench.json"
         meta = json.loads(template.read_bytes())
@@ -50,8 +50,8 @@ class FrameRun(ControlFixture, unittest.TestCase):
         log.write_text(f"Horizon: Atlas Bench capture {capture}\n")
         return result, template, meta
 
-    def capture(self, variant, smoke=False, evidence=True):
-        result, template, meta = self.result(variant, smoke, evidence)
+    def capture(self, variant, smoke=False, evidence=True, **kwargs):
+        result, template, meta = self.result(variant, smoke, evidence, **kwargs)
         count = 300 if smoke else 1500
         start = 16_000_000
         duration = count * 20_000
@@ -86,6 +86,197 @@ class FrameRun(ControlFixture, unittest.TestCase):
                                    queries=int(radar), min_entities=100 if radar else None,
                                    min_blips=int(radar), max_blips=int(radar), visible_peak=int(radar))
         return result, template, record
+
+    def detailed(self, mode="diagnostics", *, smoke=False, epsilon=7):
+        result, template, record = self.capture("B", smoke, mode=mode, epsilon=epsilon)
+        path = result / "frames-v1.csv"
+        checks = [line for line in path.read_text().splitlines() if line.startswith("check,")]
+        start, end = record["start_us"], record["end_us"]
+        memory = mode == "diagnostics" and not smoke
+        snapshot_ids = [7, 9] if memory else []
+        count = len(snapshot_ids)
+        frame_cpu = "thread_ticks,19200000," + str(epsilon if epsilon is not None else 10)
+        frames = [
+            f"run,nx-frame-v1,{result.name},{mode},farm-idle-v1,B,{start},{end-start},1,"
+            f"{frame_cpu},frame_total,4096,96000,2048,4096,{7 if memory else 5},"
+            + record["manifest_sha256"],
+            f"frame,0,{start},{end},drawn,1,0,0,ok,",
+            "gpu,0,frame_total,,,unsupported,",
+            f"span,main,1,,36,{start},{end},0,0,,,,,",
+            "span,main,2,1,3,16000001,16000050,0,0,,2,,,",
+            "span,main,3,2,12,16000002,16000045,0,0,,2,2,4,",
+            "span,main,4,3,40,16000005,16000020,0,0,,2,2,4,",
+            "span,main,5,1,12,16000060,16000090,0,0,,,2,5,",
+            f"span,server,9223372036854775809,,20,{start},{end},1,1,,1,,,",
+        ]
+        snapshots = []
+        for ordinal, sid in enumerate(snapshot_ids, 1):
+            t = start + ordinal * 10_000_000
+            frames.extend([f"span,main,{sid-1},1,4,{t},{t+80},0,0,,,,,",
+                           f"span,main,{sid},{sid-1},14,{t+10},{t+70},0,0,,,,,"])
+            checks.append(f"check,snapshot,{t+10},,,,,,,,,0,memory,{sid},{ordinal},ok")
+            snapshots.append(dict(ordinal=ordinal, at_us=t+10, end_us=t+70, span_id=sid, status="ok"))
+
+        def source(phase, rows=1, hook=None, zero=0):
+            return dict(phase=phase, rows=rows, starts=rows+zero, clipped_start=0, zero_us=zero,
+                        mod_id=None if hook is None else 2, hook_id=hook)
+
+        sources = [source(36), source(3), source(12, hook=4), source(40, 1, 4, 1),
+                   source(12, hook=5), source(12, 0, 6, 1)]
+        if count:
+            sources.extend([source(4, count), source(14, count)])
+        n, k = 5 + 2 * count, len(checks)
+        footer = f"end,{result.name},{end},1,{n+1},1,{k},0,0,0,0,0,1,{n},1,1,{k},complete"
+        path.write_text("\n".join([*frames, *checks, footer, ""]))
+        lanes = dict(main=dict(confirmed=True, starts=n+2, rows=n, zero_us=2, clipped_start=0,
+                               lost=0, output_peak=n, stack_peak=4, transition_peak=0),
+                     server=dict(confirmed=True, starts=0, rows=1, zero_us=0, clipped_start=1,
+                                 lost=0, output_peak=1, stack_peak=1, transition_peak=0))
+        sampled = [dict(calls=int(i < 3), replies=0) for i in range(4)]
+        pairs = [[dict(calls=0, replies=0) for _ in range(4)] for _ in range(4)]
+        pairs[0][0] = dict(calls=1, replies=2)
+        record.update(mode=mode, cpu="thread_ticks", gpu="frame_total", gpu_coverage="unknown",
+                      gpu_support=False, gpu_statuses={"unsupported": 1}, snapshots=snapshots, lanes=lanes,
+                      hook_names={"4": "client_tick_post", "5": "render_frame_pre", "6": "render_gui_post"},
+                      sources=sources, sampled=sampled, pairs=pairs,
+                      wait_sources={k: dict(status="unobserved") for k in ("events", "server")},
+                      calibration=dict(kind="fixed", freq_hz=19200000, epsilon_us=epsilon))
+        return result, template, record
+
+    def test_detailed_evidence_and_snapshots(self):
+        result, template, record = self.detailed()
+        path, host = result / "frames-v1.csv", result / "logs/frame-host-v1.jsonl"
+        original = path.read_text()
+
+        def check(data, trace=original):
+            host.write_text(json.dumps(data) + "\n")
+            path.write_text(trace)
+            return check_run(result, template)
+
+        report = check(record)
+        self.assertTrue(all(report[k] for k in ("complete", "valid", "evidence_verified", "eligible")), report)
+        self.assertEqual(report["balance_errors"], [])
+        self.assertEqual(report["snapshots_ok"], 2)
+        self.assertTrue(report["cpu_complete"] and report["coverage_ok"])
+        for group in ("all_frames", "long"):
+            self.assertEqual(report[group]["cpu_valid"], 1)
+            self.assertEqual(report[group]["gpu_statuses"], {"unsupported": 1})
+        host.unlink()
+        self.assertFalse(check_run(result, template)["valid"])
+        for part in ("span,server", "gpu,", "check,snapshot", "span,main,3,", "end,"):
+            partial = check(record, "".join(l for l in original.splitlines(True) if not l.startswith(part)))
+            self.assertFalse(partial["valid"] or "all_frames" in partial, partial)
+        for before, after in ((",7,1,ok", ",7,3,ok"), ("snapshot,26000010", "snapshot,26000011"),
+                              (",3,40,", ",2,40,"), (",2,4,", ",1,4,"), (",1,0,0,ok,", ",2,0,0,ok,"),
+                              ("19200000,7", "19200000,8"), ("thread_ticks", "deprecated")):
+            with self.subTest(before=before):
+                self.assertFalse(check(record, original.replace(before, after, 1))["valid"])
+        for keys, value in ((("atlas", "radar_mask"), 15), (("components",), record["components"][1:]),
+                            (("lanes", "server", "confirmed"), False), (("snapshots", 0, "span_id"), 8),
+                            (("snapshots", 0, "status"), "missed"), (("gpu_support",), True),
+                            (("sources", 3, "zero_us"), 0), (("sampled", 0, "calls"), 2),
+                            (("pairs", 0, 0, "replies"), 1), (("calibration", "epsilon_us"), 8),
+                            (("hook_names", "4"), "unknown"), (("wait_sources", "server", "pairs"), 1)):
+            data = json.loads(json.dumps(record))
+            child = data
+            for key in keys[:-1]:
+                child = child[key]
+            child[keys[-1]] = value
+            with self.subTest(keys=keys):
+                self.assertFalse(check(data)["valid"])
+        unavailable = dict(record, cpu="unavailable", calibration=dict(
+            kind="unavailable", thread_ticks_error=12, deprecated_error=13))
+        no_cpu = check(unavailable, original.replace("thread_ticks,19200000,7", "unavailable,,")
+                       .replace(",0,ok,", ",,unavailable,", 1))
+        self.assertTrue(no_cpu["valid"], no_cpu)
+        self.assertFalse(no_cpu["cpu_complete"] or no_cpu["eligible"])
+        self.assertEqual(no_cpu["long"]["missing_cpu"], [0])
+
+        with patch("nx_frame_timing.account", side_effect=ValueError("inconsistent time")):
+            broken = check(record)
+            self.assertFalse(broken["valid"])
+            self.assertEqual(broken["frames"], 1)
+            self.assertIn("inconsistent time", str(broken["errors"]))
+        meta = json.loads(template.read_bytes())
+        meta["frame_detail"]["cpu_epsilon_us"] = 8
+        template.write_bytes(nx_profiles.encode(meta))
+        self.assertFalse(check(record)["valid"])
+
+    def test_unreported_snapshot_calls_and_wrong_slots(self):
+        for mode, smoke in (("diagnostics", False), ("diagnostics", True), ("frames", False)):
+            result, template, record = self.detailed(mode, smoke=smoke)
+            host = result / "logs/frame-host-v1.jsonl"
+            path = result / "frames-v1.csv"
+            trace = path.read_text()
+            if record["snapshots"]:
+                # Preserve all links and counters but move control entry just before its due time.
+                path.write_text(trace.replace(",4,26000000,26000080,", ",4,25999999,26000080,"))
+                host.write_text(json.dumps(record) + "\n")
+                self.assertFalse(check_run(result, template)["valid"])
+                path.write_text(trace)
+                source = next(s for s in record["sources"] if s["phase"] == 14)
+            else:
+                source = dict(phase=14, mod_id=None, hook_id=None, starts=0, zero_us=0, clipped_start=0, rows=0)
+                record["sources"].append(source)
+            for key in ("starts", "zero_us"):
+                source[key] += 1
+                record["lanes"]["main"][key] += 1
+            host.write_text(json.dumps(record) + "\n")
+            with self.subTest(mode=mode, smoke=smoke):
+                self.assertFalse(check_run(result, template)["valid"])
+
+    def test_long_frames_and_measured_wait(self):
+        result, template, record = self.detailed("frames")
+        path, host = result / "frames-v1.csv", result / "logs/frame-host-v1.jsonl"
+        trace = path.read_text().replace("frame,0,16000000,46000000,drawn,1,0,0,ok,",
+                                         "frame,0,16000000,17000000,drawn,1,0,,read_error,\n"
+                                         "frame,1,17000000,46000000,drawn,0,0,29000000,clamped_jitter,556800096")
+        trace = trace.replace("gpu,0,frame_total,,,unsupported,",
+                              "gpu,0,frame_total,,500,ok,1\ngpu,1,frame_total,,,pending_at_close,")
+        trace = trace.replace(",36,16000000,46000000,", ",36,16000000,44520000,")
+        trace = trace.replace("46000000,1,6,1,5,0,0,0,0,0,1,5,1,1,5,", "46000000,2,6,2,5,0,0,0,0,0,2,5,1,2,5,")
+        path.write_text(trace)
+        record.update(gpu_support=True, gpu_coverage="partial", gpu_statuses={"ok": 1, "pending_at_close": 1})
+        record["sources"].append(dict(phase=34, mod_id=None, hook_id=None,
+                                      starts=1, zero_us=1, clipped_start=0, rows=0))
+        record["lanes"]["main"].update(starts=8, zero_us=3)
+        record["wait_sources"]["server"] = dict(status="measured", pairs=1)
+        host.write_text(json.dumps(record) + "\n")
+        report = check_run(result, template)
+        self.assertTrue(report["valid"] and report["cpu_complete"], report)
+        self.assertEqual(report["balance_errors"], [])
+        self.assertEqual(report["all_frames"]["missing_cpu"], [0])
+        self.assertTrue(report["all_frames"]["coverage_ok"])
+        self.assertFalse(report["long"]["coverage_ok"] or report["coverage_ok"])
+        self.assertEqual(report["long"]["clamped_jitter"], 1)
+        self.assertEqual(report["long"]["coverage_warnings"], [1])
+        self.assertEqual(report["long"]["longest_gap"]["duration_us"], 1_480_000)
+        self.assertEqual(report["long"]["gpu_statuses"], {"pending_at_close": 1})
+        record["wait_sources"]["server"]["pairs"] = 0
+        host.write_text(json.dumps(record) + "\n")
+        self.assertFalse(check_run(result, template)["valid"])
+
+    def test_detailed_smoke_and_pilot(self):
+        for mode in ("frames", "diagnostics"):
+            result, template, record = self.detailed(mode, smoke=True, epsilon=None)
+            host, path = result / "logs/frame-host-v1.jsonl", result / "frames-v1.csv"
+            trace = path.read_text().replace("unsupported", "pending_at_close")
+            path.write_text(trace)
+            record.update(gpu_support=True, gpu_statuses={"pending_at_close": 1})
+            busy = dict(kind="busy", requested_us=1000, wall_us=1000, delta_ticks=19392, error=None)
+            sleep = dict(kind="sleep", requested_us=10000, wall_us=10100, delta_ticks=1920, error=None)
+            record["calibration"].update(kind="pilot", epsilon_us=10, pairs=[busy]*32 + [sleep]*4)
+            for ticks, valid in ((19392, True), (0, False)):
+                busy["delta_ticks"] = ticks
+                host.write_text(json.dumps(record) + "\n")
+                report = check_run(result, template)
+                self.assertTrue(report["valid"], report)
+                self.assertEqual(report["calibration"]["pilot_ok"], valid)
+                self.assertEqual(report["calibration"]["sleep_off_cpu_us"], [10000]*4)
+                self.assertEqual(report["calibration"]["max_busy_excess_us"], 10 if valid else 0)
+                self.assertFalse(report["eligible"] or report["snapshots_ok"])
+            path.write_text(trace.replace(",4096,5,", ",4096,7,"))
+            self.assertFalse(check_run(result, template)["valid"])
 
     def test_offline_logs_require_new_template(self):
         for evidence in (True, False):

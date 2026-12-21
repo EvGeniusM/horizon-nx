@@ -60,6 +60,24 @@ class FrameProfiles(ControlFixture, unittest.TestCase):
                 nx_profiles.archive(run, self.root / "boot", reusable=True)
             self.assertFalse((self.root / "boot").exists())
 
+    def test_frame_detail_rechecked_before_new(self):
+        source = self.root / "template"
+        atlas_bench.stage(source, self.frame_binary(evidence=True, detailed=True), None,
+                          self.city, "A", True, runtime=self.runtime, scenario="farm-idle-v1", mode="frames")
+        path = source / "bench.json"
+        original = json.loads(path.read_bytes())
+        detail, build = original["frame_detail"], original["build"]
+        for change in (dict(mode="performance"), dict(mode="diagnostics"), dict(frame_detail=None),
+                       dict(build=dict(build, frame_modes=["performance"])),
+                       *(dict(frame_detail=dict(detail, cpu_epsilon_us=x)) for x in (False, 1.0, -1, 2**64)),
+                       dict(frame_detail=dict(detail, memory_period_us=10_000_000)),
+                       dict(frame_detail=dict(detail, gpu="disabled")),
+                       dict(frame_detail=dict(detail, cpu="thread_ticks"))):
+            path.write_bytes(nx_profiles.encode(original | change))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                nx_profiles.new(source, self.root / "run")
+            self.assertFalse((self.root / "run").exists())
+
     def test_frame_requirements_recheck(self):
         source = self.root / "template"
         atlas_bench.stage(source, self.frame_binary(evidence=True), self.frame_member(evidence=True),

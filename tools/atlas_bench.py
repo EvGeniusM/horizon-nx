@@ -126,6 +126,14 @@ def profile_folder(folder):
     return folder
 
 
+def frame_detail(mode, epsilon):
+    if epsilon is not None and (type(epsilon) is not int or not 0 <= epsilon < 2**64):
+        raise ValueError("Expected an unsigned 64-bit CPU tolerance")
+    memory = mode == "diagnostics"
+    return dict(cpu_epsilon_us=epsilon, gpu="frame_total", diagnostics=["memory"] if memory else [],
+                memory_period_us=10_000_000 if memory else None)
+
+
 def route_for_manifest(meta: dict) -> dict:
     variant, smoke = meta["variant"], meta["smoke"]
     farm, capture = meta.get("farm"), meta.get("capture")
@@ -133,7 +141,7 @@ def route_for_manifest(meta: dict) -> dict:
     if version == 3:
         build = meta.get("build") or {}
         if (type(version) is not int or farm != "dense" or variant not in ("A", *atlas_farm.ATLAS)
-                or meta.get("scenario") != "farm-idle-v1" or meta.get("mode") != "performance"
+                or meta.get("scenario") != "farm-idle-v1" or meta.get("mode") not in atlas_farm.FRAME_MODES
                 or type(smoke) is not bool or type(meta.get("probes")) is not int
                 or meta["probes"] != int(variant in atlas_farm.ATLAS)
                 or not isinstance(capture, str) or not re.fullmatch(f"dense_{variant}_[0-9a-f]{{32}}", capture)):
@@ -141,8 +149,20 @@ def route_for_manifest(meta: dict) -> dict:
         if (not isinstance(build, dict) or type(build.get("frame_route_version")) is not int
                 or build["frame_route_version"] != 3 or build.get("capture_log") is not True):
             raise ValueError("Frame route v3 requires a matching build.json with capture logging")
+        modes = atlas_farm.frame_capabilities(build).get("frame_modes", ["performance"])
+        if meta["mode"] not in modes:
+            raise ValueError("Frame mode unsupported by this build")
+        if meta["mode"] == "performance":
+            if "frame_detail" in meta:
+                raise ValueError("Unexpected frame_detail")
+        else:
+            detail = meta.get("frame_detail")
+            if (not isinstance(detail, dict)
+                    or detail != frame_detail(meta["mode"], detail.get("cpu_epsilon_us"))
+                    or type(detail["memory_period_us"]) not in (int, type(None))):
+                raise ValueError("Unexpected frame_detail")
         return atlas_farm.idle_route(capture, smoke)
-    if {"scenario", "mode", "probes", "frame_requirements"}.intersection(meta):
+    if {"scenario", "mode", "probes", "frame_requirements", "frame_detail"}.intersection(meta):
         raise ValueError("Frame fields require route v3")
     return route(smoke, variant in atlas_farm.ATLAS, farm=farm, capture=capture, route_version=version)
 
@@ -280,13 +300,16 @@ def benchmark_nro(nro, release):
     return binary
 
 
-def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None, scenario=None, mode=None):
+def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None, scenario=None, mode=None,
+          cpu_epsilon_us=None):
     """Never merge a save or replace a user's game, even on a retry."""
     idle = scenario is not None or mode is not None
+    if cpu_epsilon_us is not None and mode not in ("frames", "diagnostics"):
+        raise ValueError("--cpu-epsilon-us requires a detailed frame mode")
     if idle:
-        if (scenario != "farm-idle-v1" or mode != "performance" or farm not in (None, "dense")
+        if (scenario != "farm-idle-v1" or mode not in atlas_farm.FRAME_MODES or farm not in (None, "dense")
                 or variant not in ("A", *atlas_farm.ATLAS) or (variant == "A" and member is not None)):
-            raise ValueError("Expected farm-idle-v1 performance with dense A/B/C and Atlas only for B/C")
+            raise ValueError("Expected farm-idle-v1 with dense A/B/C and Atlas only for B/C")
         farm = "dense"
     else:
         folder, game = create_profile(folder)
@@ -313,6 +336,8 @@ def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None,
         metadata.update(farm=farm, capture=capture_id(farm, variant), route_version=atlas_farm.VERSION)
     if idle:
         metadata.update(scenario=scenario, mode=mode, route_version=3, probes=int(variant in atlas_farm.ATLAS))
+        if mode != "performance":
+            metadata["frame_detail"] = frame_detail(mode, cpu_epsilon_us)
     script = route_for_manifest(metadata)
 
     if idle:
@@ -745,7 +770,8 @@ def main():
     prepare.add_argument("city", type=Path)
     prepare.add_argument("--runtime", type=Path, required=True, help="Horizon/horizon-wasm-std.wasm from SD")
     prepare.add_argument("--scenario", choices=("farm-idle-v1",))
-    prepare.add_argument("--mode", choices=("performance",))
+    prepare.add_argument("--mode", choices=atlas_farm.FRAME_MODES)
+    prepare.add_argument("--cpu-epsilon-us", type=int, help="fixed CPU tolerance, omit for calibration pilot")
     prepare.add_argument("--smoke", action="store_true", help="short route on an isolated emulator SD")
     report = commands.add_parser("report")
     report.add_argument("file", type=Path)
@@ -783,7 +809,8 @@ def main():
             prepare.error(f"{args.variant} requires the instrumented World Atlas package")
         try:
             stage(args.folder, args.nro, args.member, args.city, args.variant, args.smoke,
-                  runtime=args.runtime, farm=args.farm, scenario=args.scenario, mode=args.mode)
+                  runtime=args.runtime, farm=args.farm, scenario=args.scenario, mode=args.mode,
+                  cpu_epsilon_us=args.cpu_epsilon_us)
         except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
             prepare.error(str(exc))
     else:

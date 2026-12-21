@@ -224,7 +224,7 @@ def new(template, run):
 def farm_capture(meta):
     if meta.get("route_version") == 3:
         return atlas_bench.validate_manifest(meta)["capture"]
-    if {"scenario", "mode", "probes", "frame_requirements"}.intersection(meta):
+    if {"scenario", "mode", "probes", "frame_requirements", "frame_detail"}.intersection(meta):
         raise ValueError("Frame fields require route v3")
     farm, variant, capture = meta["farm"], meta["variant"], meta["capture"]
     if (farm not in ("dense", "sparse") or variant not in VARIANTS

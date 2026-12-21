@@ -17,6 +17,8 @@ use pack::Pack;
 
 #[path = "atlas_session/frame_profile.rs"]
 mod frame_profile;
+#[cfg(target_os = "horizon")]
+pub use frame_profile::{FrameDetail, FrameMode};
 pub use frame_profile::{FrameLaunch, FrameRequirements};
 
 const MARK: &str = ".atlas-play-v1";
@@ -168,9 +170,15 @@ impl Session {
                     || (!smoke
                         && meta["route_version"] == 2
                         && meta["smoke"] == false
-                        && ["scenario", "mode", "probes", "frame_requirements"]
-                            .iter()
-                            .all(|key| meta.get(*key).is_none())))
+                        && [
+                            "scenario",
+                            "mode",
+                            "probes",
+                            "frame_requirements",
+                            "frame_detail",
+                        ]
+                        .iter()
+                        .all(|key| meta.get(*key).is_none())))
                 && old.strip_prefix(&prefix).is_some_and(|id| {
                     id.len() == 32.min(43 - prefix.len())
                         && id
@@ -203,6 +211,14 @@ impl Session {
         let frame = v3
             .then(|| frame_profile::validate(&meta, &profile, smoke, &mark, &route))
             .transpose()?;
+        // Until Session owns the detailed tracks, never silently record performance.
+        #[cfg(target_os = "horizon")]
+        if let Some(frame) = &frame {
+            check(
+                frame.mode == FrameMode::Performance,
+                "detailed frame recording is not connected",
+            )?;
+        }
         let game = root.join("play");
         scratch(&game)?;
         for dir in profile.index.dirs.iter().chain(&seed.index.dirs) {
@@ -250,12 +266,14 @@ impl Session {
         let manifest = serde_json::to_vec_pretty(&meta)?;
         File::create_new(result.join("route.json"))?.write_all(route.as_bytes())?;
         File::create_new(result.join("bench.json"))?.write_all(&manifest)?;
-        let frame = frame.map(|(variant, probes, requirements)| FrameLaunch {
-            requirements,
+        let frame = frame.map(|profile| FrameLaunch {
+            mode: profile.mode,
+            detail: profile.detail,
+            requirements: profile.requirements,
             capture: id,
-            variant,
+            variant: profile.variant,
             smoke,
-            probes,
+            probes: profile.probes,
             manifest_sha256: Sha256::digest(&manifest).into(),
             route_sha256: route_hash.into(),
             result: result.clone(),

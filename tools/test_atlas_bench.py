@@ -187,7 +187,7 @@ class ControlFixture:
             (folder / "build.json").write_text(json.dumps(build))
         return nro
 
-    def frame_binary(self, *, evidence=False, version='1.2.3', override_id=None):
+    def frame_binary(self, *, evidence=False, detailed=False, version='1.2.3', override_id=None):
         mods = bench.ryujinx.MODS.copy()
         for name in bench.atlas_farm.common_mods():
             if evidence:
@@ -203,6 +203,8 @@ class ControlFixture:
         build = json.loads(path.read_text())
         if evidence:
             build.update(frame_modes=["performance"], frame_evidence=1)
+            if detailed:
+                build["frame_modes"] += ["frames", "diagnostics"]
             build["features"].append("deko3d")
         path.write_text(json.dumps(dict(build, frame_route_version=3, capture_log=True)))
         return nro
@@ -298,6 +300,8 @@ class ControlProfileTest(ControlFixture, unittest.TestCase):
 
         for flags in (pair[:2], pair[2:], pair + ["--farm", "sparse"], pair[:-1] + ["frames"]):
             reject("A", flags)
+        reject("A", pair[:-1] + ["diagnostics"])
+        reject("A", pair + ["--cpu-epsilon-us", "0"])
         for variant in ("BASE", "M0", "B"):
             reject(variant, pair)
         reject("C", pair, self.runtime)
@@ -322,6 +326,18 @@ class ControlProfileTest(ControlFixture, unittest.TestCase):
             path.write_text(json.dumps(build))
             with self.subTest(field=field, value=value):
                 reject("A", pair)
+        path.write_text(json.dumps(valid))
+        for mode in ("frames", "diagnostics"):
+            reject("A", pair[:-1] + [mode])
+        self.frame_binary(evidence=True, detailed=True)
+        for value in ("-1", str(2**64), "1.5"):
+            reject("A", pair[:-1] + ["frames", "--cpu-epsilon-us", value])
+        self.stage_idle("stage", folder, nro, self.city, "--runtime", self.runtime, "--variant", "A",
+                        *pair[:-1], "frames", "--cpu-epsilon-us", str(2**64 - 1))
+        meta = json.loads((folder / "bench.json").read_bytes())
+        self.assertEqual(meta["frame_detail"], dict(cpu_epsilon_us=2**64 - 1, gpu="frame_total",
+                                                  diagnostics=[], memory_period_us=None))
+        folder = self.root / "other" / bench.FOLDER
         self.binary("0.3.6M")
         reject("A", pair)
 
