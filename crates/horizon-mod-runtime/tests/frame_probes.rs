@@ -532,3 +532,59 @@ fn wrong_component_cannot_close_a_parent_pair() {
         assert_eq!(close(run), Err(ProbeError::Source));
     });
 }
+
+#[test]
+fn mandatory_replies_require_their_dispatch_even_without_pairs() {
+    use horizon_mod_runtime::frame_bench::{live, spans::*};
+    use std::time::Instant;
+    isolated(|| {
+        for target in [Hook::Hud, Hook::Frame, Hook::Tick] {
+            for fault in [None, Some("component"), Some("hook"), Some("absent")] {
+                let run = start();
+                let origin = Instant::now();
+                live::arm(
+                    run,
+                    origin,
+                    Track::new(
+                        Lane::Main,
+                        Limits {
+                            spans: 4,
+                            depth: 2,
+                            transition: 0,
+                        },
+                    ),
+                )
+                .unwrap();
+                live::register_components(&["one", "world_atlas"]).unwrap();
+                live::edge(run, Edge::Open, 0).unwrap();
+                call(Hook::Other);
+                for (kind, name) in [
+                    (Hook::Tick, "client_tick_post"),
+                    (Hook::Frame, "render_frame_pre"),
+                    (Hook::Hud, "render_gui_post"),
+                ] {
+                    let _dispatch = match (kind == target, fault) {
+                        (true, Some("component")) => Some(live::component("one", Some(name))),
+                        (true, Some("hook")) => Some(live::component("world_atlas", Some("other"))),
+                        (true, Some("absent")) => None,
+                        _ => Some(live::component("world_atlas", Some(name))),
+                    };
+                    call(kind);
+                }
+                let result = close(run);
+                live::edge(
+                    run,
+                    Edge::Close,
+                    live::at_us(origin, Instant::now()).unwrap() + 1,
+                )
+                .unwrap();
+                live::take(run).unwrap();
+                if fault.is_some() {
+                    assert_eq!(result, Err(ProbeError::Source), "{target:?} {fault:?}");
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
+    });
+}

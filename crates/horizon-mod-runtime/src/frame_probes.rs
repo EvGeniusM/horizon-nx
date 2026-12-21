@@ -486,7 +486,14 @@ pub fn enter(kind: Hook) -> CallGuard {
                 Hook::Hud => Some("render_gui_post"),
                 Hook::Other => None,
             };
-            call.component = live::component_id(s.run, "world_atlas", hook);
+            match live::component_id(s.run, "world_atlas", hook) {
+                Ok(component) => call.component = component,
+                Err(_) => {
+                    // Keep the failed call on the stack so its messages never
+                    // advance a parent, even if it has no internal pairs.
+                    s.fail(ProbeError::Source);
+                }
+            }
         }
         s.stack[s.depth] = call;
         s.depth += 1;

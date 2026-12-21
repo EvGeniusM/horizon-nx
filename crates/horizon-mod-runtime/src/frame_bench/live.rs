@@ -340,18 +340,31 @@ fn probe_phase(phase: Phase) -> bool {
 
 /// Capture the enclosing dispatch once per invocation. Other exports can
 /// legitimately have no dispatch, but their pairs still need an owner.
-pub(crate) fn component_id(run: RunId, id: &str, hook: Option<&str>) -> Option<u64> {
+pub(crate) fn component_id(
+    run: RunId,
+    id: &str,
+    hook: Option<&str>,
+) -> Result<Option<u64>, CaptureError> {
     STATE.with_borrow(|state| {
-        let main = state.main.as_ref().filter(|m| m.run == run)?;
-        let meta = main.track.active().last()?.meta;
-        if meta.phase != Phase::ModCall
-            || main.components[meta.mod_id? as usize - 1].as_ref() != id
-            || (hook.is_some()
-                && hook != Some(main.sources.as_ref()?.hooks[meta.hook_id? as usize - 1]))
-        {
-            return None;
+        let Some(main) = state.main.as_ref().filter(|m| m.track.end_us.is_none()) else {
+            return Ok(None);
+        };
+        let dispatch = main.track.active().last().map(|s| s.meta).filter(|meta| {
+            main.run == run
+                && meta.phase == Phase::ModCall
+                && meta
+                    .mod_id
+                    .is_some_and(|module| main.components[module as usize - 1].as_ref() == id)
+        });
+        if let Some(expected) = hook {
+            let name = dispatch
+                .and_then(|m| m.hook_id)
+                .and_then(|index| main.sources.as_ref()?.hooks.get(index as usize - 1));
+            if name.copied() != Some(expected) {
+                return Err(CaptureError::InvalidState);
+            }
         }
-        Some(meta.id)
+        Ok(dispatch.map(|meta| meta.id))
     })
 }
 
