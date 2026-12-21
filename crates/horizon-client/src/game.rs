@@ -11097,7 +11097,7 @@ impl<'a> Game<'a> {
             repro: Default::default(),
             profile: profile_capture::Profile::new(slow_frame_ms),
             #[cfg(any(test, target_os = "horizon"))]
-            frame_session,
+            frame_session: frame_session.map(frame_session::Launch::attach),
             tick_script: tick_script::TickScript::from_env(),
             agent: agent::Agent::default(),
             view_frustum: None,

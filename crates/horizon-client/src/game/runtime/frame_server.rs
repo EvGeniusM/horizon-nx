@@ -37,6 +37,7 @@ const ABORT: u64 = 1 << 61;
 struct Shared {
     state: AtomicU64,
     open_us: AtomicU64,
+    checkpoint_us: AtomicU64,
     close_us: AtomicU64,
     abort_us: AtomicU64,
     armed: AtomicBool,
@@ -73,6 +74,9 @@ impl ServerLink {
     // Estimate for Arc bookkeeping, the post closure and queue, and the
     // channel internals excluding the one preallocated Reply slot above.
     pub(super) const CHANNEL_RESERVE: usize = 4096;
+
+    #[cfg(test)]
+    pub(super) const SHARED_BYTES: usize = size_of::<Shared>();
 
     pub(super) fn empty_track() -> Track {
         Track::new(
@@ -164,6 +168,11 @@ impl ServerLink {
             Edge::Open if seq & OPEN == 0 => {
                 s.open_us.store(at_us, Relaxed);
                 next |= OPEN;
+            }
+            Edge::Advance if seq & OPEN != 0 && seq & CLOSE == 0 => {
+                // Commit T before clearing ANNOUNCED. Only the latest
+                // accepted T can cut the tail of an interrupted recording.
+                s.checkpoint_us.store(at_us, Release);
             }
             Edge::Close if seq & OPEN != 0 && seq & CLOSE == 0 => {
                 s.close_us.store(at_us, Relaxed);
@@ -273,6 +282,12 @@ impl Owner {
                 self.apply(Edge::Open, open)?;
                 self.opened = true;
             }
+        }
+        if self.opened && !self.closed {
+            // Observe before flushing pending calls. This can include a
+            // boundary newer than the event timestamp read by our caller.
+            self.track
+                .checkpoint(self.shared.checkpoint_us.load(Acquire));
         }
         if !self.closed && seq & CLOSE != 0 {
             let close = self.shared.close_us.load(Relaxed);

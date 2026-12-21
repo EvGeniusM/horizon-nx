@@ -119,6 +119,34 @@ fn failed(e: impl std::fmt::Debug) -> io::Error {
 #[cfg(target_os = "horizon")]
 static RESULT_CLAIMED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
+pub(super) struct Launch(Option<Box<Session>>);
+
+impl Launch {
+    pub(super) fn new(owner: &std::sync::OnceLock<()>, session: Session) -> io::Result<Self> {
+        owner
+            .set(())
+            .map_err(|_| failed("result already claimed"))?;
+        Ok(Self(Some(Box::new(session))))
+    }
+
+    pub(super) fn attach(mut self) -> Box<Session> {
+        self.0.take().unwrap()
+    }
+}
+
+// Game construction can still fail after reserving the result. The entry
+// fallback no longer owns it, so report loading failure until Game takes over.
+impl Drop for Launch {
+    fn drop(&mut self) {
+        if let Some(session) = &mut self.0 {
+            session.fail_once(FailureCode::Loading);
+            if let Err(err) = session.finish(Reason::Incomplete) {
+                log::error!("Atlas Bench startup record failed: {err}");
+            }
+        }
+    }
+}
+
 pub(super) fn record_startup_failure(
     owner: &std::sync::OnceLock<()>,
     result: &std::path::Path,
@@ -215,13 +243,12 @@ impl Session {
         }
     }
     #[cfg(target_os = "horizon")]
-    pub(super) fn launch() -> crate::Result<Option<Box<Self>>> {
+    pub(super) fn launch() -> crate::Result<Option<Launch>> {
         let Some(f) = crate::atlas_session::frame_launch() else {
             return Ok(None);
         };
         let meta = launch_metadata(f)?;
-        let _ = RESULT_CLAIMED.set(());
-        let mut session = Self::new(
+        let session = Self::new(
             Metadata { ..meta },
             f.smoke,
             launch_mode(f),
@@ -229,7 +256,9 @@ impl Session {
             f.result.clone(),
             f.route_sha256,
         );
+        let mut pending = Launch::new(&RESULT_CLAIMED, session)?;
         if let Some(req) = &f.requirements {
+            let session = pending.0.as_mut().unwrap();
             let bytes = req
                 .components
                 .iter()
@@ -253,7 +282,7 @@ impl Session {
                 (expected, req.runtime_sha256.clone())
             })?;
         }
-        Ok(Some(Box::new(session)))
+        Ok(Some(pending))
     }
     // Never clone unbounded version strings just to reject the profile.
     pub(super) fn bind_evidence(
@@ -456,12 +485,14 @@ impl Session {
         if self.failure.is_some() {
             return;
         }
-        // A guest may already have failed before this input/exit event.
-        let code = if self.losses() {
-            FailureCode::Overflow
-        } else {
-            self.pending_probe_error().unwrap_or(code)
-        };
+        // The guest may already have failed before this input, loss or exit.
+        let code = self.pending_probe_error().unwrap_or_else(|| {
+            if self.losses() {
+                FailureCode::Overflow
+            } else {
+                code
+            }
+        });
         let stage = match self.stage {
             Stage::Armed | Stage::Server | Stage::Client => FailureStage::Setup,
             Stage::AwaitSource => FailureStage::Activation,
@@ -592,11 +623,14 @@ impl Session {
         client_check: impl FnOnce(&Farm) -> Result<Check, FarmError>,
     ) -> io::Result<()> {
         let at = now.at_us;
-        if !self.opened
-            && let Some(code) = self.pending_probe_error()
-        {
-            self.publish(spans::Edge::Cancel, at)?;
-            return Err(self.reject(code));
+        if let Some(code) = self.pending_probe_error() {
+            if !self.opened {
+                self.publish(spans::Edge::Cancel, at)?;
+                return Err(self.reject(code));
+            }
+            // Keep recording the whole window after a probe error. A later
+            // capacity loss is still visible in the CSV footer.
+            self.fail_once(code);
         }
         let attempt = self.window.boundary(now);
         // No validation, farm command or I/O between the decision and publication.
@@ -605,6 +639,7 @@ impl Session {
                 self.opened = true;
                 spans::Edge::Open
             }
+            Ok(Edge::Advanced) => spans::Edge::Advance,
             Ok(Edge::Closed) => spans::Edge::Close,
             _ => spans::Edge::Cancel,
         };
@@ -709,6 +744,12 @@ impl Session {
     }
 
     pub(super) fn record_snapshot(&mut self, check: Option<Check>) {
+        // Record the first bad slot immediately, even when it has no CSV row.
+        if matches!(check, Some(Check::Snapshot { ok: false, .. }))
+            || self.snapshots.as_ref().is_some_and(Snapshots::has_failure)
+        {
+            self.fail_once(FailureCode::Incomplete);
+        }
         if let Some(check) = check
             && let Err(error) = self.window.capture.check(check)
         {
@@ -761,6 +802,12 @@ impl Session {
     }
 
     fn poll(&mut self, game: &Game<'_>, now: Instant) -> io::Result<bool> {
+        if self.opened
+            && self.failure.is_none()
+            && let Some(code) = self.pending_probe_error()
+        {
+            self.fail_once(code);
+        }
         if self.main_armed && self.losses() {
             self.fail_once(FailureCode::Overflow);
         }
@@ -1074,6 +1121,12 @@ impl Game<'_> {
 
 #[cfg(test)]
 impl Session {
+    pub(super) fn interrupt_owner(&self, owner: &mut super::frame_server::ServerSlot) {
+        let end = self.window.interrupted_at().unwrap();
+        self.server.as_ref().unwrap().abort_at(end);
+        owner.return_at(end + 100);
+    }
+
     pub(super) fn test_arm(&mut self, available: bool) -> super::frame_server::ServerSlot {
         let track = self.arm_main().unwrap();
         let (link, slot) =

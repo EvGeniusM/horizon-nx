@@ -981,6 +981,187 @@ fn startup_error_after_reservation_records_failure_without_a_game() {
 }
 
 #[test]
+fn frame_launch_loading_error_after_claim_keeps_first_record() {
+    let dir = tempdir().unwrap();
+    let result = dir.path().join("farm");
+    fs::create_dir(&result).unwrap();
+    let owner = std::sync::OnceLock::new();
+    let e = profile(Variant::B);
+    let meta = Metadata { ..e.meta };
+    let mut s = Session::new(
+        Metadata { ..meta },
+        false,
+        Mode::Diagnostics,
+        None,
+        result.clone(),
+        [0; 32],
+    );
+    s.evidence = Some(e);
+    fs::write(dir.path().join("horizon-resources.json"), b"{").unwrap();
+    let create = || -> std::io::Result<_> {
+        let pending = frame_session::Launch::new(&owner, s)?;
+        assert!(owner.get().is_some());
+        if missing_resources(dir.path(), None).is_some() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(pending.attach())
+    };
+    assert!(matches!(create(), Err(e) if e.kind() == std::io::ErrorKind::InvalidData));
+    frame_session::record_startup_failure(
+        &owner,
+        &result,
+        meta,
+        Mode::Diagnostics,
+        FailureCode::Failed,
+    )
+    .unwrap();
+    let log = result.join("logs/frame-host-v1.jsonl");
+    let bytes = fs::read(&log).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(record["mode"], "diagnostics");
+    assert_eq!(
+        record["failure"],
+        serde_json::json!({"stage":"setup","code":"loading"})
+    );
+    assert!(!result.join("frames-v1.csv").exists() && !result.join("route.done").exists());
+
+    let attached = tempdir().unwrap();
+    let mut s = Session::preparing_test(attached.path().into());
+    s.evidence = Some(profile(Variant::B));
+    let mut game_session = frame_session::Launch::new(&std::sync::OnceLock::new(), s)
+        .unwrap()
+        .attach();
+    assert_eq!(fs::read_dir(attached.path()).unwrap().count(), 0);
+    game_session.finish(Reason::Incomplete).unwrap();
+    assert!(attached.path().join("logs/frame-host-v1.jsonl").exists());
+}
+
+#[test]
+fn frame_probe_failure_before_overflow_preserves_both() {
+    isolated_owner(|| {
+        let dir = tempdir().unwrap();
+        let mut s = synthetic(dir.path());
+        warmup_source(&mut s);
+        let start = 15_000_005;
+        s.advance_window(start, |_| unreachable!()).unwrap();
+        probes::enter(probes::Hook::Frame).finish(true);
+        for i in 1..=4_097 {
+            s.advance_window(start + i, |_| unreachable!()).unwrap();
+        }
+        s.finish(Reason::Incomplete).unwrap();
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("logs/frame-host-v1.jsonl")).unwrap())
+                .unwrap();
+        assert_eq!(
+            record["failure"],
+            serde_json::json!({"stage":"window","code":"source"})
+        );
+        let csv = fs::read_to_string(dir.path().join("frames-v1.csv")).unwrap();
+        assert!(csv.ends_with(",overflow\n"));
+        assert!(!dir.path().join("route.done").exists());
+    });
+}
+
+#[test]
+fn frame_failed_snapshot_precedes_focus() {
+    isolated_owner(|| {
+        let dir = tempdir().unwrap();
+        let (mut s, mut owner, start) = detailed(dir.path(), Mode::Diagnostics, false, false);
+        let mut reads = 0;
+        boundary(&mut s, start, &mut reads);
+        synthetic_b(&mut s, start, true);
+        let key = s.take_key().unwrap();
+        s.receive_gpu(key, Ok(100), start + 101);
+        snapshot(&mut s, start + 10_000_000, true);
+        s.exclude(flags::FOCUS_LOST);
+        snapshot(&mut s, start + 20_000_000, false);
+        let end = start + 30_000_000;
+        boundary(&mut s, end, &mut reads);
+        owner.return_at(end + 1);
+        s.confirm_final(Ok(()));
+        assert!(
+            s.final_reply(Some(Session::ready(end + 2, Server)))
+                .unwrap()
+        );
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("logs/frame-host-v1.jsonl")).unwrap())
+                .unwrap();
+        assert_eq!(
+            record["failure"],
+            serde_json::json!({"stage":"window","code":"incomplete"})
+        );
+        assert_eq!(record["snapshots"][0]["status"], "failed");
+        assert_eq!(record["snapshots"][1]["status"], "ok");
+        assert!(!dir.path().join("route.done").exists());
+    });
+}
+
+#[test]
+fn frame_interrupt_restores_zero_us_on_both_lanes() {
+    isolated_owner(|| {
+        for accepted in [5, 20, 0] {
+            let dir = tempdir().unwrap();
+            let (mut s, mut owner, start) = detailed(dir.path(), Mode::Frames, false, false);
+            let mut reads = 0;
+            let origin = s.origin.unwrap();
+            let short = |t| {
+                let at = origin + Duration::from_micros(start + t);
+                live::scope_with(Phase::Events, || at).finish_with(|| at);
+            };
+            boundary(&mut s, start, &mut reads);
+            for t in [0, 1, 2] {
+                short(t);
+                owner.tick_at(start + t, start + t);
+            }
+            if accepted > 0 {
+                // Both pending calls before T and calls at/after T can be
+                // observed before the owner sees which T the client accepted.
+                s.announce();
+                for t in [3, 4, 5, 6, 7] {
+                    owner.tick_at(start + t, start + t);
+                }
+                for t in [3, 4] {
+                    short(t);
+                }
+                boundary(&mut s, start + 5, &mut reads);
+                for t in [5, 6, 7] {
+                    short(t);
+                }
+                owner.tick_at(start + 8, start + 8);
+                short(8);
+            }
+            if accepted == 20 {
+                boundary(&mut s, start + 20, &mut reads);
+                // Old timestamp, processed by the owner after publication.
+                owner.tick_at(start + 19, start + 19);
+            }
+            for t in [20, 21, 21, 22] {
+                if t == 22 {
+                    // A cancelled announcement must not commit this tail.
+                    s.announce();
+                }
+                short(t);
+                owner.tick_at(start + t, start + t);
+            }
+            s.interrupt_owner(&mut owner);
+            s.finish(Reason::Incomplete).unwrap();
+            let record: serde_json::Value = serde_json::from_slice(
+                &fs::read(dir.path().join("logs/frame-host-v1.jsonl")).unwrap(),
+            )
+            .unwrap();
+            for (lane, confirmed) in [("main", 9), ("server", 10)] {
+                let counts = &record["lanes"][lane];
+                let expected = if accepted == 20 { confirmed } else { accepted };
+                assert_eq!(counts["zero_us"], expected, "{lane} end={accepted}");
+                assert_eq!(counts["starts"], expected);
+                assert_eq!(counts["rows"], 0);
+                assert_eq!(counts["lost"], 0);
+            }
+        }
+    });
+}
+
+#[test]
 fn oversized_requirements_are_rejected_before_clone() {
     let dir = tempdir().unwrap();
     let mut s = Session::preparing_test(dir.path().into());
@@ -1321,6 +1502,12 @@ fn frame_detail_density() {
     };
     isolated_owner(|| {
         let dir = tempdir().unwrap();
+        println!(
+            "session={} shared={} owner_reserve={}",
+            size_of::<Session>(),
+            frame_server::ServerLink::SHARED_BYTES,
+            frame_server::ServerLink::OWNER_BYTES
+        );
         for mode in [Mode::Performance, Mode::Frames, Mode::Diagnostics] {
             let w = frame_window::FrameWindow::new(profile(Variant::A).meta, false, mode);
             println!(

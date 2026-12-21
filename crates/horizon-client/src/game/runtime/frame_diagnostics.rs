@@ -130,6 +130,14 @@ impl Snapshots {
         })
     }
 
+    pub(super) fn has_failure(&self) -> bool {
+        self.summary.as_ref().is_some_and(|slots| {
+            slots
+                .iter()
+                .any(|slot| u64::from(slot.ordinal) <= self.last_slot && slot.status != Status::Ok)
+        })
+    }
+
     pub(super) fn finish(&self) -> SnapshotSummary {
         self.summary
     }

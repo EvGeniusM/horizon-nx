@@ -87,6 +87,8 @@ pub struct Limits {
 #[derive(Clone, Copy, Debug)]
 pub enum Edge {
     Open,
+    /// An accepted intermediate boundary, for recovering interrupted runs.
+    Advance,
     Close,
     Cancel,
 }
@@ -300,6 +302,8 @@ pub struct Track {
     output: Output,
     positive_starts: u64,
     short: ZeroCalls,
+    checkpoint_us: u64,
+    checkpoint_short: u64,
     clipped_start: u64,
     stack_peak: usize,
     transition_peak: usize,
@@ -359,6 +363,8 @@ impl Track {
             output,
             positive_starts: 0,
             short: ZeroCalls::default(),
+            checkpoint_us: 0,
+            checkpoint_short: 0,
             clipped_start: 0,
             stack_peak: 0,
             transition_peak: 0,
@@ -480,6 +486,7 @@ impl Track {
         }
         match edge {
             Edge::Open if self.start_us.is_none() => self.start_us = Some(at_us),
+            Edge::Advance if self.start_us.is_some() => self.checkpoint(at_us),
             Edge::Close if self.start_us.is_some() => self.end_us = Some(at_us),
             Edge::Cancel => {}
             _ => return Err(CaptureError::InvalidState),
@@ -509,10 +516,26 @@ impl Track {
         }
     }
 
+    /// Freeze the zero-duration count before admitting events past this T.
+    /// The server may see the publication after sampling an earlier event.
+    /// Unlike publish(), this does not move its last event time forward.
+    pub fn checkpoint(&mut self, at_us: u64) {
+        if at_us > self.checkpoint_us {
+            self.checkpoint_us = at_us;
+            self.checkpoint_short = self.short.count(self.start_us, Some(at_us));
+        }
+    }
+
     fn record(&mut self, mut span: Span) -> Result<(), CaptureError> {
         // A positive span clipped to an empty intersection is not a short call.
         if span.start_us == span.end_us {
             self.short.record(span.start_us, self.start_us, self.end_us);
+            // Pending and preempted calls were not in the checkpoint yet.
+            if span.start_us < self.checkpoint_us
+                && self.start_us.is_some_and(|s| s <= span.start_us)
+            {
+                self.checkpoint_short += 1;
+            }
             return Ok(());
         }
         let Some(start) = self.start_us else {
@@ -567,6 +590,18 @@ impl Track {
             }
         }
         self.stack.rows.clear();
+        // Keep only calls in [start, end). No completed interval means
+        // there was no intermediate checkpoint, even if the tail was busy.
+        if start == end || end == self.checkpoint_us {
+            self.short = ZeroCalls {
+                prior: if start == end {
+                    0
+                } else {
+                    self.checkpoint_short
+                },
+                ..ZeroCalls::default()
+            };
+        }
     }
 
     pub fn timeout(&mut self) {
