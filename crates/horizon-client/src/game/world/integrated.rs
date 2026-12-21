@@ -373,6 +373,8 @@ impl Drop for Integrated {
 pub(super) struct Serving {
     flags: Arc<Flags>,
     tasks: Receiver<Task>,
+    #[cfg(any(test, target_os = "horizon"))]
+    pub(super) frame_server: super::frame_server::ServerSlot,
     /// The window's profile.
     pub(super) owner: u128,
     /// Open to LAN or closed from inside a player's command, while the hub
@@ -843,6 +845,10 @@ impl Game<'_> {
         let mut failure = None;
         while !flags.stop.load(Ordering::Relaxed) {
             self.run_tasks();
+            #[cfg(any(test, target_os = "horizon"))]
+            if let Some(serving) = &mut self.serving {
+                serving.frame_server.poll();
+            }
             if self.agent.hold_server {
                 // Keep servicing control requests so the fixture can release the barrier.
                 // Unlike /tick freeze, no player's queued packets are applied here.
@@ -1075,6 +1081,8 @@ impl Game<'_> {
             tasks,
             owner,
             pending: None,
+            #[cfg(any(test, target_os = "horizon"))]
+            frame_server: Default::default(),
             load: LoadPhase::default(),
         });
         // MinecraftServer.prepareLevels: the saved tickets' chunks load; the
@@ -1692,6 +1700,30 @@ pub(super) mod tests {
         );
     }
 
+    /// Connect a window handle to a test Serving for a single task batch.
+    pub(in crate::game) fn post_to_serving<T>(
+        game: &mut Game<'_>,
+        post: impl FnOnce(&Game<'_>) -> T,
+    ) -> T {
+        let (tasks, receive) = channel();
+        let serving = game.serving.as_mut().unwrap();
+        let previous = std::mem::replace(&mut serving.tasks, receive);
+        let window = game.integrated.replace(Integrated {
+            emergency_save: None,
+            flags: Arc::new(Flags::default()),
+            thread: None,
+            tasks,
+            world_name: String::new(),
+            save_folder: String::new(),
+            rule_registry: game.level.rule_registry.clone(),
+        });
+        let result = post(game);
+        game.run_tasks();
+        game.integrated = window;
+        game.serving.as_mut().unwrap().tasks = previous;
+        result
+    }
+
     /// Observe both teardownPublishedState and the dropped server task queue.
     pub(in crate::game) fn install_serving(
         game: &mut Game<'_>,
@@ -1707,6 +1739,7 @@ pub(super) mod tests {
             tasks: receiver,
             owner: 0,
             pending: None,
+            frame_server: Default::default(),
             load: LoadPhase::default(),
         });
         move || {
@@ -1824,6 +1857,7 @@ pub(super) mod tests {
                 tasks,
                 owner: 1,
                 pending: None,
+                frame_server: Default::default(),
                 load: LoadPhase::default(),
             });
             let error = game.integrated_tick_loop(&flags).unwrap_err();

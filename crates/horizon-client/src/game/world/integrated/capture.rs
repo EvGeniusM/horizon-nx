@@ -325,6 +325,20 @@ impl Game<'_> {
 
     /// One tick of the server thread, timed for the health history and the capture.
     pub(super) fn tick_server_measured(&mut self, paused: bool) -> crate::Result<()> {
+        #[cfg(any(test, target_os = "horizon"))]
+        let tick = self
+            .serving
+            .as_mut()
+            .and_then(|s| s.frame_server.begin_tick());
+        let result = self.tick_server_profiled(paused);
+        #[cfg(any(test, target_os = "horizon"))]
+        if let (Some(id), Some(serving)) = (tick, &mut self.serving) {
+            serving.frame_server.end_tick(id);
+        }
+        result
+    }
+
+    fn tick_server_profiled(&mut self, paused: bool) -> crate::Result<()> {
         self.serve_perf_asked();
         let Some(mut side) = self.profile.server.take() else {
             return self.tick_server_timed(paused);

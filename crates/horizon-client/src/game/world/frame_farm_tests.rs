@@ -42,7 +42,38 @@ fn integrated_owner_commands_and_population() {
         let _serving = super::integrated::tests::install_serving(game, false);
         game.serving.as_mut().unwrap().owner = 13;
         game.build_registries();
-        use horizon_mod_runtime::frame_bench::flags as bits;
+        use super::frame_server::ServerLink;
+        use horizon_mod_runtime::frame_bench::{
+            flags as bits,
+            gpu::RunId,
+            spans::{Lane, Limits, Track},
+        };
+        let mut link = super::integrated::tests::post_to_serving(game, |window| {
+            let track = Track::new(
+                Lane::Server,
+                Limits {
+                    spans: 4,
+                    depth: 2,
+                    transition: 2,
+                },
+            );
+            let link = ServerLink::arm(
+                window,
+                RunId::new("farm").unwrap(),
+                std::time::Instant::now(),
+                track,
+            )
+            .unwrap();
+            assert!(!link.armed());
+            link
+        });
+        assert!(link.armed());
+        assert!(link.try_take().unwrap().is_none());
+        link.abort();
+        game.serving.as_mut().unwrap().frame_server.poll();
+        assert_eq!(link.try_take().unwrap().unwrap().lane, Lane::Server);
+        assert!(!link.timed_out());
+        assert!(link.try_take().unwrap().is_none());
         game.focused = false;
         game.pause = true;
         let missing =

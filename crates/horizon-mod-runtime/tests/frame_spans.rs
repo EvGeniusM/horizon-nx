@@ -196,7 +196,9 @@ fn zero_pairs_obey_window() {
 #[test]
 fn packed_span_is_lossless() {
     let mut t = Track::new(Lane::Main, LIMITS);
-    t.enter(0, SpanMeta::new(0, Phase::Frame)).unwrap();
+    let mut parent = SpanMeta::new(0, Phase::Frame);
+    parent.hook_id = Some(0);
+    t.enter(0, parent).unwrap();
     edge(&mut t, Edge::Open, 1);
     for (id, x, y) in [(u64::MAX - 1, 0, 0), (u64::MAX, u32::MAX, u64::MAX)] {
         t.enter(
@@ -235,7 +237,7 @@ fn packed_span_is_lossless() {
             parent.meta.mod_id,
             parent.meta.hook_id
         ),
-        (None, None, None)
+        (None, None, Some(0))
     );
     assert_eq!(bounds(zero), (1, u64::MAX, false, true));
     assert_eq!(bounds(max), (1, u64::MAX, false, false));
