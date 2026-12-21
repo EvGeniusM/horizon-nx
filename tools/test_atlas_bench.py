@@ -286,6 +286,16 @@ class ControlProfileTest(ControlFixture, unittest.TestCase):
         with self.assertRaises(ValueError):
             bench.validate_manifest(meta | {"frame_requirements": None})
 
+    def test_duplicate_capability_before_stage(self):
+        nro = self.frame_binary(evidence=True, detailed=True)
+        path = nro.parent / "build.json"
+        path.write_text(path.read_text().replace('"frame_evidence":', '"frame_evidence":true,"frame_evidence":'))
+        folder = self.root / bench.FOLDER
+        with self.assertRaises(ValueError):
+            bench.stage(folder, nro, None, self.city, "A", False, runtime=self.runtime,
+                        scenario="farm-idle-v1", mode="frames")
+        self.assertFalse(folder.exists())
+
     def test_invalid_idle_inputs_leave_no_directory(self):
         nro = self.frame_binary()
         folder = self.root / bench.FOLDER

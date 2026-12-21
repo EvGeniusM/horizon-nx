@@ -1,11 +1,12 @@
 """Read the host's single record independently of the mod-visible game log."""
 
 from bisect import bisect_right
-from collections import Counter
+from collections import Counter, defaultdict
 import json
 from pathlib import Path
 import re
 
+from atlas_bench import object_fields
 import nx_profiles
 from nx_frames import GPU_MISSING, MEASURED, SERVER_TICK, SNAPSHOT, WRAPPERS, Trace
 
@@ -25,13 +26,6 @@ def external_attempts(text: str, *, emulator: bool) -> list[str]:
                  r"could not resolve host", lower):
         issues.append("DNS request")
     return issues
-
-
-def object_fields(pairs):
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate JSON field")
-    return fields
 
 
 def reject_constant(token):
@@ -192,7 +186,7 @@ def lanes(record, trace):
             require(any(s.phase == SERVER_TICK for s in spans), "missing server ticks")
 
 
-def probe_counts(record, calls, pairs):
+def probe_counts(record, calls, pairs, minimum, maximum):
     sampled, actual = record["sampled"], record["pairs"]
     require(isinstance(sampled, list) and isinstance(actual, list) and len(sampled) == len(actual) == 4
             and all(isinstance(row, list) and len(row) == 4 for row in actual),
@@ -203,13 +197,27 @@ def probe_counts(record, calls, pairs):
                 and sample["calls"] == count, "invalid sampled call counts")
         for j, pair in enumerate(actual[i]):
             require(u64(pair["replies"]) and u64(pair["calls"])
-                    and pair["replies"] == pairs[i, j] and pair["calls"] <= min(count, pair["replies"])
+                    and pair["replies"] == pairs[i, j]
+                    and minimum[i, j] <= pair["calls"] <= min(count, maximum[i, j])
                     and bool(pair["calls"]) == bool(pair["replies"]), "invalid probe pair counts")
 
 
 MOD_CALL = 12
 PROBES = range(40, 44)
 HOOKS = {"client_tick_post": 0, "render_frame_pre": 1, "render_gui_post": 2}
+
+
+def probe_owner(span, spans):
+    # A nested dispatch starts a new probe stack, even for the same hook.
+    phases = set()
+    source = span.mod_id, span.hook_id
+    while span.phase in PROBES:
+        require(span.phase not in phases, "repeated active probe phase")
+        phases.add(span.phase)
+        span = spans.get(span.parent_id)
+        require(span and (span.mod_id, span.hook_id) == source, "invalid probe parent")
+    require(span.phase == MOD_CALL, "probe outside dispatch")
+    return span.id
 
 
 def sources(record, trace):
@@ -219,6 +227,7 @@ def sources(record, trace):
             and all(isinstance(v, str) and v for v in names.values())
             and len(set(names.values())) == len(names), "invalid hook names")
     rows, clipped, ticks = Counter(), Counter(), Counter()
+    owners = defaultdict(set)
     ends = [f.end_us for f in trace.frames]
     for span in trace.spans.values():
         if span.lane != "main":
@@ -229,15 +238,16 @@ def sources(record, trace):
         if span.phase == 3 and not span.clipped_start:
             ticks[bisect_right(ends, span.start_us)] += 1
         if span.phase in PROBES:
-            parent = trace.spans.get(span.parent_id)
-            require(parent and (parent.phase == MOD_CALL or parent.phase in PROBES)
-                    and (parent.mod_id, parent.hook_id) == key[1:], "invalid probe parent")
+            owner = probe_owner(span, trace.spans)
+            if not span.clipped_start:
+                owners[key].add(owner)
 
     table = record["sources"]
     require(isinstance(table, list) and len(table) <= 1024, "invalid source table")
     totals, starts, calls, pairs = Counter(), Counter(), [0] * 4, Counter()
     used, seen = set(), set()
-    dispatches = {(s["mod_id"], s["hook_id"]) for s in table if s["phase"] == MOD_CALL}
+    minimum, maximum = Counter(), Counter()
+    dispatches = {(s["mod_id"], s["hook_id"]): s["starts"] for s in table if s["phase"] == MOD_CALL}
     for entry in table:
         phase, mod, hook = key = entry["phase"], entry["mod_id"], entry["hook_id"]
         require(u64(phase) and phase in MEASURED | WRAPPERS and key not in seen,
@@ -258,7 +268,13 @@ def sources(record, trace):
         if phase in PROBES:
             require(components[mod] == "world_atlas" and (mod, hook) in dispatches,
                     "probe without Atlas dispatch")
-            pairs[group, phase - 40] += entry["starts"]
+            # Each positive operation identifies its exact caller. Short
+            # operations can reuse one caller or add at most one each.
+            bucket = group, phase - 40
+            known = len(owners[key])
+            pairs[bucket] += entry["starts"]
+            minimum[bucket] += max(known, int(entry["zero_us"] > 0))
+            maximum[bucket] += min(dispatches[mod, hook], known + entry["zero_us"])
         elif components[mod] == "world_atlas":
             calls[group] += entry["starts"]
 
@@ -271,7 +287,7 @@ def sources(record, trace):
         require(record["hooks"][name]["calls"] == calls[i], "hook calls differ from ModCall")
     require(starts[SNAPSHOT] == sum(c.stage == "snapshot" for c in trace.checks),
             "unreported memory snapshot calls")
-    probe_counts(record, calls, pairs)
+    probe_counts(record, calls, pairs, minimum, maximum)
     for name, phase in (("events", 33), ("server", 34)):
         observed = record["wait_sources"][name]
         n = starts[phase]
@@ -291,6 +307,7 @@ def detailed_evidence(record, meta, trace):
     actual = Counter(g.status for g in trace.gpus.values())
     statuses = record["gpu_statuses"]
     require(type(supported) is bool and isinstance(statuses, dict)
+            and (supported or record["gpu_coverage"] == "unknown")
             and statuses.keys() <= GPU_MISSING | {"ok"} and all(u64(v) for v in statuses.values())
             and Counter(statuses) == actual and len(trace.gpus) == len(trace.frames)
             and all((f.gpu_status != "unsupported") == supported for f in trace.frames if f.draw == "drawn"),

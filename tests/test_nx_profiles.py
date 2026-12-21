@@ -60,6 +60,16 @@ class FrameProfiles(ControlFixture, unittest.TestCase):
                 nx_profiles.archive(run, self.root / "boot", reusable=True)
             self.assertFalse((self.root / "boot").exists())
 
+    def test_duplicate_tolerance_before_new(self):
+        source = self.root / "template"
+        atlas_bench.stage(source, self.frame_binary(evidence=True, detailed=True), None, self.city,
+                          "A", True, runtime=self.runtime, scenario="farm-idle-v1", mode="frames", cpu_epsilon_us=7)
+        path = source / "bench.json"
+        path.write_text(path.read_text().replace('"cpu_epsilon_us":', '"cpu_epsilon_us":-1,"cpu_epsilon_us":'))
+        with self.assertRaises(ValueError):
+            nx_profiles.new(source, self.root / "run")
+        self.assertFalse((self.root / "run").exists())
+
     def test_frame_detail_rechecked_before_new(self):
         source = self.root / "template"
         atlas_bench.stage(source, self.frame_binary(evidence=True, detailed=True), None,

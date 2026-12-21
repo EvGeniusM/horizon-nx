@@ -139,7 +139,11 @@ class FrameLaunch(ControlFixture, unittest.TestCase):
                      "id", "hash", "runtime", "mask", "extra_id") if evidence else ()
         detail_cases = ("no_detail", "old_modes", "bad_epsilon", "bad_gpu", "bad_period", "extra_source",
                         "duplicate_modes") if mode != "performance" else ("unexpected_detail",)
-        for case in (*detail_cases, *new_cases, "mode_object", "mode", "smoke", "variant", "capture", "command", "nbt", "marker", "extra",
+        duplicates = {"dup_mode": ("mode", "null"), "dup_id": ("id", "null"),
+                      "dup_evidence": ("frame_evidence", "true"), "dup_cpu": ("cpu_epsilon_us", "-1")
+                      } if mode != "performance" else {}
+        for case in (*duplicates, *detail_cases, *new_cases, "mode_object", "mode", "smoke",
+                     "variant", "capture", "command", "nbt", "marker", "extra",
                      "probes", "world", "nro", "play", "build", "bench/horizon-mods.txt",
                      *atlas_bench.launch_files(smoke, True), "radar"):
             with self.subTest(case=case):
@@ -214,13 +218,19 @@ class FrameLaunch(ControlFixture, unittest.TestCase):
                     name = next(key for key in changed["sha256"] if key.endswith("/radar_items"))
                     (source / name).write_bytes(b"true")
                     changed["sha256"][name] = digest(b"true")
-                else:
+                elif case not in duplicates:
                     changed[case] = dict(mode="frames", smoke=0, variant="M0", capture="dense_B_short",
                                          probes=True)[case]
                 data = nx_profiles.encode(route)
                 changed["sha256"]["route.json"] = digest(data)
                 (source / "route.json").write_bytes(data)
-                (source / "bench.json").write_bytes(nx_profiles.encode(changed))
+                passport = nx_profiles.encode(changed)
+                if case in duplicates:
+                    key, invalid = duplicates[case]
+                    field = f'"{key}":'.encode()
+                    self.assertIn(field, passport)
+                    passport = passport.replace(field, field + invalid.encode() + b"," + field, 1)
+                (source / "bench.json").write_bytes(passport)
                 (run / "manifest.json").write_bytes(nx_profiles.encode(nx_profiles.inventory(source)))
                 # Bypass only the PC policy so the real packer recomputes all archive hashes.
                 with patch.object(nx_profiles, "verified_inputs", return_value=(meta, original)):

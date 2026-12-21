@@ -225,6 +225,39 @@ class FrameRun(ControlFixture, unittest.TestCase):
             with self.subTest(mode=mode, smoke=smoke):
                 self.assertFalse(check_run(result, template)["valid"])
 
+    def test_unsupported_gpu_has_no_observed_coverage(self):
+        result, template, record = self.detailed()
+        host = result / "logs/frame-host-v1.jsonl"
+        for coverage in ("partial", "complete"):
+            with self.subTest(coverage=coverage):
+                host.write_text(json.dumps(dict(record, gpu_coverage=coverage)) + "\n")
+                self.assertFalse(check_run(result, template)["valid"])
+
+    def test_probe_nesting_and_distinct_call_counts(self):
+        result, template, record = self.detailed("frames")
+        host, path = result / "logs/frame-host-v1.jsonl", result / "frames-v1.csv"
+        original = path.read_text()
+        # Split one short probe out as a positive span. Two ModCalls are available,
+        # but the number with a probe depends on which one owns the new span.
+        record["hooks"]["tick"].update(calls=2, replies=2)
+        record["sampled"][0]["calls"] = 2
+        record["sources"][2].update(starts=2, rows=2)
+        record["sources"][3].update(rows=2, zero_us=0)
+        record["lanes"]["main"].update(starts=8, rows=7, zero_us=1, output_peak=7, stack_peak=5)
+        for parent, begin, calls, valid in ((4, 10, 1, False), (3, 21, 1, True), (3, 21, 2, False),
+                                             (6, 32, 1, False), (6, 32, 2, True)):
+            with self.subTest(parent=parent, calls=calls):
+                record["pairs"][0][0]["calls"] = calls
+                host.write_text(json.dumps(record) + "\n")
+                spans = ("span,main,6,2,12,16000030,16000044,0,0,,2,2,4,\n"
+                         f"span,main,7,{parent},40,160000{begin},160000{begin+4},0,0,,2,2,4,\n")
+                trace = original.replace("16000045", "16000029").replace("span,server", spans + "span,server")
+                trace = trace.replace(",1,6,1,5,0,0,0,0,0,1,5,1,1,5,", ",1,8,1,5,0,0,0,0,0,1,7,1,1,5,")
+                path.write_text(trace)
+                report = check_run(result, template)
+                self.assertTrue(report["complete"], report)
+                self.assertEqual(report["valid"], valid, report)
+
     def test_long_frames_and_measured_wait(self):
         result, template, record = self.detailed("frames")
         path, host = result / "frames-v1.csv", result / "logs/frame-host-v1.jsonl"

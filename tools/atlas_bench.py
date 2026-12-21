@@ -126,6 +126,13 @@ def profile_folder(folder):
     return folder
 
 
+def object_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
+
+
 def frame_detail(mode, epsilon):
     if epsilon is not None and (type(epsilon) is not int or not 0 <= epsilon < 2**64):
         raise ValueError("Expected an unsigned 64-bit CPU tolerance")
@@ -323,8 +330,10 @@ def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None,
     packages = {} if variant in atlas_farm.EMPTY else atlas_farm.common_mods()
     original, release = ryujinx.verify(nro, ryujinx.PACKAGES, version=release_version(variant), mods=packages)
     passport = nro.parent / "build.json"
-    build = atlas_farm.build_info(json.loads(passport.read_text()) if passport.is_file() else None,
-                                  variant, release["revision"], original)
+    build = None
+    if passport.is_file():
+        build = json.loads(passport.read_text(), object_pairs_hook=object_fields if idle else None)
+    build = atlas_farm.build_info(build, variant, release["revision"], original)
     if variant in atlas_farm.ATLAS:
         if member is None:
             raise ValueError(f"{variant} requires an instrumented World Atlas package")

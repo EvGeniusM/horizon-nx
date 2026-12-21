@@ -21,6 +21,74 @@ mod frame_profile;
 pub use frame_profile::{FrameDetail, FrameMode};
 pub use frame_profile::{FrameLaunch, FrameRequirements};
 
+// Value normally keeps only the last occurrence of a key. Reject duplicates
+// while decoding each object, including objects inside component arrays.
+struct PassportValue(Value);
+
+impl<'de> serde::Deserialize<'de> for PassportValue {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = PassportValue;
+
+            fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                out.write_str("a JSON value with unique object keys")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut fields = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if fields.contains_key(&key) {
+                        return Err(serde::de::Error::custom("duplicate JSON field"));
+                    }
+                    fields.insert(key, map.next_value::<PassportValue>()?.0);
+                }
+                Ok(PassportValue(Value::Object(fields)))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(value) = seq.next_element::<PassportValue>()? {
+                    values.push(value.0);
+                }
+                Ok(PassportValue(Value::Array(values)))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(PassportValue(Value::Null))
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(PassportValue(value.into()))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(PassportValue(value.into()))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(PassportValue(value.into()))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(PassportValue(value.into()))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(PassportValue(value.into()))
+            }
+        }
+
+        input.deserialize_any(Visitor)
+    }
+}
+
 const MARK: &str = ".atlas-play-v1";
 const SAVE: &str = "saves/AtlasSpruce263";
 static ACTIVE: OnceLock<Session> = OnceLock::new();
@@ -148,7 +216,7 @@ impl Session {
             "expected a reusable profile",
         )?;
         let mut seed = Pack::indexed(world, true)?;
-        let mut meta: Value = serde_json::from_str(&profile.text("bench.json")?)?;
+        let mut meta = serde_json::from_str::<PassportValue>(&profile.text("bench.json")?)?.0;
         let variant = meta["variant"].as_str().unwrap_or_default();
         let farm = meta["farm"].as_str().unwrap_or_default();
         let prefix = format!("{farm}_{variant}_");

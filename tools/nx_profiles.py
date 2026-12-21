@@ -153,7 +153,7 @@ def verified_inputs(source, files, *, profile=None):
         data = stream.read()
     if hashlib.sha256(data).hexdigest() != files["bench.json"]["sha256"]:
         raise ValueError("Archived bench.json differs from the profile")
-    meta = json.loads(data)
+    meta = json.loads(data, object_pairs_hook=atlas_bench.object_fields)
     # Match the Path ordering and JSON encoding used by atlas_bench.stage.
     world = [(p.removeprefix(WORLD), files[p]["sha256"])
              for p in sorted(files, key=Path) if p.startswith(WORLD)]
