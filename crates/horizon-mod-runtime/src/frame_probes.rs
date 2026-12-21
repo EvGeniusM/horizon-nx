@@ -1,5 +1,7 @@
 //! Thread-owned proof of per-call Atlas responses for the stationary farm.
 pub use crate::frame_bench::{gpu::RunId, wire::Variant};
+use crate::frame_bench::{live, spans::Phase};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hook {
@@ -19,13 +21,18 @@ pub enum ProbeError {
     Missing,
     Radar,
 }
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pair {
     pub calls: u64,
     pub replies: u64,
 }
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Counts {
+    /// Indexed by Hook as usize. Eligible calls and calls with tag 12.
+    pub sampled: [Pair; 4],
+    /// Indexed by Hook and then phase ID minus one. Calls containing a pair
+    /// and total completed operations (possibly several in the same call).
+    pub pairs: [[Pair; 4]; 4],
     pub tick: Pair,
     pub frame: Pair,
     pub hud: Pair,
@@ -86,15 +93,25 @@ impl Drop for Session {
 struct Call {
     kind: Hook,
     step: u8,
-    phases: u8,
+    phases: [u8; 4],
+    depth: usize,
+    seen: u8,
+    sampled: bool,
+    component: Option<u64>,
     failures: u64,
 }
+const PHASES: [Phase; 4] = [Phase::Scan, Phase::Save, Phase::RadarTick, Phase::DrawBlips];
+
 impl Call {
     const fn new(kind: Hook, failures: u64) -> Self {
         Self {
             kind,
             step: 0,
-            phases: 0,
+            phases: [0; 4],
+            depth: 0,
+            seen: 0,
+            sampled: false,
+            component: None,
             failures,
         }
     }
@@ -117,7 +134,7 @@ impl Session {
         }
         self.error.map_or(Ok(()), Err)
     }
-    fn record(&mut self, w: [u32; 12]) -> Result<(), ProbeError> {
+    fn record(&mut self, w: [u32; 12], now: impl FnOnce() -> Instant) -> Result<(), ProbeError> {
         if matches!(self.variant, Variant::A) || self.depth == 0 {
             return Err(ProbeError::Source);
         }
@@ -127,11 +144,35 @@ impl Session {
         let complete = call.complete();
         match (w[0], call.kind, call.step) {
             (tag @ (1 | 2), _, _) if (1..=4).contains(&w[1]) => {
-                let bit = 1 << w[1];
-                if (call.phases & bit == 0) != (tag == 1) {
+                let phase = (w[1] - 1) as u8;
+                let active = &call.phases[..call.depth];
+                let begin = tag == 1;
+                if (begin && active.contains(&phase)) || (!begin && active.last() != Some(&phase)) {
                     return Err(ProbeError::Sequence);
                 }
-                call.phases ^= bit;
+                if self.stage != Stage::Closed {
+                    live::probe_at(
+                        Some((self.run, call.component)),
+                        begin,
+                        PHASES[phase as usize],
+                        now,
+                    )
+                    .map_err(|_| ProbeError::Source)?;
+                }
+                if begin {
+                    call.phases[call.depth] = phase;
+                    call.depth += 1;
+                } else {
+                    call.depth -= 1;
+                    if window {
+                        let pair = &mut c.pairs[call.kind as usize][phase as usize];
+                        if call.seen & (1 << phase) == 0 {
+                            increment(&mut pair.calls)?;
+                            call.seen |= 1 << phase;
+                        }
+                        increment(&mut pair.replies)?;
+                    }
+                }
             }
             (10, Hook::Tick, 0) => call.step = 1,
             (3, Hook::Tick, 1) => {
@@ -185,7 +226,8 @@ impl Session {
                     c.min_entities = Some(c.min_entities.map_or(w[1], |n| n.min(w[1])));
                 }
             }
-            (5 | 8 | 11 | 12, _, _) => {}
+            (12, _, _) => call.sampled = true,
+            (5 | 8 | 11, _, _) => {}
             _ => return Err(ProbeError::Sequence),
         }
         if window
@@ -206,10 +248,27 @@ impl Session {
         if self.stage == Stage::Closed {
             return Ok(());
         }
-        if !success || self.failures.get() != call.failures {
+        let dispatch_failed = !success || self.failures.get() != call.failures;
+        if call.depth != 0 {
+            // Unwind only this invocation's verified suffix. Never pop a
+            // nested component or another caller's pair on a failed dispatch.
+            for &phase in call.phases[..call.depth].iter().rev() {
+                if live::probe_at(
+                    Some((self.run, call.component)),
+                    false,
+                    PHASES[phase as usize],
+                    Instant::now,
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+        }
+        if dispatch_failed {
             return Err(ProbeError::Dispatch);
         }
-        if call.phases != 0 {
+        if call.depth != 0 {
             return Err(ProbeError::Sequence);
         }
         // Early returns while loading a world may produce no mandatory messages.
@@ -222,10 +281,15 @@ impl Session {
         if call.kind == Hook::Tick {
             self.ready = true;
         }
-        if self.stage == Stage::Window
-            && let Some(pair) = self.counts.pair(call.kind)
-        {
-            increment(&mut pair.calls)?;
+        if self.stage == Stage::Window {
+            if let Some(pair) = self.counts.pair(call.kind) {
+                increment(&mut pair.calls)?;
+            }
+            let sampled = &mut self.counts.sampled[call.kind as usize];
+            increment(&mut sampled.calls)?;
+            if call.sampled {
+                increment(&mut sampled.replies)?;
+            }
         }
         Ok(())
     }
@@ -381,12 +445,17 @@ fn reject_foreign() {
     );
 }
 pub fn observe(words: [u32; 12]) -> Result<(), ProbeError> {
+    observe_with(words, Instant::now)
+}
+
+#[doc(hidden)]
+pub fn observe_with(words: [u32; 12], now: impl FnOnce() -> Instant) -> Result<(), ProbeError> {
     SESSION.with_borrow_mut(|slot| {
         let Some(s) = slot else {
             reject_foreign();
             return Err(ProbeError::Source);
         };
-        s.record(words).map_err(|e| s.fail(e))
+        s.record(words, now).map_err(|e| s.fail(e))
     })
 }
 
@@ -409,7 +478,17 @@ pub fn enter(kind: Hook) -> CallGuard {
             s.fail(ProbeError::Overflow);
             return None;
         }
-        s.stack[s.depth] = Call::new(kind, s.failures.get());
+        let mut call = Call::new(kind, s.failures.get());
+        if s.stage != Stage::Closed {
+            let hook = match kind {
+                Hook::Tick => Some("client_tick_post"),
+                Hook::Frame => Some("render_frame_pre"),
+                Hook::Hud => Some("render_gui_post"),
+                Hook::Other => None,
+            };
+            call.component = live::component_id(s.run, "world_atlas", hook);
+        }
+        s.stack[s.depth] = call;
         s.depth += 1;
         Some((s.generation, s.depth))
     });

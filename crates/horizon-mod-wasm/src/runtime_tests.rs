@@ -2352,10 +2352,14 @@ fn shared_memory_and_atomics_are_refused_and_an_ordinary_member_links() {
 fn frame_probe_dispatch() {
     use horizon_mod_runtime::{atlas_bench, frame_probes as probes};
     fn synthetic(name: &str, ptr: i32, len: u32, reply: u32) -> WasmMod {
+        with_pairs(name, ptr, len, reply, &[])
+    }
+    fn with_pairs(name: &str, ptr: i32, len: u32, reply: u32, pairs: &[(u32, u32)]) -> WasmMod {
         let mut body = String::new();
-        for tag in [10, 3, 4] {
+        for &(tag, value) in pairs.iter().chain(&[(10, 0), (3, 0), (4, 0)]) {
             body.push_str(&format!(
                 "i32.const 640 i32.const {tag} i32.store
+i32.const 644 i32.const {value} i32.store
 i32.const 664 i32.const 1 i32.store
 i32.const -144 i32.const {ptr} i32.const {len} i32.const 0 i32.const 0 call $control drop "
             ));
@@ -2443,6 +2447,56 @@ i32.const -144 i32.const {ptr} i32.const {len} i32.const 0 i32.const 0 call $con
         probes::observe(words).unwrap();
         hud.finish(true);
         assert!(probes::close(run).is_err());
+
+        // A verified Wasm guest reports nested pairs under a single host dispatch.
+        use horizon_mod_runtime::frame_bench::{live, spans::*};
+        let nested = with_pairs(NAME, 640, 48, 4, &[(1, 1), (1, 2), (2, 2), (2, 1)]);
+        arm(&nested);
+        assert_eq!(call_at(&nested, tick), Some(42));
+        let origin = std::time::Instant::now();
+        live::arm(
+            run,
+            origin,
+            Track::new(
+                Lane::Main,
+                Limits {
+                    spans: 4,
+                    depth: 4,
+                    transition: 0,
+                },
+            ),
+        )
+        .unwrap();
+        live::register_components(&["world_atlas"]).unwrap();
+        live::edge(run, Edge::Open, 0).unwrap();
+        probes::open(run).unwrap();
+        {
+            let _guard = live::component("world_atlas", Some("client_tick_post"));
+            assert_eq!(call_at(&nested, tick), Some(42));
+        }
+        live::edge(
+            run,
+            Edge::Close,
+            live::at_us(origin, std::time::Instant::now()).unwrap() + 1,
+        )
+        .unwrap();
+        let summary = live::take_sources(run).unwrap();
+        for phase in [Phase::ModCall, Phase::Scan, Phase::Save] {
+            let source = summary.sources.iter().find(|s| s.phase == phase).unwrap();
+            assert_eq!(
+                (source.mod_id, source.hook_id, source.starts),
+                (Some(1), Some(1), 1)
+            );
+        }
+        assert!(live::take(run).unwrap().complete());
+        assert!(probes::ready(run).unwrap());
+        probes::abort(run);
+
+        let crossed = with_pairs(NAME, 640, 48, 4, &[(1, 1), (1, 2), (2, 1), (2, 2)]);
+        arm(&crossed);
+        assert_eq!(call_at(&crossed, tick), None);
+        assert_eq!(probes::ready(run), Err(probes::ProbeError::Sequence));
+        probes::abort(run);
 
         for (ptr, len, reply) in [(640, 47, 4), (-1, 48, 4), (640, 48, 5)] {
             let guest = synthetic(NAME, ptr, len, reply);

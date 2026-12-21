@@ -4,6 +4,7 @@
 //! factory capability on entry: it cannot manufacture guards associated with a
 //! different backend. No allocation or erased object is needed for a call.
 use crate::content::crash::ModCall;
+use horizon_mod_runtime::frame_bench::live;
 use std::sync::OnceLock;
 
 static BACKEND: OnceLock<Option<Backend>> = OnceLock::new();
@@ -85,19 +86,21 @@ impl ModGuardFactory {
                 leave: self.leave,
                 timing,
             }),
+            frame: None,
             _thread: std::marker::PhantomData,
         }
     }
 }
 
-/// An allocation-free dispatch scope. With no instrumentation backend this is
-/// inert; otherwise Drop restores attribution, including during unwinding.
+/// Drop restores attribution and closes any active frame span independently
+/// of the profiler backend, including during unwinding.
 #[must_use]
 // exhaustive: the platform or fixture constructs this process-local record as a complete unit.
 // no wire: process-local scope ownership or callbacks cannot cross a mod boundary.
 pub struct ModGuard {
     owner: Option<(u64, Option<ModCall>)>,
     _timing: Option<TimingGuard>,
+    frame: Option<live::Guard>,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 impl ModGuard {
@@ -105,6 +108,7 @@ impl ModGuard {
         Self {
             owner: None,
             _timing: None,
+            frame: None,
             _thread: std::marker::PhantomData,
         }
     }
@@ -115,6 +119,7 @@ impl ModGuard {
             crate::content::crash::pop(frame, call);
         }
         drop(self._timing.take());
+        drop(self.frame.take());
     }
 }
 impl Drop for ModGuard {
@@ -197,9 +202,78 @@ impl Scope {
                 guard.owner = Some(owner);
             }
         }
+        guard.frame = Some(live::component(call.id, Some(call.hook)));
     }
 }
 
 pub(crate) fn backend() -> Option<&'static Backend> {
     BACKEND.get().and_then(Option::as_ref)
+}
+
+#[test]
+fn frame_component_reentry() {
+    use crate::{HookId, Hooks, ModEntry, runtime};
+    use horizon_mod_runtime::frame_bench::{gpu::RunId, live, spans::*};
+    use std::time::{Duration, Instant};
+    struct Subscriber;
+    impl Hooks for Subscriber {
+        fn subscribed(&self) -> &'static [Option<HookId>] {
+            &[Some(HookId::ClientTickPost)]
+        }
+    }
+    runtime::install(
+        vec![
+            ModEntry::new("one", Box::new(Subscriber)),
+            ModEntry::wasm("two", Box::new(Subscriber)),
+        ]
+        .into(),
+    );
+    let run = RunId::new("dispatch").unwrap();
+    let origin = Instant::now();
+    live::arm(
+        run,
+        origin,
+        Track::new(
+            Lane::Main,
+            Limits {
+                spans: 4,
+                depth: 3,
+                transition: 0,
+            },
+        ),
+    )
+    .unwrap();
+    live::register_components(&["one", "two"]).unwrap();
+    live::edge(run, Edge::Open, 0).unwrap();
+    let mut visited = vec![];
+    for entry in runtime::entered_subscribers(HookId::ClientTickPost, "client_tick_post") {
+        visited.push(entry.id);
+        if entry.id == "two" {
+            let mut nested = runtime::ListenerScope::new();
+            nested.enter(entry, "render_gui_post");
+            std::thread::sleep(Duration::from_millis(1));
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(visited, ["one", "two"]);
+    live::edge(
+        run,
+        Edge::Close,
+        live::at_us(origin, Instant::now()).unwrap() + 1,
+    )
+    .unwrap();
+    let track = live::take(run).unwrap();
+    let rows: Vec<_> = track
+        .spans()
+        .map(|s| (s.meta.mod_id, s.meta.hook_id, s.parent_id))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (Some(1), Some(1), None),
+            (Some(2), Some(2), Some(2)),
+            (Some(2), Some(1), None)
+        ]
+    );
 }

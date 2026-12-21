@@ -272,6 +272,10 @@ impl Track {
         }
     }
 
+    pub(super) fn active(&self) -> &[Span] {
+        &self.stack.rows
+    }
+
     pub fn spans(&self) -> impl ExactSizeIterator<Item = Span> + '_ {
         self.output.rows.iter().map(PackedSpan::unpack)
     }

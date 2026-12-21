@@ -157,3 +157,108 @@ fn early_return_closes_the_scope() {
     assert_eq!(row.parent_id, None);
     assert!(!row.clipped_end);
 }
+
+#[test]
+fn source_boundaries_and_registration() {
+    let run = RunId::new("source").unwrap();
+    let origin = Instant::now();
+    let now = |us| origin + Duration::from_micros(us);
+    let arm = || live::arm(run, origin, Track::new(Lane::Main, LIMITS)).unwrap();
+    for invalid in [&["b", "a"], &["a", "a"], &["", "a"]] {
+        arm();
+        assert!(live::register_components(invalid).is_err());
+        live::take(run).unwrap();
+    }
+    arm();
+    live::register_components(&["one"]).unwrap();
+    let bytes = live::reserved_bytes();
+    for us in [1, 2] {
+        live::scope_with(Phase::Tick, || now(us)).finish_with(|| now(us));
+    }
+    let warmup = live::scope_with(Phase::Control, || now(2));
+    live::edge(run, Edge::Open, 3).unwrap();
+    warmup.finish_with(|| now(4));
+    for us in [4, 5] {
+        live::scope_with(Phase::Tick, || now(us)).finish_with(|| now(us));
+    }
+    assert!(live::take_sources(run).is_err());
+    live::edge(run, Edge::Close, 5).unwrap();
+    let summary = live::take_sources(run).unwrap();
+    assert_eq!(live::reserved_bytes() + summary.reserved_bytes(), bytes);
+    assert_eq!(summary.sources.len(), 2);
+    let tick = summary
+        .sources
+        .iter()
+        .find(|s| s.phase == Phase::Tick)
+        .unwrap();
+    assert_eq!((tick.starts, tick.zero_us, tick.rows), (1, 1, 0));
+    let control = summary
+        .sources
+        .iter()
+        .find(|s| s.phase == Phase::Control)
+        .unwrap();
+    assert_eq!(
+        (control.starts, control.clipped_start, control.rows),
+        (0, 1, 1)
+    );
+    assert!(live::take_sources(run).is_err());
+    assert!(live::take(run).unwrap().complete());
+
+    arm();
+    live::register_components(&["one"]).unwrap();
+    live::edge(run, Edge::Open, 0).unwrap();
+    drop(live::component("one", None));
+    drop(live::component("unknown", None));
+    live::edge(
+        run,
+        Edge::Close,
+        live::at_us(origin, Instant::now()).unwrap() + 1,
+    )
+    .unwrap();
+    assert!(live::take_sources(run).is_err());
+    assert!(!live::take(run).unwrap().complete());
+}
+
+#[test]
+fn hook_table_is_bounded_and_optional() {
+    let run = RunId::new("hooks").unwrap();
+    let origin = Instant::now();
+    let names: Vec<&'static str> = (0..257).map(|id| &*format!("hook_{id}").leak()).collect();
+    for count in [256, 257] {
+        live::arm(run, origin, Track::new(Lane::Main, LIMITS)).unwrap();
+        live::register_components(&["one"]).unwrap();
+        let bytes = live::reserved_bytes();
+        live::edge(run, Edge::Open, 0).unwrap();
+        for name in names
+            .iter()
+            .take(count)
+            .copied()
+            .map(Some)
+            .chain([Some(names[0]), None])
+        {
+            live::component_with("one", name, || origin).finish_with(|| origin);
+        }
+        live::edge(run, Edge::Close, 1).unwrap();
+        assert_eq!(live::reserved_bytes(), bytes);
+        let summary = live::take_sources(run);
+        if count == 256 {
+            let summary = summary.unwrap();
+            assert_eq!(summary.hook_names().count(), 256);
+            assert!(
+                summary
+                    .sources
+                    .iter()
+                    .any(|s| s.hook_id == Some(1) && s.starts == 2)
+            );
+            assert!(
+                summary
+                    .sources
+                    .iter()
+                    .any(|s| s.hook_id.is_none() && s.starts == 1)
+            );
+        } else {
+            assert!(summary.is_err());
+        }
+        assert_eq!(live::take(run).unwrap().complete(), count == 256);
+    }
+}
