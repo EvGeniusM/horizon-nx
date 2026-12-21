@@ -218,7 +218,7 @@ impl Renderer {
             self.uploads
                 .buffer(encoder, &self.globals, 0, bytemuck::bytes_of(&globals));
             self.draw_world_view(encoder, target, frame, lists, k, view);
-            native_render::world_view_drawn(&mut native_render::WorldViewDrawn {
+            let mut drawn = native_render::WorldViewDrawn {
                 id: view.id,
                 parent: view.parent,
                 nesting_depth: views.depth(k),
@@ -232,7 +232,9 @@ impl Renderer {
                 depth: &target.depth,
                 view_proj: camera.own_view_proj,
                 camera: view.camera,
-            });
+            };
+            self.frame_gpu
+                .native_draw(&mut drawn, native_render::world_view_drawn);
         }
         if !views.views().is_empty() {
             self.uploads.buffer(

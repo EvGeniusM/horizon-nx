@@ -12106,13 +12106,11 @@ impl Renderer {
         if !frame.title {
             self.draw_world_views(&mut encoder, frame, globals, flat_frame, entity_quads);
             if native_render::world_drawn_hooked() {
-                // A hook can also submit through the queue it receives.
-                self.frame_gpu.unverified_work();
                 let (depth, depth_size) = match &scaled {
                     Some((_, depth)) => (depth, self.world_post.size().unwrap_or(size)),
                     None => (self.depth.as_ref().expect(WINDOW_DEPTH), size),
                 };
-                native_render::world_drawn(&mut native_render::WorldDrawn {
+                let mut world = native_render::WorldDrawn {
                     device: &self.device,
                     queue: &self.queue,
                     encoder: &mut encoder,
@@ -12137,7 +12135,9 @@ impl Renderer {
                         nearest: &self.sprite_nearest,
                         filtered: &self.sprite_sampler,
                     },
-                });
+                };
+                self.frame_gpu
+                    .native_draw(&mut world, native_render::world_drawn);
             }
         }
         // A 0.2 pack in SDR: its picture finishes on 8 bits before the hand, the camera overlays
@@ -12337,9 +12337,13 @@ impl Renderer {
         };
         // Finishing the commands can run out of memory too (#13624); a screenshot's frame has
         // its own scopes (`checks`) still open.
-        let finishing = checks.is_none().then(|| GpuChecks::push(&self.device));
+        let finishing = GpuChecks::push(&self.device);
         let commands = crate::spans::time("encode", || encoder.finish());
-        if let Some(finishing) = finishing {
+        let scaled_submission = if checks.is_some() {
+            // Isolate finish and submit from the screenshot's other work. Its
+            // outer scopes still cover resource allocation and later readbacks.
+            Some(finishing)
+        } else {
             let (memory, validation) = finishing.errors();
             if frame_targets::frame_lost(memory, validation) {
                 // The belt's chunks closed on the dropped commands are freed, not recalled.
@@ -12357,7 +12361,8 @@ impl Renderer {
                     backstop: None,
                 });
             }
-        }
+            None
+        };
         if first_frame {
             startup_step(format_args!("submitting the first frame"));
             self.first_frame = FirstFrame::Drawn;
@@ -12365,26 +12370,29 @@ impl Renderer {
         let submission = crate::spans::time("submit", || {
             self.queue.submit(copies.into_iter().chain([commands]))
         });
-        if let Some(read) = after.or_else(|| self.after_submit()) {
-            read();
-        }
-        self.submitted_frame_gpu(false);
-        if let (Some(timer), Some(ab)) = (&mut self.gpu_timer, &mut self.terrain_ab) {
-            ab.collect(&mut timer.tagged);
-        }
-        self.pack_timing_submitted();
-        if let Some(timer) = &mut self.own_timing {
-            timer.submitted(&self.queue);
-        }
-        if let Some((_, Some(post))) = &mut self.pack_post
-            && let Some(read) = post.submitted()
-        {
-            read();
-        }
-        if checks.is_none() {
-            self.given_up = 0;
-        }
-        let failed = checks.and_then(GpuChecks::pop);
+        let submission_error = scaled_submission.and_then(GpuChecks::pop);
+        let failed = timing::finish_inline(submission_error, |lost| {
+            if let Some(read) = after.or_else(|| self.after_submit()) {
+                read();
+            }
+            self.submitted_frame_gpu(lost);
+            if let (Some(timer), Some(ab)) = (&mut self.gpu_timer, &mut self.terrain_ab) {
+                ab.collect(&mut timer.tagged);
+            }
+            self.pack_timing_submitted();
+            if let Some(timer) = &mut self.own_timing {
+                timer.submitted(&self.queue);
+            }
+            if let Some((_, Some(post))) = &mut self.pack_post
+                && let Some(read) = post.submitted()
+            {
+                read();
+            }
+            if checks.is_none() {
+                self.given_up = 0;
+            }
+            checks.and_then(GpuChecks::pop)
+        });
         if let Some((request, buffer)) = readback {
             // Out of memory on the way: the PNG would be black; taken again at half the size.
             if let Some(e) = failed {
@@ -12521,7 +12529,7 @@ impl Renderer {
         }
         // A native mod's turn after the hand, on the real frame only.
         if overlay.real && !frame.title && native_render::hand_drawn_hooked() {
-            native_render::hand_drawn(&mut native_render::HandDrawn {
+            let mut hand = native_render::HandDrawn {
                 device: &self.device,
                 queue: &self.queue,
                 encoder: &mut *encoder,
@@ -12534,7 +12542,9 @@ impl Renderer {
                 camera: frame.camera,
                 atlas: self.hud.atlas_texture.as_ref(),
                 quad_indices: &self.indices,
-            });
+            };
+            self.frame_gpu
+                .native_draw(&mut hand, native_render::hand_drawn);
         }
         // GameRenderer.render: LevelRenderer.blitEntityOutline after the level and the hand.
         self.entity_outline.draw(

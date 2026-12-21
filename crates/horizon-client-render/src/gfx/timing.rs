@@ -62,6 +62,16 @@ pub(super) struct FrameGpu {
     len: usize,
 }
 
+/// Only errors scoped to finish/submit invalidate the timestamp commands.
+/// Always start the other readbacks, retaining either error for screenshot retry.
+pub(super) fn finish_inline<E>(
+    submission_error: Option<E>,
+    readbacks: impl FnOnce(bool) -> Option<E>,
+) -> Option<E> {
+    let later_error = readbacks(submission_error.is_some());
+    submission_error.or(later_error)
+}
+
 impl FrameGpu {
     fn set_key(&mut self, key: Option<GpuKey>) {
         if let Some(old) = self.key.take() {
@@ -80,7 +90,13 @@ impl FrameGpu {
         self.skip(GpuStatus::Unsupported);
     }
 
-    pub(super) fn unverified_work(&mut self) {
+    pub(super) fn native_draw<T>(&mut self, target: &mut T, draw: impl FnOnce(&mut T)) {
+        // Each native callback can issue commands through the queue it receives.
+        self.unverified_work();
+        draw(target);
+    }
+
+    fn unverified_work(&mut self) {
         if let Some(route) = &mut self.route {
             route.uncertain = true;
         }
@@ -868,6 +884,91 @@ mod tests {
             size_of::<Option<GpuKey>>(),
             size_of::<usize>()
         );
+    }
+
+    #[test]
+    fn scaled_screenshot_retry_distinguishes_submission_from_later_failure() {
+        for rejected in [false, true] {
+            let mut frame = FrameGpu::default();
+            let mut ring = ring();
+            // The previous submitted slot is still outstanding.
+            frame.set_key(Some(key(0)));
+            ring.begin(false, 0, &mut frame, Route::default()).unwrap();
+            ring.resolve(0);
+            ring.submitted(false, &mut frame, |_, _| {});
+            frame.set_key(Some(key(1)));
+            ring.begin(false, 0, &mut frame, Route::default()).unwrap();
+            ring.resolve(1);
+            let retry = finish_inline(rejected.then_some("submit"), |lost| {
+                if lost {
+                    ring.abandon(&mut frame);
+                } else {
+                    ring.submitted(false, &mut frame, |_, _| {});
+                }
+                Some("readback")
+            });
+            assert_eq!(retry, Some(if rejected { "submit" } else { "readback" }));
+            let state = |index: usize| ring.slots[index].state.load(Ordering::Acquire);
+            assert_eq!(state(0), PENDING);
+            assert_eq!(state(1), if rejected { FREE } else { PENDING });
+            assert_eq!(ring.next, if rejected { 1 } else { 2 });
+            if !rejected {
+                assert!(replies(&mut frame).is_empty());
+                ring.slots[1].state.store(MAPPED, Ordering::Release);
+            }
+            ring.slots[0].state.store(MAPPED, Ordering::Release);
+            ring.collect(
+                &mut frame,
+                1.,
+                |&i| Some([0, (i as u64 + 7) * 1_000]),
+                |_, _| {},
+            );
+            let mut results = replies(&mut frame);
+            results.sort_by_key(|r| r.0);
+            assert_eq!(
+                results,
+                [
+                    (0, Ok(7)),
+                    (
+                        1,
+                        if rejected {
+                            Err(GpuStatus::Cancelled)
+                        } else {
+                            Ok(8)
+                        }
+                    )
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_native_draw_changes_coverage_but_keeps_both_durations() {
+        let mut frame = FrameGpu::default();
+        let mut ring = ring();
+        let mut draws = 0;
+        for id in 0..2 {
+            frame.set_key(Some(key(id)));
+            let route = Route {
+                before: true,
+                ..Route::default()
+            };
+            let i = ring.begin(false, 0, &mut frame, route).unwrap();
+            if id == 1 {
+                frame.native_draw(&mut draws, |count| *count += 1);
+            }
+            ring.resolve(i);
+            ring.submitted(false, &mut frame, |_, state| {
+                state.store(MAPPED, Ordering::Release)
+            });
+            ring.collect(&mut frame, 1., |_| Some([0, 7_000]), |_, _| {});
+            assert_eq!(replies(&mut frame), [(id, Ok(7))]);
+            assert_eq!(
+                frame.coverage(),
+                if id == 0 { "partial" } else { "unknown" }
+            );
+        }
+        assert_eq!(draws, 1);
     }
 
     #[test]
