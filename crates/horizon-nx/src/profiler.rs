@@ -53,7 +53,8 @@ const RESULT_TERMINATION_REQUESTED: u32 = 0x7601;
 /// the homebrew loader lets an NRO use.
 const SAMPLER_PRIORITY: u32 = 0x1E;
 /// The system tick (`CNTPCT_EL0`) and thread CPU times count at 19.2 MHz.
-const TICKS_PER_MS: f64 = 19_200.0;
+pub const THREAD_TICK_HZ: u64 = 19_200_000;
+const TICKS_PER_MS: f64 = THREAD_TICK_HZ as f64 / 1000.0;
 
 const DEFAULT_INTERVAL_US: u64 = 2_000;
 const MIN_INTERVAL_US: u64 = 500;
@@ -154,7 +155,7 @@ pub(crate) fn register_thread(handle: u32, number: u32) {
 /// Called by a thread as it ends. A thread that exits some other way stays until its handle is
 /// closed, when the sampler drops it.
 pub(crate) fn unregister_current_thread() {
-    let handle = unsafe { threadGetCurHandle() };
+    let handle = current_thread_handle();
     for slot in &SLOTS {
         let _ = slot.handle.compare_exchange(handle, 0, Ordering::AcqRel, Ordering::Relaxed);
     }
@@ -509,6 +510,25 @@ fn stack_bounds(cache: &mut (u32, u64, u64), handle: u32, sp: u64) -> Option<(u6
     Some((cache.1, cache.2))
 }
 
+/// Returns the kernel handle of the calling thread.
+pub fn current_thread_handle() -> u32 {
+    unsafe { threadGetCurHandle() }
+}
+
+/// Reads a thread's cumulative CPU time on all cores.
+pub fn read_thread_ticks(handle: u32, deprecated: bool) -> Result<u64, u32> {
+    let info = if deprecated {
+        INFO_THREAD_TICK_COUNT_DEPRECATED
+    } else {
+        INFO_THREAD_TICK_COUNT
+    };
+    let mut ticks = 0;
+    match unsafe { svcGetInfo(&mut ticks, info, handle, u64::MAX) } {
+        0 => Ok(ticks),
+        rc => Err(rc),
+    }
+}
+
 /// The `svcGetInfo` id the last CPU time was read with, 0 if none has been: the report says
 /// whether its CPU times are real.
 static CPU_TIME_INFO: AtomicU32 = AtomicU32::new(0);
@@ -518,14 +538,13 @@ static CPU_TIME_INFO: AtomicU32 = AtomicU32::new(0);
 /// as 0, when it rejects both. Called with no thread paused, so it may log.
 fn thread_cpu_ticks(info: &mut u32, handle: u32) -> Option<u64> {
     while *info != 0 {
-        let mut ticks = 0;
-        match unsafe { svcGetInfo(&mut ticks, *info, handle, u64::MAX) } {
-            0 => {
+        match read_thread_ticks(handle, *info == INFO_THREAD_TICK_COUNT_DEPRECATED) {
+            Ok(ticks) => {
                 CPU_TIME_INFO.store(*info, Ordering::Relaxed);
                 return Some(ticks);
             }
-            RESULT_INVALID_HANDLE => return None,
-            rc => {
+            Err(RESULT_INVALID_HANDLE) => return None,
+            Err(rc) => {
                 let next = if *info == INFO_THREAD_TICK_COUNT { INFO_THREAD_TICK_COUNT_DEPRECATED } else { 0 };
                 write_log_line(format_args!(
                     "[Profiler] svcGetInfo({:#x}) for a thread's CPU time failed: {rc:#x}; {}",
@@ -551,7 +570,7 @@ fn sample_threads(interval: Duration, report_every: Option<Duration>) {
     if rc != 0 {
         write_log_line(format_args!("[Profiler] svcSetThreadPriority({SAMPLER_PRIORITY:#x}) failed: {rc:#x}"));
     }
-    let me = unsafe { threadGetCurHandle() };
+    let me = current_thread_handle();
     let code = Code::find();
     let mut context: Box<ThreadContext> = Box::new(unsafe { core::mem::zeroed() });
     let mut returns = Box::new([0u64; MAX_WALK]);

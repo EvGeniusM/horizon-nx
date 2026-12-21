@@ -18,6 +18,7 @@ pub enum Sample {
     Disabled,
     Unavailable,
     ReadError,
+    ThreadChanged,
     Reading {
         thread_id: u64,
         source: Source,
@@ -60,6 +61,7 @@ fn ticks(config: CpuConfig, sample: Sample) -> Result<u64, CpuStatus> {
         Sample::Disabled => Err(CpuStatus::Disabled),
         Sample::Unavailable => Err(CpuStatus::SourceChanged),
         Sample::ReadError => Err(CpuStatus::ReadError),
+        Sample::ThreadChanged => Err(CpuStatus::ThreadChanged),
         Sample::Reading { thread_id, .. } if thread_id != config.thread_id => {
             Err(CpuStatus::ThreadChanged)
         }
