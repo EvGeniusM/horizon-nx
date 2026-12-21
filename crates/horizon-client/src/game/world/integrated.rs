@@ -1909,7 +1909,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn frame_snapshot_waits_only_for_a_sent_server_request() {
-        use crate::game::frame_diagnostics::Snapshots;
+        use crate::game::frame_diagnostics::{Snapshots, Status};
         use horizon_mod_runtime::frame_bench::{
             Mode,
             gpu::RunId,
@@ -1944,7 +1944,7 @@ pub(super) mod tests {
             live::edge(run, Edge::Open, 0).unwrap();
             let mut snapshots = Snapshots::new(Mode::Diagnostics, false, 0);
             let control = live::scope(Phase::Control);
-            let check = snapshots.poll(control.start_us().unwrap(), game);
+            let check = snapshots.poll(control.start_us().unwrap(), origin, game);
             drop(control);
             server.join().unwrap();
             assert!(game.integrated.as_ref().unwrap().call(|_| 1).is_none());
@@ -1958,8 +1958,9 @@ pub(super) mod tests {
             let track = live::take(run).unwrap();
             game.integrated = previous;
 
+            assert_eq!(snapshots.finish().unwrap()[0].status, Status::Failed);
             let Some(Check::Snapshot {
-                span_id, ok: true, ..
+                span_id, ok: false, ..
             }) = check
             else {
                 panic!()

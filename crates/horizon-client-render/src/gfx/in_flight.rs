@@ -44,6 +44,7 @@ impl Renderer {
             return;
         };
         let submission = self.queue.landed();
+        let results = live::scope(FramePhase::Results);
         // A lost frame can land with an empty replacement submission.
         // Query copies in its discarded encoder must never be mapped.
         let lost = self.queue.take_lost();
@@ -53,6 +54,7 @@ impl Renderer {
         if let Some(timer) = &mut self.own_timing {
             timer.submitted(&self.queue);
         }
+        drop(results);
         if offscreen && let Some(submission) = submission {
             self.in_flight
                 .push_back((submission, self.queue.request_id()));

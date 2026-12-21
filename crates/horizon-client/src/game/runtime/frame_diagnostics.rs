@@ -47,11 +47,15 @@ impl Snapshots {
         }
     }
 
+    fn slot(&self, at_us: u64) -> Option<u64> {
+        Some(at_us.checked_sub(self.start_us)? / 10_000_000)
+    }
+
     /// The entry timestamp of poll_control decides eligibility. Skipped slots
     /// stay missed, even with a final frame extending beyond the target.
     pub(super) fn due(&mut self, now_us: u64) -> Option<u32> {
+        let slot = self.slot(now_us)?;
         let slots = self.summary.as_mut()?;
-        let slot = now_us.checked_sub(self.start_us)? / 10_000_000;
         if slot <= self.last_slot {
             return None;
         }
@@ -61,23 +65,38 @@ impl Snapshots {
         Some(snapshot.ordinal)
     }
 
-    pub(super) fn poll(&mut self, now_us: u64, game: &super::Game<'_>) -> Option<Check> {
-        let ordinal = self.due(now_us)?;
-        self.collect_with(ordinal, || game.memory_value(), Instant::now)
+    pub(super) fn poll(
+        &mut self,
+        control_us: u64,
+        origin: Instant,
+        game: &super::Game<'_>,
+    ) -> Option<Check> {
+        let ordinal = self.due(control_us)?;
+        self.collect_with(ordinal, origin, || game.memory_value(), Instant::now)
     }
 
     fn collect_with(
         &mut self,
         ordinal: u32,
+        origin: Instant,
         collect: impl FnOnce() -> Value,
         mut now: impl FnMut() -> Instant,
     ) -> Option<Check> {
+        // A preemption after control entry can move the start past the deadline.
+        // Use the very same clock sample for the slot check and the span.
+        let start = now();
+        let slot = self.slot(live::at_us(origin, start).ok()?);
         let record = &mut self.summary.as_mut()?[ordinal as usize - 1];
-        let scope = live::scope_with(Phase::MemorySnapshot, &mut now);
+        if slot != Some(u64::from(ordinal)) {
+            record.status = Status::Missed;
+            return None;
+        }
+        let scope = live::scope_with(Phase::MemorySnapshot, || start);
         let ok = {
             let value = collect();
             let rows = super::memory::flatten_report(&value);
-            !value.is_null() && !rows.is_empty()
+            // A disconnected integrated server still leaves a nonempty client report.
+            !rows.is_empty() && value["server_columns"]["columns"].is_u64()
         };
         let result = scope.finish_recorded_with(now)?;
         record.at_us = Some(result.start_us);
@@ -142,7 +161,7 @@ mod tests {
             if let Some(ordinal) = snapshots.due(at) {
                 end += delay + cost;
                 let mut times = [t + delay, t + delay + cost].into_iter();
-                if let Some(check) = snapshots.collect_with(ordinal, &mut collect, || {
+                if let Some(check) = snapshots.collect_with(ordinal, origin, &mut collect, || {
                     origin + Duration::from_micros(OPEN + times.next().unwrap())
                 }) {
                     checks.push(check);
@@ -180,7 +199,7 @@ mod tests {
                 Mode::Diagnostics,
                 false,
                 times,
-                || json!({"heap": 2}),
+                || json!({"server_columns": {"columns": 2}}),
                 (0, 1),
             );
             let mut ids = vec![];
@@ -226,6 +245,53 @@ mod tests {
     }
 
     #[test]
+    fn delayed_start_cannot_collect_an_expired_slot() {
+        let mut calls = 0;
+        let (summary, checks) = run(
+            Mode::Diagnostics,
+            false,
+            &[19_999_999, 20_000_010],
+            || {
+                calls += 1;
+                json!({"server_columns": {"columns": 2}})
+            },
+            (2, 1),
+        );
+        assert_eq!(calls, 1);
+        let [first, second] = summary.unwrap();
+        assert_eq!(
+            (first.status, first.at_us, first.span_id),
+            (Status::Missed, None, None)
+        );
+        assert_eq!(second.at_us, Some(OPEN + 20_000_012));
+        assert!(matches!(
+            checks.as_slice(),
+            [Check::Snapshot {
+                ordinal: 2,
+                ok: true,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn delayed_start_cannot_collect_after_the_planned_end() {
+        let (summary, checks) = run(
+            Mode::Diagnostics,
+            false,
+            &[29_999_999],
+            || panic!("collection started after 30 seconds"),
+            (2, 1),
+        );
+        let last = summary.unwrap()[1];
+        assert_eq!(
+            (last.status, last.at_us, last.span_id),
+            (Status::Missed, None, None)
+        );
+        assert!(checks.is_empty());
+    }
+
+    #[test]
     fn lost_row_never_has_a_check_reference() {
         let run = RunId::new("full").unwrap();
         let origin = Instant::now();
@@ -242,7 +308,8 @@ mod tests {
         let mut times = [start, start + 1].into_iter();
         let check = snapshots.collect_with(
             ordinal,
-            || json!({"heap": 2}),
+            origin,
+            || json!({"server_columns": {"columns": 2}}),
             || origin + Duration::from_micros(times.next().unwrap()),
         );
         assert!(check.is_none());
@@ -254,7 +321,12 @@ mod tests {
 
     #[test]
     fn failures_short_calls_and_missed_slots() {
-        for value in [Value::Null, json!({})] {
+        for value in [
+            Value::Null,
+            json!({"server_columns": {}}),
+            json!({"client_columns": {"columns": 2}, "server_columns": null}),
+            json!({"client_columns": {"columns": 2}}),
+        ] {
             let (summary, checks) = run(
                 Mode::Diagnostics,
                 false,
@@ -284,7 +356,7 @@ mod tests {
             Mode::Diagnostics,
             false,
             &[10_000_000],
-            || json!({"heap": 3}),
+            || json!({"server_columns": {"columns": 3}}),
             (1, 0),
         );
         let zero = summary.unwrap()[0];
