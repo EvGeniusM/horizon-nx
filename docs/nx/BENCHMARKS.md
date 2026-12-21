@@ -18,42 +18,62 @@
 
 ## Неподвижная ферма v3 в Ryujinx
 
-В Ubuntu проверь два входа в один профиль `farm-idle-v1` в режиме `performance`.
-Нужен приватный шаблон `%LOCALAPPDATA%\HorizonNX\Ryujinx` с прошивкой, ключами и настройками.
-Подготовь сборку M из проверенного коммита с поддержкой v3.
+Проверь, что игра действительно запустила нужные компоненты и записала всё окно `farm-idle-v1`
+в режиме `performance`. Вариант A содержит AppleSkin и Zoom. В B добавляется Atlas в Auto с выключенным
+радаром. Для каждого варианта нужны два входа в один изолированный профиль, первый (`cold`) и повторный
+(`repeat`). Эти четыре коротких запуска проверяют методику. По ним нельзя оценить FPS или вклад Atlas
+в p95 на Lite.
+
+### Подготовка и запуск A и B
+
+В Ubuntu из корня проекта собери M из проверенного коммита. Нужен приватный шаблон
+`%LOCALAPPDATA%\HorizonNX\Ryujinx` с прошивкой, ключами и настройками.
 
 ```bash
+set -eu
 ./horizon storage
 REV=$(git rev-parse HEAD)
 ./horizon prepare --rev "$REV" --variant M
 ./horizon build --rev "$REV" --variant M
 ```
 
-Укажи в `NRO` исходный файл из выведенного каталога сборки. Сверь ревизию, SHA-256,
-`frame_route_version=3` и `capture_log=true` в `build.json`. Для A используй мир и среду
-из [подготовки v2](#подготовка-a-dense-v2) только для чтения.
+Укажи в `NRO` исходный файл из выведенного каталога сборки. Сверь ревизию, SHA-256 и поля
+`frame_route_version=3`, `capture_log=true`, `frame_modes=["performance"]`, `frame_evidence=1`
+в `build.json`. В `MEMBER` укажи путь к проверенному инструментированному пакету Atlas.
+Сохрани ревизию и SHA-256 пакета. Мир и среду из [подготовки v2](#подготовка-a-dense-v2)
+используй только для чтения. Для A и B нужны один исходный NRO, одинаковые ресурсы, общие пакеты
+и настройки графики. После смены заголовка в NACP хеш `horizon.nro` должен совпасть у A и B.
+Для отдельной проверки C на ПК используй тот же пакет, что в B, с включённым радаром.
 
 ```bash
 set -eu
+: "${NRO:?}" "${MEMBER:?}"
 export HORIZON_BENCH_ROOT="$(realpath -e "$PWD/../horizon-mods/bench")"
 WORLD="$PWD/.local/atlas-sp/switch/Horizon/saves/AtlasSpruce263"
 RUNTIME="$PWD/.local/atlas-sp/auto/v2/Horizon-036M-Atlas-Bench/bench/horizon-wasm-std.wasm"
 RESOURCES="$HOME/horizon-build/resources"
 trial=$(mktemp -d "$HORIZON_BENCH_ROOT/frame-v3-XXXXXXXX")
 trial=$(basename "$trial")
-template="$trial/template/Horizon-036M-Atlas-Bench"
-run="$trial/run"
-./horizon bench stage "$template" "${NRO:?}" "$WORLD" --runtime "$RUNTIME" \
-  --variant A --farm dense --scenario farm-idle-v1 --mode performance --smoke
-./horizon bench new "$template" "$run"
-./horizon bench verify "$run/manifest.json" "$run/Horizon-036M-Atlas-Bench"
-./horizon bench ryujinx-smoke "$run" --nro "$NRO" --resources "$RESOURCES"
+for variant in A B; do
+    template="$trial/$variant/template/Horizon-036M-Atlas-Bench"
+    run="$trial/$variant/run"
+    root="$HORIZON_BENCH_ROOT/$trial/$variant"
+    inputs=("$NRO")
+    if [ "$variant" = B ]; then inputs+=("$MEMBER"); fi
+    ./horizon bench stage "$template" "${inputs[@]}" "$WORLD" --runtime "$RUNTIME" \
+      --variant "$variant" --farm dense --scenario farm-idle-v1 --mode performance --smoke
+    ./horizon bench new "$template" "$run"
+    ./horizon bench verify "$run/manifest.json" "$run/Horizon-036M-Atlas-Bench"
+    ./horizon bench ryujinx-smoke "$run" --nro "$NRO" --resources "$RESOURCES" \
+      > "$root/smoke.json" 2> "$root/launch.log"
+done
 ```
 
-Другой путь к эмулятору передай через `--exe`. Для B или C создай отдельный комплект,
-смени вариант и передай инструментированный пакет перед `"$WORLD"`.
-Команда создаёт новый `%LOCALAPPDATA%\HorizonNX\frame-*`, отключает Discord, проверку
-обновлений и доступ игры к интернету в копии настроек. Физическая SD не нужна.
+Путь к эмулятору можно задать через `--exe`. Для каждого варианта запускатель создаёт новый
+`%LOCALAPPDATA%\HorizonNX\frame-*`. В копии отключены Discord, обновления и доступ игры к интернету.
+В самой игре для маршрута v3 блокируются обращения к внешним службам и проверка обновлений.
+Запускатель сверяет настройки до и после каждого процесса и проверяет журналы игры и эмулятора
+на признаки внешних обращений. Физическая SD не нужна.
 
 - В `sdcard/` находятся переименованный в NACP `horizon.nro`, `args.txt`, `env.txt`, `client.txt` и `resources/`.
 - В `sdcard/switch/Horizon-036M-Atlas-Bench-Smoke/` игра получает `world.hzb` и `profile.hzb`,
@@ -61,17 +81,57 @@ run="$trial/run"
 - В `cold/` и `repeat/` рядом с `sdcard/` сохраняются `run.json`, `ryujinx.log`, `log.txt` и `startup-trace.jsonl`.
   Профиль приватный. При сбое сохраняй только нужные свидетельства, не публикуй его содержимое.
 
-В JSON проверь путь `profile` и два разных `capture` с `valid=true` и `smoke=true`.
-Для каждого `results[].path` повтори проверку, подставив путь в `RESULT`.
+### Проверка результатов
+
+В той же оболочке Bash повтори проверку всех четырёх каталогов из двух файлов `smoke.json`.
+Для `--template` бери сохранённый на ПК `run/bench.json` того же варианта.
+Оставь рядом с ним `manifest.json` и исходную папку профиля.
 
 ```bash
-./horizon bench frames-check "${RESULT:?}" --template "$HORIZON_BENCH_ROOT/$run/bench.json"
+set -eu
+for variant in A B; do
+    root="$HORIZON_BENCH_ROOT/$trial/$variant"
+    for index in 0 1; do
+        result=$(python3 -B -c 'import json, sys
+with open(sys.argv[1]) as f:
+    print(json.load(f)["results"][int(sys.argv[2])]["path"])' "$root/smoke.json" "$index")
+        ./horizon bench frames-check "$result" --template "$root/run/bench.json"
+    done
+done
 ```
 
-Нужны пять успешных проверок сцены, прогрев от 5 с, запись от 6 с до первой границы,
-достигшей срока, включая последний интервал. Число кадров может различаться.
-Изменение входов или первого результата, лишний либо отсутствующий результат, чужой ID,
-неполное окно, параллельный профиль в результате или общем `perf/` исключают приёмку.
+| Поле `frames-check` | Что означает `true` |
+|---|---|
+| `complete` | В `frames-v1.csv` есть начало, интервалы и конец, проверка целостности трассы прошла |
+| `evidence_verified` | Запись хоста в `logs/frame-host-v1.jsonl` подтверждает состав, условия и границы окна по паспорту и трассе |
+| `valid` | Результат прошёл все проверки своего шаблона, включая маршрут, журнал и требуемое для этой сборки подтверждение |
+| `eligible` | Запуск прошёл проверку, есть подтверждение хоста, `smoke=false` и `input=neutral`. Сопоставимость всей серии проверяй отдельно |
+
+Сверь вывод с двумя результатами в каждом `smoke.json`, а коды выхода и `offline_config` — с
+`run.json` каждой попытки. Нужны четыре разных ID, код выхода 0, `complete=true`, `valid=true`,
+`evidence_verified=true`, `smoke=true` и `eligible=false`. Сохрани значение `input`.
+`unavailable` означает, что состояние ввода неизвестно и запуск годится только для диагностики.
+Активный ввод или смена камеры исключают приёмку.
+
+- На каждой трассе проверь пять успешных `ready`, прогрев от 5 с, запись от 6 с до первой границы,
+  достигшей срока, и отсутствие потерь. Последний интервал входит целиком. Число кадров может различаться.
+- В A нужны два компонента без активации и событий Atlas. В B нужны три компонента и однократное
+  включение проб до прогрева. В записи хоста проверь `hooks` за само окно. В B для каждой группы
+  `tick`, `frame` и `hud` нужны `calls = replies > 0`. В `atlas` проверь Auto, нулевую маску радара,
+  отсутствие запросов радара и видимых меток.
+- Изменение входов или первого результата, лишний либо отсутствующий результат, чужой ID,
+  неполное окно, параллельный профиль в результате или общем `perf/` исключают приёмку.
+
+**Архив v3.** Для старых сборок без обоих полей `frame_modes` и `frame_evidence` используй
+ту же команду `frames-check` с исходным шаблоном архива. Возможны `complete=true` и `valid=true`
+при `evidence_verified=false` и `eligible=false`. Такие результаты не включай в новую серию.
+Если новый шаблон требует подтверждения, его отсутствие делает запуск недействительным.
+
+### Завершение и сбои
+
+При сбое останови серию. Сохрани первую причину и стадию из `failure`, если хост успел их записать,
+а также `launch.log`, `run.json` и хеши входов. Проверяй результат даже при отсутствии CSV.
+
 Если игра сообщила о выходе через AM и Ryujinx записал `ServiceAm Exit: Stubbed.`,
 запускатель один раз просит закрыть окно процесса с тем же EXE, профилем и NRO.
 В `cold/close.json` или `repeat/close.json` сохраняются обе строки и результат запроса.
