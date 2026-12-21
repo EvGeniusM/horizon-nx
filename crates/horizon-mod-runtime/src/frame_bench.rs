@@ -1,6 +1,7 @@
 //! Bounded, host-independent capture of adjacent frame intervals.
 pub mod cpu;
 pub mod gpu;
+pub mod live;
 pub mod spans;
 pub mod wire;
 use cpu::{CpuConfig, CpuDelta, Sample};

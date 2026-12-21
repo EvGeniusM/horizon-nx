@@ -17,7 +17,34 @@ pub enum Phase {
     ModCall,
     Present,
     MemorySnapshot,
+    Packets,
+    WorldUpdate,
+    Chunks,
+    Input,
+    TickWork,
     ServerTick = 20,
+    Visibility,
+    WorldPrepare,
+    Entities,
+    Resources,
+    Textures,
+    Encode,
+    FinishEncoder,
+    Submit,
+    Acquire,
+    QueueWait,
+    CompletionWait,
+    Limiter,
+    EventWait,
+    ServerWait,
+    Recovery,
+    SceneControl,
+    Results,
+    Profiler,
+    Scan = 40,
+    Save,
+    RadarTick,
+    DrawBlips,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct SpanMeta {
@@ -268,6 +295,10 @@ impl Track {
     }
     pub fn complete(&self) -> bool {
         self.end_us.is_some() && self.lost() == 0 && !self.timed_out && !self.invalid
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.invalid = true;
     }
 
     fn event(&mut self, at_us: u64) -> Result<(), CaptureError> {

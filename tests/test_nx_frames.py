@@ -77,6 +77,15 @@ class Reader(unittest.TestCase):
             self.assertEqual([f.gpu_us for f in trace.frames], [7, 4])
             self.assertEqual(trace.checks[0].population, 100)
 
+    def test_main_phase_codes(self):
+        for phase in [*range(15, 20), *range(21, 39), *range(40, 44)]:
+            with self.subTest(phase=phase):
+                trace = load(synthetic([2], [span(1, phase, 0, 2)]))
+                self.assertTrue(trace.complete, trace.issues)
+                self.assertEqual(breakdown(trace).frames[0].phase_us, {phase: 2})
+                self.assert_invalid(synthetic([2], [span(1, phase, 0, 2, lane="server")]), "phase_lane")
+        self.assert_invalid(synthetic([2], [span(1, 20, 0, 2)]), "phase_lane")
+
     def test_broken_trace(self):
         cases = [
             (0, 1, "nx-frame-v2", "version"), (0, 2, "foreign", "run_id"),
@@ -84,7 +93,7 @@ class Reader(unittest.TestCase):
             (0, 7, "21", "window"), (0, 3, "other", "mode"),
             (1, 5, "-1", "integer"), (1, 5, 2**32, "integer"),
             (2, 2, "1011", "frame_boundary"), (2, 1, "0", "duplicate_frame"),
-            (2, 1, "3", "frame_id"), (3, 4, "19", "phase"),
+            (2, 1, "3", "frame_id"), (3, 4, "39", "phase"),
             (4, 3, "2", "cycle"), (3, 3, "2", "cycle"),
             (4, 3, "6", "parent_lane"), (4, 3, "99", "missing_parent"),
             (4, 6, "1011", "outside_parent"), (5, 5, "1007", "overlap"),
@@ -285,6 +294,19 @@ class Timing(unittest.TestCase):
         self.assertEqual([f.parts[3].total_us for f in result.frames], [2, 3])
         with self.assertRaises(ValueError):
             breakdown(load(sample()[:-1]))
+
+    def test_component_crosses_boundary(self):
+        parent, child = 1, 2
+        hud = span(parent, 11, 8, 13)
+        call = span(child, 12, 9, 12, parent)
+        frames = breakdown(load(synthetic([10, 10], [hud, call]))).frames
+        self.assertEqual([f.self_us[parent] for f in frames], [1, 1])
+        self.assertEqual([f.self_us[child] for f in frames], [1, 2])
+        without = breakdown(load(synthetic([10, 10], [hud]))).frames
+        self.assertEqual([f.self_us[parent] for f in without], [2, 3])
+        self.assertEqual([f.gaps for f in frames], [f.gaps for f in without])
+        for f in frames + without:
+            self.assertEqual(sum(f.phase_us.values()) + f.unattributed_us, f.wall_us)
 
     def test_accounting_invariants(self):
         for start in range(6):
