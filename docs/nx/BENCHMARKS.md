@@ -18,11 +18,17 @@
 
 ## Неподвижная ферма v3 в Ryujinx
 
-Проверь, что игра действительно запустила нужные компоненты и записала всё окно `farm-idle-v1`
-в режиме `performance`. Вариант A содержит AppleSkin и Zoom. В B добавляется Atlas в Auto с выключенным
-радаром. Для каждого варианта нужны два входа в один изолированный профиль, первый (`cold`) и повторный
-(`repeat`). Эти четыре коротких запуска проверяют методику. По ним нельзя оценить FPS или вклад Atlas
-в p95 на Lite.
+Проверь четыре профиля `farm-idle-v1` для `dense` на одной сборке M. Для каждого профиля
+`ryujinx-smoke` запускает отдельные процессы `cold` и `repeat` в одной изолированной копии.
+A загружает AppleSkin и Zoom. B добавляет инструментированный Atlas в Auto с выключенным радаром.
+Для отдельной проверки C на ПК используй тот же пакет, что в B, с включённым радаром.
+
+| Профиль | Что проверяет |
+|---|---|
+| A-performance | Полное окно и отсутствие событий Atlas |
+| B-performance | Хуки Atlas без подробных строк |
+| B-frames | Фазы, серверная дорожка, вызовы и источники CPU/GPU |
+| B-diagnostics | Те же подробности и отсутствие снимков в коротком окне |
 
 ### Подготовка и запуск A и B
 
@@ -37,95 +43,170 @@ REV=$(git rev-parse HEAD)
 ./horizon build --rev "$REV" --variant M
 ```
 
-Укажи в `NRO` исходный файл из выведенного каталога сборки. Сверь ревизию, SHA-256 и поля
-`frame_route_version=3`, `capture_log=true`, `frame_modes=["performance"]`, `frame_evidence=1`
-в `build.json`. В `MEMBER` укажи путь к проверенному инструментированному пакету Atlas.
-Сохрани ревизию и SHA-256 пакета. Мир и среду из [подготовки v2](#подготовка-a-dense-v2)
-используй только для чтения. Для A и B нужны один исходный NRO, одинаковые ресурсы, общие пакеты
-и настройки графики. После смены заголовка в NACP хеш `horizon.nro` должен совпасть у A и B.
-Для отдельной проверки C на ПК используй тот же пакет, что в B, с включённым радаром.
+Задай `NRO` из выведенного каталога. Сверь версию 0.3.6M, ревизию, SHA-256 и поля
+`frame_route_version=3`, `capture_log=true`, `frame_modes=["performance","frames","diagnostics"]`
+и `frame_evidence=1` в `build.json`. В `MEMBER` укажи пакет Atlas, сверенный по SHA-256
+с записью проверенной сборки форка. Для `WORLD` и `RUNTIME` используй проверенные входы только для
+чтения. В `RESOURCES` укажи подготовленный каталог ресурсов. Пример использует стандартные пути рабочего
+стенда. Переопредели переменные, если проверенные входы лежат в другом месте. Сохрани версии и
+контрольные суммы всех входов, включая общие пакеты, конфигурацию эмулятора и графики. [Подготовка входов v2](#подготовка-a-dense-v2).
+
+Выполни команды в той же оболочке Bash. Запиши `trial` в журнал. Для каждого профиля остаются
+собственные `run/bench.json`, `manifest.json` и копия входов. При возобновлении сохрани
+принятые пары и оставь в списке только недостающие. Используй прежние входы и ту же сборку.
+Для пары, у которой уже создан каталог, выбери новый каталог опыта. После изменения игры нужна
+новая сборка и единая ревизия для всей матрицы.
 
 ```bash
-set -eu
+set -euo pipefail
+umask 077
 : "${NRO:?}" "${MEMBER:?}"
-export HORIZON_BENCH_ROOT="$(realpath -e "$PWD/../horizon-mods/bench")"
-WORLD="$PWD/.local/atlas-sp/switch/Horizon/saves/AtlasSpruce263"
-RUNTIME="$PWD/.local/atlas-sp/auto/v2/Horizon-036M-Atlas-Bench/bench/horizon-wasm-std.wasm"
-RESOURCES="$HOME/horizon-build/resources"
-trial=$(mktemp -d "$HORIZON_BENCH_ROOT/frame-v3-XXXXXXXX")
+WORLD="${WORLD:-$PWD/.local/atlas-sp/switch/Horizon/saves/AtlasSpruce263}"
+RUNTIME="${RUNTIME:-$PWD/.local/atlas-sp/auto/v2/Horizon-036M-Atlas-Bench/bench/horizon-wasm-std.wasm}"
+RESOURCES="${RESOURCES:-$HOME/horizon-build/resources}"
+HORIZON_BENCH_ROOT=$(realpath -e "$PWD/../horizon-mods/bench")
+export HORIZON_BENCH_ROOT
+trial=$(mktemp -d "$HORIZON_BENCH_ROOT/frame-3-XXXXXXXX")
 trial=$(basename "$trial")
-for variant in A B; do
-    template="$trial/$variant/template/Horizon-036M-Atlas-Bench"
-    run="$trial/$variant/run"
-    root="$HORIZON_BENCH_ROOT/$trial/$variant"
+printf 'trial=%s\n' "$trial"
+for pair in A-performance B-performance B-frames B-diagnostics; do
+    variant=${pair%%-*}
+    mode=${pair#*-}
+    run="$trial/$pair/run"
+    root="$HORIZON_BENCH_ROOT/$trial/$pair"
     inputs=("$NRO")
     if [ "$variant" = B ]; then inputs+=("$MEMBER"); fi
-    ./horizon bench stage "$template" "${inputs[@]}" "$WORLD" --runtime "$RUNTIME" \
-      --variant "$variant" --farm dense --scenario farm-idle-v1 --mode performance --smoke
-    ./horizon bench new "$template" "$run"
+    python3 -B - "$trial" "$run" "$variant" "$mode" "$WORLD" "$RUNTIME" "${inputs[@]}" <<'STAGE'
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+trial, run, variant, mode, world, runtime, *inputs = sys.argv[1:]
+base = Path(os.environ["HORIZON_BENCH_ROOT"])
+parent = base / trial
+if parent.resolve(strict=True) != parent or parent.parent != base or not parent.name.startswith("frame-3-"):
+    raise ValueError("Invalid trial directory")
+with tempfile.TemporaryDirectory(dir=parent, prefix="stage-") as tmp:
+    template = Path(tmp).relative_to(base) / "Horizon-036M-Atlas-Bench"
+    subprocess.run(["./horizon", "bench", "stage", template, *inputs, world, "--runtime", runtime,
+                    "--variant", variant, "--farm", "dense", "--scenario", "farm-idle-v1",
+                    "--mode", mode, "--smoke"], check=True)
+    subprocess.run(["./horizon", "bench", "new", template, run], check=True)
+STAGE
     ./horizon bench verify "$run/manifest.json" "$run/Horizon-036M-Atlas-Bench"
     ./horizon bench ryujinx-smoke "$run" --nro "$NRO" --resources "$RESOURCES" \
       > "$root/smoke.json" 2> "$root/launch.log"
 done
 ```
 
-Путь к эмулятору можно задать через `--exe`. Для каждого варианта запускатель создаёт новый
-`%LOCALAPPDATA%\HorizonNX\frame-*`. В копии отключены Discord, обновления и доступ игры к интернету.
-В самой игре для маршрута v3 блокируются обращения к внешним службам и проверка обновлений.
-Запускатель сверяет настройки до и после каждого процесса и проверяет журналы игры и эмулятора
-на признаки внешних обращений. Физическая SD не нужна.
+Путь к эмулятору можно задать через `--exe`. Запускатель создаёт новую копию
+`%LOCALAPPDATA%\HorizonNX\frame-*` с собственной виртуальной SD для каждой пары. Он сверяет
+неизменность входов и первый результат, проверяет офлайн-настройки до и после каждого процесса
+и читает журналы игры и эмулятора на признаки внешних обращений. В копии отключены Discord и
+обновления. Игра блокирует обращения к внешним службам и проверку обновлений на маршруте v3.
 
 - В `sdcard/` находятся переименованный в NACP `horizon.nro`, `args.txt`, `env.txt`, `client.txt` и `resources/`.
 - В `sdcard/switch/Horizon-036M-Atlas-Bench-Smoke/` игра получает `world.hzb` и `profile.hzb`,
   восстанавливает `play/` и создаёт `results/<ID>/` для каждой попытки.
 - В `cold/` и `repeat/` рядом с `sdcard/` сохраняются `run.json`, `ryujinx.log`, `log.txt` и `startup-trace.jsonl`.
-  Профиль приватный. При сбое сохраняй только нужные свидетельства, не публикуй его содержимое.
+  Профиль и журналы храни локально.
 
 ### Проверка результатов
 
-В той же оболочке Bash повтори проверку всех четырёх каталогов из двух файлов `smoke.json`.
-Для `--template` бери сохранённый на ПК `run/bench.json` того же варианта.
-Оставь рядом с ним `manifest.json` и исходную папку профиля.
+Повторно прочитай оба результата из каждого `smoke.json`. При возобновлении используй сохранённый
+каталог каждой пары и её собственный шаблон.
 
 ```bash
 set -eu
-for variant in A B; do
-    root="$HORIZON_BENCH_ROOT/$trial/$variant"
+for pair in A-performance B-performance B-frames B-diagnostics; do
+    root="$HORIZON_BENCH_ROOT/$trial/$pair"
     for index in 0 1; do
         result=$(python3 -B -c 'import json, sys
 with open(sys.argv[1]) as f:
     print(json.load(f)["results"][int(sys.argv[2])]["path"])' "$root/smoke.json" "$index")
-        ./horizon bench frames-check "$result" --template "$root/run/bench.json"
+        ./horizon bench frames-check "$result" --template "$root/run/bench.json" \
+          > "$root/confirm-$index.json"
     done
 done
 ```
+
+Сверь `confirm-0.json` и `confirm-1.json` с результатами в `smoke.json` без поля `path`, а коды
+выхода и `offline_config` — с обоими `run.json`. Для всей матрицы нужны восемь разных ID, коды
+выхода 0, успешные офлайн-проверки, один и тот же SHA-256 исходного NRO во всех профилях, одинаковый SHA-256 NRO после правки NACP
+и один хеш мира. У трёх B должен совпасть хеш Atlas. Первый результат
+каждой пары должен остаться неизменным по `results_sha256`.
 
 | Поле `frames-check` | Что означает `true` |
 |---|---|
 | `complete` | В `frames-v1.csv` есть начало, интервалы и конец, проверка целостности трассы прошла |
 | `evidence_verified` | Запись хоста в `logs/frame-host-v1.jsonl` подтверждает состав, условия и границы окна по паспорту и трассе |
 | `valid` | Результат прошёл все проверки своего шаблона, включая маршрут, журнал и требуемое для этой сборки подтверждение |
-| `eligible` | Запуск прошёл проверку, есть подтверждение хоста, `smoke=false` и `input=neutral`. Сопоставимость всей серии проверяй отдельно |
+| `eligible` | Запуск прошёл проверку, есть подтверждение хоста, `smoke=false` и `input=neutral`. Для подробных режимов также нужны `calibration.kind=fixed` и `cpu_complete=true` на длинных кадрах. Сопоставимость всей серии проверяй отдельно |
 
-Сверь вывод с двумя результатами в каждом `smoke.json`, а коды выхода и `offline_config` — с
-`run.json` каждой попытки. Нужны четыре разных ID, код выхода 0, `complete=true`, `valid=true`,
-`evidence_verified=true`, `smoke=true` и `eligible=false`. Сохрани значение `input`.
-`unavailable` означает, что состояние ввода неизвестно и запуск годится только для диагностики.
+У каждого запуска нужны `complete=true`, `valid=true`, `evidence_verified=true`, `smoke=true`,
+`eligible=false` и `input=neutral`. `input=unavailable` оставляет запуск только для диагностики.
 Активный ввод или смена камеры исключают приёмку.
 
-- На каждой трассе проверь пять успешных `ready`, прогрев от 5 с, запись от 6 с до первой границы,
-  достигшей срока, и отсутствие потерь. Последний интервал входит целиком. Число кадров может различаться.
-- В A нужны два компонента без активации и событий Atlas. В B нужны три компонента и однократное
-  включение проб до прогрева. В записи хоста проверь `hooks` за само окно. В B для каждой группы
-  `tick`, `frame` и `hud` нужны `calls = replies > 0`. В `atlas` проверь Auto, нулевую маску радара,
-  отсутствие запросов радара и видимых меток.
+- Проверь 106 действий подготовки, один маркер захвата, пять успешных `ready`, прогрев от 5 с,
+  запись от 6 с до первой подходящей границы с целым последним интервалом и отсутствие потерь.
 - Изменение входов или первого результата, лишний либо отсутствующий результат, чужой ID,
-  неполное окно, параллельный профиль в результате или общем `perf/` исключают приёмку.
+  неполное окно и параллельный профиль в результате или общем `perf/` исключают приёмку.
+- В A нужны два компонента без активации и событий Atlas. В B нужны три компонента и однократное
+  включение проб до прогрева. Сверь `calls = replies > 0` отдельно для `tick`, `frame` и `hud`
+  внутри окна. Проверь Auto, нулевую маску радара, ноль запросов радара и видимых меток.
+- В `performance` CPU и GPU для трассы выключены. Подробных строк фаз и GPU нет. В `frames`
+  и `diagnostics` нужны подтверждённая серверная дорожка, учёт вызовов, включая короткие пары,
+  которые округлились до нуля, и пустой `balance_errors`.
+- Для подробных режимов сумма собственного времени фаз главного потока и явных пробелов равна
+  `wall_us` в каждом кадре. Сервер, GPU и разбиение на время исполнения CPU и время вне исполнения
+  читаются отдельно. Смотри `coverage` по всем кадрам и по длинным с `wall_us ≥ p95_us`.
+  Если в любой выборке меньше 95%, запиши `longest_gap` и его соседние фазы для следующей проверки.
+  Оставь неразмеченный интервал видимым.
 
 **Архив v3.** Для старых сборок без обоих полей `frame_modes` и `frame_evidence` используй
 ту же команду `frames-check` с исходным шаблоном архива. Возможны `complete=true` и `valid=true`
 при `evidence_verified=false` и `eligible=false`. Такие результаты не включай в новую серию.
 Если новый шаблон требует подтверждения, его отсутствие делает запуск недействительным.
+
+### CPU, GPU и снимки
+
+- `off_cpu_us` вычисляется как `wall_us − thread_cpu_us`. Эта дельта сама по себе не различает
+  сон, блокировку и вытеснение. `disabled` означает выключенное измерение, `unavailable` означает
+  недоступный счётчик, `read_error` означает отказ чтения границы. Измеренный ноль сохраняется.
+  Превышение в пределах `epsilon_us` даёт `clamped_jitter` и ограничивает CPU длительностью кадра.
+  При большем превышении `out_of_range` сохраняет исходную дельту, а расчётные поля остаются пустыми.
+- Для пилота не задавай `--cpu-epsilon-us`. Проверь `calibration.kind=pilot`, источник и частоту,
+  пробы занятого потока и известного сна, `pilot_ok` и пропуски CPU по обеим выборкам. Пилот
+  проверяет счётчик в своей среде. До зачётной серии на Lite отдельно откалибруй тот же источник
+  на устройстве вне окна и зафиксируй единый `--cpu-epsilon-us` при подготовке подробных профилей.
+  Сверь `calibration.kind=fixed` и допуск в отчётах. Для вывода о работе и ожиданиях на длинных
+  кадрах Lite нужны `ok` или `clamped_jitter` во всей длинной выборке. При пропуске укажи кадр
+  и оставь вывод частичным.
+- `gpu_statuses` показывает, пришла ли штатная пара отметок GPU для исходного кадра.
+  `gpu_coverage` описывает охват работы этими отметками. При `ok` охват может оставаться
+  `partial` или `unknown`. Допустимые `unsupported` и `pending_at_close` требуют явной записи,
+  а отсутствующее измерение нельзя подставлять как ноль.
+- У обоих подробных режимов в smoke должно быть `snapshots_ok=0`. Снимки есть только в полном
+  `diagnostics` на контрольных сроках 10 и 20 с от начала окна, при первом подходящем `control`.
+  Пропущенный срок, ошибка или пустой снимок исключают оценку стоимости снимков. Проверь оба
+  фактических времени и статусы в полном окне отдельно.
+
+### Итог проверки в Ryujinx
+
+Сборка 0.3.6M из `fbfcc25db4` прошла все четыре пары. В порядке `cold / repeat` получено 356/355 интервалов
+для A-performance, 267/314 для B-performance, 278/308 для B-frames и 260/310 для B-diagnostics.
+Все восемь захватов прошли повторное чтение с нейтральным вводом. Во всех B за окно подтверждено
+120 пар вызовов и ответов `tick`, а число пар `frame` и `hud` совпало с числом интервалов.
+У A событий Atlas нет.
+
+Все 1 156 подробных интервалов сошлись точно и получили ответ GPU `ok` с охватом `partial`.
+Разметка покрыла 98,55–98,85% времени во всех кадрах и 99,29–99,41% в длинных. CPU был валиден
+в 1 155 интервалах. В повторе B-diagnostics кадр 144 получил `out_of_range` при исходной дельте CPU
+27 464 мкс и `wall_us=27185`. Этот кадр вне длинной выборки. Во всех подробных запусках
+пилот счётчика `thread_ticks` прошёл, снимков было ноль. Результат подтверждает путь захвата и
+проверки. Для оценки FPS, p95, цены записи или вклада Atlas нужны серии на Lite.
 
 ### Завершение и сбои
 
