@@ -202,6 +202,82 @@ class FrameRun(ControlFixture, unittest.TestCase):
         template.write_bytes(nx_profiles.encode(meta))
         self.assertFalse(check(record)["valid"])
 
+    def test_tick_ids_follow_lane_time_and_parent(self):
+        result, template, record = self.detailed("frames")
+        path = result / "frames-v1.csv"
+        record["sources"][1].update(starts=2, rows=2)
+        record["lanes"]["main"].update(starts=8, rows=6, output_peak=6)
+        record["lanes"]["server"].update(starts=1, rows=2, output_peak=2)
+        (result / "logs/frame-host-v1.jsonl").write_text(json.dumps(record) + "\n")
+        # Later ticks precede earlier ones in the file. Gaps and IDs shared across lanes are valid.
+        trace = path.read_text().replace("drawn,1,", "drawn,2,").replace(
+            "span,main,2,",
+            "span,main,6,1,3,16000100,16000110,0,0,,6,,,\nspan,main,2,").replace(
+            "16000000,46000000,1,1,,1,,,", "16000100,46000000,0,1,,6,,,\n"
+            "span,server,9223372036854775808,,20,16000000,16000100,1,0,,2,,,").replace(
+            ",1,6,1,5,0,0,0,0,0,1,5,1,1,5,", ",1,8,1,5,0,0,0,0,0,1,6,2,1,5,")
+        path.write_text(trace)
+        self.assertTrue(check_run(result, template)["valid"])
+        for prefix, before, wrong in (("16000110,0,0,,", "6", ("", "0", "1", "2")),
+                                      ("46000000,0,1,,", "6", ("", "0", "1", "2")),
+                                      ("16000020,0,0,,", "2", ("", "6"))):
+            for after in wrong:
+                with self.subTest(prefix=prefix, tick=after):
+                    path.write_text(trace.replace(prefix + before, prefix + after))
+                    report = check_run(result, template)
+                    self.assertTrue(report["complete"], report)
+                    self.assertFalse(report["valid"] or report["evidence_verified"], report)
+
+    def test_waits_link_to_one_prior_request_of_the_right_kind(self):
+        result, template, record = self.detailed("frames")
+        path = result / "frames-v1.csv"
+        # A submission can be waited on twice. A short or out-of-window send leaves no link.
+        spans = [
+            "span,main,11,1,31,16000150,16000160,0,0,,,,,9",
+            "span,main,10,1,30,16000140,16000150,0,0,,,,,9",
+            "span,main,9,1,28,16000130,16000140,0,0,,,,,9",
+            "span,main,8,1,34,16000120,16000130,0,0,,,,,",
+            "span,main,7,1,34,16000110,16000120,0,0,,,,,7",
+            "span,main,6,1,15,16000100,16000110,0,0,,,,,7",
+            "span,main,12,1,15,16000160,16000170,0,0,,,,,10",
+        ]
+        for phase, rows in ((15, 2), (34, 2), (28, 1), (30, 1), (31, 1)):
+            record["sources"].append(dict(phase=phase, mod_id=None, hook_id=None, starts=rows,
+                                          zero_us=0, clipped_start=0, rows=rows))
+        record["lanes"]["main"].update(starts=14, rows=12, output_peak=12)
+        record["wait_sources"]["server"] = dict(status="measured", pairs=2)
+        (result / "logs/frame-host-v1.jsonl").write_text(json.dumps(record) + "\n")
+        trace = path.read_text().replace("span,server", "\n".join(spans) + "\nspan,server").replace(
+            ",1,6,1,5,0,0,0,0,0,1,5,1,1,5,", ",1,13,1,5,0,0,0,0,0,1,12,1,1,5,")
+        path.write_text(trace)
+        self.assertTrue(check_run(result, template)["valid"])
+        for before, after in ((spans[4], spans[4][:-1] + "1"), (spans[1], spans[1][:-1] + "7"),
+                              (spans[0], spans[0][:-1] + "7"), (spans[6], spans[6][:-2] + "7"),
+                              (spans[6], spans[6][:-2] + "0"),
+                              (",2,2,4,\n", ",2,2,4,8\n"),
+                              (",15,16000100,16000110,", ",15,16000170,16000180,")):
+            with self.subTest(after=after):
+                path.write_text(trace.replace(before, after, 1))
+                report = check_run(result, template)
+                self.assertTrue(report["complete"], report)
+                self.assertFalse(report["valid"] or report["evidence_verified"], report)
+
+    def test_snapshot_uses_first_visible_control_in_slot(self):
+        result, template, record = self.detailed()
+        path = result / "frames-v1.csv"
+        record["lanes"]["main"].update(starts=12, rows=10, output_peak=10)
+        next(s for s in record["sources"] if s["phase"] == 4).update(starts=3, rows=3)
+        (result / "logs/frame-host-v1.jsonl").write_text(json.dumps(record) + "\n")
+        trace = path.read_text().replace(",4,26000000,26000080,", ",4,26000005,26000080,").replace(
+            "check,ready,", "span,main,10,1,4,25999999,26000005,0,0,,,,,\ncheck,ready,", 1).replace(
+            ",1,10,1,7,0,0,0,0,0,1,9,1,1,7,", ",1,11,1,7,0,0,0,0,0,1,10,1,1,7,")
+        path.write_text(trace)
+        self.assertTrue(check_run(result, template)["valid"])
+        path.write_text(trace.replace("25999999", "26000000"))
+        report = check_run(result, template)
+        self.assertTrue(report["complete"], report)
+        self.assertFalse(report["valid"] or report["evidence_verified"], report)
+
     def test_unreported_snapshot_calls_and_wrong_slots(self):
         for mode, smoke in (("diagnostics", False), ("diagnostics", True), ("frames", False)):
             result, template, record = self.detailed(mode, smoke=smoke)

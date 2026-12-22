@@ -164,6 +164,48 @@ def counts(data, rows, clipped):
             "inconsistent source counts")
 
 
+CLIENT_TICK, CONTROL = 3, 4
+PACKETS, SUBMIT = 15, 28
+QUEUE_WAIT, COMPLETION_WAIT, SERVER_WAIT = 30, 31, 34
+REQUEST_PHASE = {QUEUE_WAIT: SUBMIT, COMPLETION_WAIT: SUBMIT, SERVER_WAIT: PACKETS}
+
+
+def span_links(trace):
+    # CSV rows need not be chronological. Resolve links on original spans before splitting.
+    ticks = defaultdict(list)
+    requests, waits = {}, []
+    for span in trace.spans.values():
+        if span.phase == (CLIENT_TICK if span.lane == "main" else SERVER_TICK):
+            ticks[span.lane].append(span)
+        else:
+            parent = trace.spans.get(span.parent_id)
+            require(span.tick_id == (parent.tick_id if parent else None),
+                    f"incorrect inherited tick ID on span {span.id}")
+
+        request = span.request_id
+        if request is None:
+            continue
+        if span.phase in (PACKETS, SUBMIT):
+            require(request > 0 and request not in requests, f"invalid or duplicate request ID {request}")
+            requests[request] = span
+        else:
+            require(span.phase in REQUEST_PHASE, f"unexpected request ID on span {span.id}")
+            waits.append(span)
+
+    for lane, entries in ticks.items():
+        previous = 0
+        for tick in sorted(entries, key=lambda s: (s.start_us, s.id)):
+            require(tick.tick_id is not None and tick.tick_id > previous,
+                    f"missing or unordered {lane} tick ID on span {tick.id}")
+            previous = tick.tick_id
+
+    # A queue wait and a later completion wait can refer to the same submission.
+    for wait in waits:
+        source = requests.get(wait.request_id)
+        require(source and source.phase == REQUEST_PHASE[wait.phase] and source.end_us <= wait.start_us,
+                f"invalid request link on span {wait.id}")
+
+
 def lanes(record, trace):
     for index, (name, depth) in enumerate((("main", 64), ("server", 16)), 1):
         lane = record["lanes"][name]
@@ -235,7 +277,7 @@ def sources(record, trace):
         key = span.phase, span.mod_id, span.hook_id
         rows[key] += 1
         clipped[key] += span.clipped_start
-        if span.phase == 3 and not span.clipped_start:
+        if span.phase == CLIENT_TICK and not span.clipped_start:
             ticks[bisect_right(ends, span.start_us)] += 1
         if span.phase in PROBES:
             owner = probe_owner(span, trace.spans)
@@ -281,14 +323,14 @@ def sources(record, trace):
     require(used == names.keys() and rows.keys() <= seen
             and all(totals[k] == record["lanes"]["main"][k] for k in COUNT_FIELDS),
             "incomplete source table")
-    require(starts[3] == sum(f.ticks for f in trace.frames)
+    require(starts[CLIENT_TICK] == sum(f.ticks for f in trace.frames)
             and all(ticks[f.id] <= f.ticks for f in trace.frames), "client tick mismatch")
     for i, name in enumerate(("tick", "frame", "hud")):
         require(record["hooks"][name]["calls"] == calls[i], "hook calls differ from ModCall")
     require(starts[SNAPSHOT] == sum(c.stage == "snapshot" for c in trace.checks),
             "unreported memory snapshot calls")
     probe_counts(record, calls, pairs, minimum, maximum)
-    for name, phase in (("events", 33), ("server", 34)):
+    for name, phase in (("events", 33), ("server", SERVER_WAIT)):
         observed = record["wait_sources"][name]
         n = starts[phase]
         if n:
@@ -313,6 +355,7 @@ def detailed_evidence(record, meta, trace):
             and all((f.gpu_status != "unsupported") == supported for f in trace.frames if f.draw == "drawn"),
             "invalid GPU evidence")
     lanes(record, trace)
+    span_links(trace)
     sources(record, trace)
     return calibration(record["calibration"], run, meta["frame_detail"])
 
@@ -329,9 +372,12 @@ def snapshots(trace, meta):
         span = trace.spans[check.span_id]
         parent = trace.spans.get(span.parent_id)
         start = trace.run.start_us + ordinal * 10_000_000
+        first_control = min((s.start_us for s in trace.spans.values()
+                             if s.lane == "main" and s.phase == CONTROL and s.start_us >= start),
+                            default=None)
         require(check.ordinal == ordinal and check.at_us == span.start_us and check.status == "ok"
-                and span.phase == SNAPSHOT and not span.clipped_end and parent and parent.phase == 4
-                and start <= parent.start_us <= span.start_us < start + 10_000_000
+                and span.phase == SNAPSHOT and not span.clipped_end and parent and parent.phase == CONTROL
+                and first_control == parent.start_us <= span.start_us < start + 10_000_000
                 and span.start_us < span.end_us, "invalid scheduled memory snapshot")
         expected.append(dict(ordinal=ordinal, at_us=check.at_us, end_us=span.end_us,
                              status="ok", span_id=span.id))
