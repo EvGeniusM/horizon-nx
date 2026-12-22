@@ -604,6 +604,9 @@ fn main() {
 use std::time::Instant;
 #[path = "MOUSE_PATH"] mod mouse;
 use mouse::{MouseLook, LookOptions, Rotation};
+// This fixture runs the real input handler with frame recording disabled.
+enum FramePhase { Events }
+fn frame_scope(_: FramePhase) {}
 struct ActiveEventLoop;
 struct DeviceId;
 enum DeviceEvent { MouseMotion { delta: (f64, f64) }, Other }

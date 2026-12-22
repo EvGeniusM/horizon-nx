@@ -227,7 +227,7 @@ fn check_packed_span(hook: Option<u32>) {
     let [parent, zero, max] = &rows[..] else {
         panic!("expected three spans")
     };
-    assert_eq!(bounds(&parent), (1, u64::MAX, true, true));
+    assert_eq!(bounds(parent), (1, u64::MAX, true, true));
     assert_eq!(
         (
             parent.meta.id,
