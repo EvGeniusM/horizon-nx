@@ -25,7 +25,8 @@ impl Game<'_> {
         if let Some(title) = &self.title
             && (title.last_server != self.settings.file.string("lastServer")
                 || title.skip_multiplayer_warning
-                    != self.settings.file.bool("skipMultiplayerWarning"))
+                    != self.settings.file.bool("skipMultiplayerWarning")
+                || title.anticheat_warning_seen != self.settings.extras.anticheat_warning_ack)
         {
             self.settings.file.set(
                 "lastServer",
@@ -35,6 +36,7 @@ impl Game<'_> {
                 "skipMultiplayerWarning",
                 horizon_client::options_file::V::Bool(title.skip_multiplayer_warning),
             );
+            self.settings.extras.anticheat_warning_ack = title.anticheat_warning_seen;
             self.settings.save(&Self::options_path());
         }
     }
@@ -496,6 +498,10 @@ impl Game<'_> {
                     use horizon_client::clipboard::Clipboard;
                     self.clipboard.set(&text);
                 }
+                Event::ListMods => {
+                    // In a running game the rows were listed when it loaded
+                    // (`start_mods`), and installs re-list; nothing to do.
+                }
                 Event::BrowseMods => {
                     let ui = &mut self.ui.options.mod_browser;
                     self.mod_jobs.browse(ui, Self::game_dir());
@@ -534,7 +540,6 @@ impl Game<'_> {
                     let _ = std::fs::create_dir_all(&dir);
                     super::packs::open_folder(&dir);
                 }
-                #[cfg(feature = "switch-mods")]
                 Event::SwitchMod(index) => {
                     if let Some(dir) = Self::options_path().parent()
                         && self

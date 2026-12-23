@@ -100,8 +100,12 @@
   Используй абсолютные пути в Ubuntu. Кэш host, модов и Switch хранится отдельно от архивов.
 - `host` тестирует снимок рабочих файлов. Для Zoom используется временная копия.
   `prepare` и `build` берут только архив названного коммита, по умолчанию HEAD.
-  Локальные изменения показываются до упаковки. В архив подставляются `inputs/Cargo.switch.lock`
-  и `inputs/switch-patches` из каталога сборки. Корневой Cargo.lock предназначен для ПК.
+  Локальные изменения показываются до упаковки. В архив подставляется `packaging/switch/Cargo.switch.lock`.
+  Патчи берутся из `third_party/patches` по `packaging/switch/horizon-patches.toml`.
+  Подготовь чистую копию [bevy-horizon](https://github.com/JohnUzoka/bevy-horizon) на ревизии
+  `989c23af6580bb5d73e9dddcfec955e5ce2e97eb` в `$HX_BEVY_HORIZON` или
+  `${XDG_CACHE_HOME:-$HOME/.cache}/horizon-switch/bevy-horizon`. Старые ревизии используют
+  `inputs/Cargo.switch.lock` и `inputs/switch-patches` из каталога сборки. Корневой Cargo.lock предназначен для ПК.
   `prepare` проверяет файлы и синтаксис без Docker. `build` фиксирует образ по ID и создаёт
   каталог в `output` с журналом, NRO, манифестом выпуска, `SHA256SUMS` и паспортом `build.json`.
 

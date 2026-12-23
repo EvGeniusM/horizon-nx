@@ -192,16 +192,22 @@ fn folder_metadata_present(path: &Path) -> bool {
 /// `pack.mcmeta`, a feature pack (`PackSource.FEATURE`). Off until a world
 /// selects them.
 pub fn feature_packs(resources: &Path) -> Vec<DataPack> {
-    let Ok(entries) = std::fs::read_dir(resources.join("data").join("minecraft").join("datapacks"))
-    else {
+    // A sparse staged mod-content root keeps the built-in packs in its base;
+    // the listing resolves each pack to whichever root holds it (#12774).
+    let Ok(dir) = horizon_core::staged_root::read_dir(
+        resources.join("data").join("minecraft").join("datapacks"),
+    ) else {
         return Vec::new();
     };
     let mut packs = Vec::new();
-    for e in entries.flatten() {
-        let path = e.path();
-        if path.join("pack.mcmeta").exists() {
+    for path in dir {
+        if horizon_core::staged_root::is_file(path.join("pack.mcmeta")) && path.is_dir() {
             let mut pack = DataPack {
-                id: e.file_name().to_string_lossy().into_owned(),
+                id: path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
                 source: ResourceSource::directory(path),
                 selection: None,
             };
@@ -299,7 +305,7 @@ pub fn screen_packs(dir: &Path, resources: &Path) -> Vec<crate::pack_screen::Pac
         description_style: Style::default(),
         source: Source::BuiltIn,
         compat: Compat::Compatible,
-        icon: std::fs::read(resources.join("pack.png"))
+        icon: horizon_core::staged_root::read(resources.join("pack.png"))
             .ok()
             .as_deref()
             .and_then(load_icon),

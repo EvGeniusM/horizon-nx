@@ -135,6 +135,7 @@ impl StartupMenu {
             );
             title.last_server = settings.file.string("lastServer");
             title.skip_multiplayer_warning = settings.file.bool("skipMultiplayerWarning");
+            title.anticheat_warning_seen = settings.extras.anticheat_warning_ack;
             // Gui.addInitialScreens: the accessibility onboarding comes first.
             if settings.file.bool("onboardAccessibility") {
                 title.start_onboarding();
@@ -1072,6 +1073,7 @@ impl Loading {
             title.last_server != self.settings.file.string("lastServer")
                 || title.skip_multiplayer_warning
                     != self.settings.file.bool("skipMultiplayerWarning")
+                || title.anticheat_warning_seen != self.settings.extras.anticheat_warning_ack
         }) {
             self.save_menu_settings();
         }
@@ -1088,6 +1090,7 @@ impl Loading {
                 "skipMultiplayerWarning",
                 horizon_client::options_file::V::Bool(title.skip_multiplayer_warning),
             );
+            self.settings.extras.anticheat_warning_ack = title.anticheat_warning_seen;
         }
         self.settings.save(&Game::options_path());
     }
@@ -1211,6 +1214,17 @@ impl Loading {
                     let _ = std::fs::create_dir_all(&dir);
                     packs::open_folder(&dir);
                 }
+                Event::ListMods => {
+                    // The Options screen's Mods row pushes the page without the
+                    // title's own scan; ask for it so the installed packages are
+                    // listed, not just Minecraft and Horizon.
+                    let selected = self
+                        .options
+                        .as_ref()
+                        .map(|options| options.mods.selected.as_ref())
+                        .unwrap_or_default();
+                    list_menu_mods(&mut self.settings.mods, selected);
+                }
                 Event::BrowseMods => {
                     let ui = &mut self.menu.options.mod_browser;
                     self.menu.mod_jobs.browse(ui, Game::game_dir());
@@ -1289,7 +1303,6 @@ impl Loading {
                 Event::AccessibilityHelp => {
                     super::packs::open_uri(super::options::ACCESSIBILITY_HELP_LINK)
                 }
-                #[cfg(feature = "switch-mods")]
                 Event::SwitchMod(index) => {
                     if let Some(dir) = Game::options_path().parent()
                         && let Some(on) = self.menu.options.switch_mod_saved(
@@ -1297,6 +1310,7 @@ impl Loading {
                             index,
                             &horizon_client::logging::shared_dir(dir),
                         )
+                        && self.settings.mods.switch_wasm_loaded(index).is_some()
                     {
                         let id = &self.settings.mods.installed[index].id;
                         mod_api::__private::set_mod_enabled(id, on);
@@ -2112,7 +2126,8 @@ impl Loading {
 }
 
 /// The Mods screen before a game exists lists the installed packages as `Game::start_mods`
-/// does, without what loading finds out (refusals, the native mods built in).
+/// does, without what loading finds out (refusals, the native mods built in). A file that
+/// can't be read gets the same row as there, so it doesn't vanish from the list.
 fn list_menu_mods(
     mods: &mut horizon_client::mod_list::ModList,
     selected: &[horizon_mod_package::selection::SelectedPackage],
@@ -2120,15 +2135,34 @@ fn list_menu_mods(
     use horizon_client::mod_list::{DIR, Installed, ModInfo};
     mods.installed.clear();
     mods.info.clear();
-    for path in horizon_mod_package::find(&Game::game_dir().join(DIR)) {
+    let dir = Game::game_dir().join(DIR);
+    let paths = horizon_mod_package::find(&dir);
+    log::info!(
+        "Horizon: Mods screen: {} package(s) in {}",
+        paths.len(),
+        dir.display()
+    );
+    for path in paths {
         let from_disk;
         let package = if let Some(found) = selected.iter().find(|found| found.path == path) {
             &found.package
         } else {
             from_disk = match horizon_mod_package::Package::read(&path) {
                 Ok(package) => package,
-                Err(error) => {
-                    log::warn!("Horizon: cannot list mod {}: {error}", path.display());
+                Err(e) => {
+                    log::warn!("Horizon: Mods screen: can't read {}: {e}", path.display());
+                    mods.installed.push(Installed {
+                        id: String::new(),
+                        title: path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                        description: String::new(),
+                        problem: Some(format!("Can't be read: {e}")),
+                        dev: false,
+                        native: None,
+                    });
                     continue;
                 }
             };

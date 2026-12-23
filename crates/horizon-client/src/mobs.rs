@@ -4962,9 +4962,10 @@ pub struct EntityModelDocument(Arc<Value>);
 
 impl EntityModelDocument {
     pub fn load(root: &Path) -> crate::Result<Self> {
-        Ok(Self(Arc::new(serde_json::from_slice(&fs::read(
-            root.join("entity-models.json"),
-        )?)?)))
+        // A sparse staged root keeps this table in its base (#12774).
+        Ok(Self(Arc::new(serde_json::from_slice(
+            &horizon_core::staged_root::read(root.join("entity-models.json"))?,
+        )?)))
     }
 
     pub fn model(&self, key: &str) -> Option<Part> {

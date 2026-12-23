@@ -753,15 +753,10 @@ pub fn shared_tables(root: &Path, overlay: &PackOverlay) -> io::Result<Arc<LootT
         root.hash(&mut hasher);
         overlay.conditions.hash(&mut hasher);
         let data = root.join("data");
-        let mut namespaces: Vec<_> = fs::read_dir(&data)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .collect();
-        namespaces.sort();
+        // A sparse staged root's namespaces live in its base (#12774).
+        let namespaces = crate::json_folder::namespaces(&data);
         for namespace in namespaces {
-            hash_files(&namespace.join("loot_table"), &mut hasher);
+            hash_files(&data.join(namespace).join("loot_table"), &mut hasher);
         }
         overlay
             .kind("loot_table")

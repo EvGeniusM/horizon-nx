@@ -16,7 +16,9 @@ mod grindstone_part_tests;
 mod models;
 pub use models::{AnvilResult, EnchantmentRow};
 use serde_json::Value;
-use std::{collections::HashSet, fs, path::Path, sync::Arc};
+#[cfg(test)]
+use std::fs;
+use std::{collections::HashSet, path::Path, sync::Arc};
 
 /// Everything the workstation menus read, loaded once with the resources.
 pub struct StationData {
@@ -809,15 +811,13 @@ impl StationRecipes {
             }
         }
         let mut trim_materials = Vec::new();
-        let mut tm: Vec<_> = fs::read_dir(root.join("data/minecraft/trim_material"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .collect();
+        // A sparse staged root keeps this folder in its base (#12774).
+        let mut tm: Vec<_> =
+            horizon_core::staged_root::read_dir(root.join("data/minecraft/trim_material"))
+                .unwrap_or_default();
         tm.sort();
         for p in tm {
-            if let Ok(bytes) = fs::read(&p)
+            if let Ok(bytes) = horizon_core::staged_root::read(&p)
                 && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
             {
                 let id = format!(

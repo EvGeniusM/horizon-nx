@@ -59,6 +59,9 @@ pub enum Action {
     Link(String),
     /// A click to copy the mod id or version.
     Copy(String),
+    /// Turn the installed mod at this index of `ModList::installed` on or off (the Switch's
+    /// footer, where no launcher chooses).
+    Toggle(usize),
 }
 
 /// One mod as the screen shows it.
@@ -88,6 +91,10 @@ struct Entry {
     status: Option<Text>,
     /// Dependency-policy notices, independently scrollable below the status.
     note: Option<Text>,
+    /// State of the footer switch. Wasm mods with a panel switch never get a second one.
+    footer_on: Option<bool>,
+    /// It has a load problem, which its status shows whatever it is switched to.
+    problem: Option<String>,
 }
 impl Entry {
     fn config_available(&self) -> bool {
@@ -113,8 +120,9 @@ impl Entry {
         Self {
             id: "horizon".into(),
             name: "Horizon".into(),
-            version: horizon_core::release::VERSION.into(),
+            version: horizon_version(),
             authors: "Ludovic Marie and the Horizon contributors".into(),
+            credits: "Nintendo Switch port: John Uzoka".into(),
             license: "MIT".into(),
             description: crate::lang::get("horizon.mods.screen.horizon.description"),
             ..Self::default()
@@ -130,6 +138,21 @@ fn switch_status(on: Option<bool>, loaded: bool, failed: bool) -> Option<Text> {
         Some(tr("horizon.mods.screen.switch.restart").with_color(d::GRAY))
     } else {
         None
+    }
+}
+
+/// What the Mods screen numbers this build with: the Switch release tag when the NRO
+/// was built from one (`HORIZON_SWITCH_VERSION`, `scripts/hx-release.sh`), a development
+/// Switch build's own commit (`HORIZON_GAME_BUILD_ID`, set by `packaging/switch/build.sh`),
+/// and otherwise the plain release version. The crate version a build from source falls
+/// back to ("0.1.0") says nothing about which build is running.
+fn horizon_version() -> String {
+    if let Some(release) = option_env!("HORIZON_SWITCH_VERSION") {
+        return release.to_owned();
+    }
+    match option_env!("HORIZON_GAME_BUILD_ID") {
+        Some(id) => format!("dev · {}", id.get(..7).unwrap_or(id)),
+        None => horizon_core::release::VERSION.to_owned(),
     }
 }
 
@@ -281,6 +304,8 @@ pub struct ModsScreen {
     pub width: i32,
     pub height: i32,
     in_world: bool,
+    /// The Switch has no file browser or launcher to choose which mods run.
+    toggle_in_footer: bool,
     entries: Vec<Entry>,
     /// The mods' icons by [`Entry::icon`], 128x128 RGBA, for [`Self::bind_icons`].
     pub icons: HashMap<String, Arc<[u8]>>,
@@ -336,7 +361,12 @@ impl ModsScreen {
             let status = if let Some(problem) = &installed.problem {
                 Some(Text::literal(problem.clone()).with_color(RED))
             } else if !mods.is_on(index) {
-                Some(tr("horizon.mods.screen.off").with_color(d::GRAY))
+                let key = if cfg!(target_os = "horizon") {
+                    "horizon.mods.screen.off_here"
+                } else {
+                    "horizon.mods.screen.off"
+                };
+                Some(tr(key).with_color(d::GRAY))
             } else {
                 None
             };
@@ -380,6 +410,12 @@ impl ModsScreen {
                 switch_loaded: switch.unwrap_or(false),
                 status,
                 note,
+                footer_on: (!installed.dev
+                    && !installed.id.is_empty()
+                    && !(cfg!(feature = "switch-mods")
+                        && info.is_some_and(|i| i.switch_wasm_loaded.is_some())))
+                .then(|| mods.is_on(index)),
+                problem: installed.problem.clone(),
             });
         }
         let mut search = TextField::new(0, 0, SIDEBAR_W - SORT_W - 4, CONTROL_H);
@@ -389,6 +425,7 @@ impl ModsScreen {
             width,
             height,
             in_world,
+            toggle_in_footer: cfg!(target_os = "horizon"),
             entries,
             icons,
             search,
@@ -470,13 +507,28 @@ impl ModsScreen {
             .then(|| g.buttons[1].map(|v| v as f32))
     }
 
-    #[cfg(feature = "switch-mods")]
+    /// Update either switch only after the settings file has been written.
     pub fn switch_result(&mut self, index: usize, on: Option<bool>, failed: bool) {
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.index == Some(index)) {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.index == Some(index)) else {
+            return;
+        };
+        #[cfg(feature = "switch-mods")]
+        if entry.switch_on.is_some() {
             entry.switch_on = on.or(entry.switch_on);
             entry.status = switch_status(entry.switch_on, entry.switch_loaded, failed);
+            return;
+        }
+        if failed {
+            entry.status = Some(tr("horizon.mods.screen.switch.save_failed").with_color(RED));
+        } else if let Some(on) = on {
+            entry.footer_on = Some(on);
+            entry.status = Some(match &entry.problem {
+                Some(problem) => Text::literal(problem.clone()).with_color(RED),
+                None => tr("horizon.mods.screen.restart").with_color(GOLD),
+            });
         }
     }
+
     /// Puts the search box where the layout has it.
     fn place(&mut self) {
         let [x, y, w, h] = self.geo().search;
@@ -774,10 +826,17 @@ impl ModsScreen {
         for (i, r) in g.footer.into_iter().enumerate() {
             if hit(r, x, y) {
                 self.search.focused = false;
-                let action = if i == 0 {
-                    Action::OpenFolder
-                } else {
-                    Action::Back
+                let action = match i {
+                    0 if self.toggle_in_footer => match self.current() {
+                        Some(Entry {
+                            footer_on: Some(_),
+                            index: Some(index),
+                            ..
+                        }) => Action::Toggle(*index),
+                        _ => return (Action::None, false),
+                    },
+                    0 => Action::OpenFolder,
+                    _ => Action::Back,
                 };
                 return (action, true);
             }
@@ -987,7 +1046,7 @@ impl ModsScreen {
         separator_at(&mut out, "header", px - FRAME_PAD, py - FRAME_PAD, frame_w);
         separator_at(&mut out, "footer", px - FRAME_PAD, py + view, frame_w);
 
-        self.draw_list(&mut out, m, &g);
+        self.draw_list(&mut out, m, &g, mouse);
 
         // The info panel's contents.
         let selected = self.current();
@@ -1159,8 +1218,17 @@ impl ModsScreen {
             );
         }
         // The footer.
-        let labels = [tr("horizon.mods.open_folder"), tr("gui.back")];
+        let on = selected.and_then(|e| e.footer_on);
+        let first = match (self.toggle_in_footer, on) {
+            (false, _) => tr("horizon.mods.open_folder"),
+            (true, Some(false)) => tr("horizon.mods.screen.turn_on"),
+            (true, _) => tr("horizon.mods.screen.turn_off"),
+        };
+        let labels = [first, tr("gui.back")];
         for (i, (r, label)) in g.footer.into_iter().zip(&labels).enumerate() {
+            if i == 0 && self.toggle_in_footer && on.is_none() {
+                continue;
+            }
             let hover = d::inside(mouse, r[0], r[1], r[2], r[3]);
             crate::widgets::widget_cursor(hover, true);
             if i == 1 {
@@ -1186,7 +1254,7 @@ impl ModsScreen {
     }
 
     /// The sidebar's `ModsList`: an `ObjectSelectionList` of 28 px rows.
-    fn draw_list(&self, out: &mut Vec<Draw>, m: &Measure, g: &Geo) {
+    fn draw_list(&self, out: &mut Vec<Draw>, m: &Measure, g: &Geo, mouse: (i32, i32)) {
         let [x, y, w, h] = g.list;
         let prefix = if self.in_world { "inworld_" } else { "" };
         let amount = self.list.amount as i32;
@@ -1218,22 +1286,15 @@ impl ModsScreen {
         }
         let row_w = w - 6 - if scrollable { SCROLLBAR_W } else { 0 };
         let left = x + 3;
+        let mark = crate::widgets::targets_mark();
         for (position, &i) in self.shown.iter().enumerate() {
             let top = y + 2 - amount + position as i32 * ROW_H;
             if top + ROW_H < y || top > y + h {
                 continue;
             }
-            #[cfg(feature = "switch-mods")]
-            {
-                let visible_top = top.max(y);
-                let visible_bottom = (top + ROW_H).min(y + h);
-                crate::widgets::target([
-                    left as f32,
-                    visible_top as f32,
-                    row_w as f32,
-                    (visible_bottom - visible_top) as f32,
-                ]);
-            }
+            // A control for the pad's crosshair to glide onto and its D-pad to
+            // hop to: the row is the only thing here a controller can select.
+            crate::widgets::target([left as f32, top as f32, row_w as f32, ROW_H as f32]);
             let e = &self.entries[i];
             if self.selected == Some(i) {
                 let border = if self.list_focused { -1 } else { -8355712 };
@@ -1246,6 +1307,12 @@ impl ModsScreen {
                     top + ROW_H - 1,
                     -16777216,
                 );
+            }
+            // The row the pointer sits on shows it: the pad moves its pointer
+            // with the focus, so this is where the crosshair points (the same
+            // translucent wash the pack rows use).
+            if self.selected != Some(i) && d::inside(mouse, left, top, row_w, ROW_H) {
+                d::fill(out, left, top, left + row_w, top + ROW_H, -1601138544);
             }
             let (cx, cy) = (left + 2, top + 2);
             let mut text_left = cx + 2;
@@ -1270,6 +1337,8 @@ impl ModsScreen {
                 d::string_widget(out, m, &version, text_left, cy + 4 + 9, room);
             }
         }
+        // The pad hops only onto rows the list shows whole.
+        crate::widgets::clip_targets(mark, y as f32, (y + h) as f32);
         out.push(Draw::NoScissor);
         d::blit(
             out,
@@ -1457,6 +1526,139 @@ mod tests {
         assert!(screen.current().is_none());
     }
 
+    /// The D-pad reaches a mod by hopping between list rows: each row shown whole
+    /// is a focus target, and a row the list has scrolled partly out is not.
+    #[test]
+    fn the_pad_hops_onto_the_mod_rows_it_can_see() {
+        let atlas = atlas();
+        let m = Measure(&atlas.font);
+        let list: Vec<(Installed, ModInfo)> = ["alpha", "beta", "gamma", "delta", "epsilon"]
+            .map(|id| installed(id, id, None))
+            .to_vec();
+        let mut screen = ModsScreen::new(320, 240, true, &mods(&list));
+        let [lx, ly, lw, lh] = screen.geo().list;
+
+        // Which rows the list shows whole, from its own geometry and scroll.
+        let whole = |screen: &ModsScreen| -> Vec<[f32; 4]> {
+            let row_w = lw - 6 - i32::from(screen.list_content() > lh) * SCROLLBAR_W;
+            screen
+                .shown
+                .iter()
+                .enumerate()
+                .map(|(position, _)| {
+                    [
+                        (lx + 3) as f32,
+                        (ly + 2 + position as i32 * ROW_H) as f32 - screen.list.amount as f32,
+                        row_w as f32,
+                        ROW_H as f32,
+                    ]
+                })
+                .filter(|r| r[1] >= ly as f32 && r[1] + r[3] <= (ly + lh) as f32)
+                .collect()
+        };
+
+        let rows = |screen: &mut ModsScreen| -> Vec<[f32; 4]> {
+            screen.draw(&m, (0, 0), 0, 0);
+            crate::widgets::end_frame(crate::widgets::generation() + 1);
+            crate::widgets::last_targets()
+                .into_iter()
+                .map(|t| t.rect)
+                .filter(|r| {
+                    (r[0] - (lx + 3) as f32).abs() < 0.5 && r[2] == (lw - 6 - SCROLLBAR_W) as f32
+                })
+                .collect()
+        };
+
+        let at_rest = rows(&mut screen);
+        assert!(
+            !at_rest.is_empty() && at_rest == whole(&screen),
+            "every visible row is a target: {at_rest:?}"
+        );
+        // And a D-pad press moves from one to the next.
+        assert_eq!(
+            crate::gamepad::focus_step_strict(
+                at_rest[0],
+                crate::gamepad::Button::DPadDown,
+                &at_rest
+            ),
+            Some(1),
+            "DOWN hops to the row below"
+        );
+
+        // Half a row's scroll: rows overhang the list's top and bottom edges;
+        // the pad must hop only onto rows the list shows whole.
+        screen.scroll(f64::from(lx + 20), f64::from(ly + 1), -10.0);
+        assert!(screen.list.amount > 0.0, "the list scrolled");
+        let scrolled = rows(&mut screen);
+        assert_eq!(scrolled, whole(&screen), "only the rows shown whole");
+        // The same scroll still draws rows clipped at the edges: those were the
+        // ones the clip dropped, and they are the ones the pad must not reach.
+        let drawn = screen
+            .shown
+            .iter()
+            .enumerate()
+            .filter(|(p, _)| {
+                let top = ly + 2 - screen.list.amount as i32 + *p as i32 * ROW_H;
+                top + ROW_H >= ly && top <= ly + lh
+            })
+            .count();
+        assert!(
+            drawn > scrolled.len(),
+            "{drawn} rows drawn but {scrolled:?} registered as targets"
+        );
+    }
+
+    /// The row the pad's crosshair (or mouse) sits on is shaded, and only that
+    /// one: a D-pad hop moves the synthetic pointer to the focused row, and this
+    /// is what tells the player which row A will act on.
+    #[test]
+    fn the_row_under_the_crosshair_is_shaded() {
+        let atlas = atlas();
+        let m = Measure(&atlas.font);
+        let list: Vec<(Installed, ModInfo)> = ["alpha", "beta", "gamma"]
+            .map(|id| installed(id, id, None))
+            .to_vec();
+        let screen = ModsScreen::new(320, 240, true, &mods(&list));
+        let [lx, ly, lw, lh] = screen.geo().list;
+        let row_w = lw - 6 - i32::from(screen.list_content() > lh) * SCROLLBAR_W;
+        // The second visible row's centre, where a focus hop parks the pointer.
+        let row0 = (lx + 3 + row_w / 2, ly + 2 + ROW_H / 2);
+        let row1 = (row0.0, row0.1 + ROW_H);
+        let shaded = |screen: &ModsScreen, at: (i32, i32)| -> Vec<i32> {
+            screen
+                .draw(&m, at, 0, 0)
+                .iter()
+                .filter_map(|draw| match draw {
+                    Draw::Fill {
+                        y0,
+                        x1,
+                        y1,
+                        color: -1601138544,
+                        ..
+                    } if *x1 <= lx + lw => Some(*y0),
+                    _ => None,
+                })
+                .collect()
+        };
+        let at_row1 = shaded(&screen, row1);
+        assert_eq!(
+            at_row1,
+            vec![ly + 2 + ROW_H],
+            "the crosshair's row, and only it, is shaded"
+        );
+        // The wash follows the crosshair to the row above.
+        assert_eq!(
+            shaded(&screen, row0),
+            vec![ly + 2],
+            "the row now under the crosshair"
+        );
+        // Away from any row: no wash at all.
+        assert!(
+            shaded(&screen, (lx + 3 + row_w / 2, ly - 4)).is_empty(),
+            "no wash with the crosshair off the list"
+        );
+    }
+
     #[test]
     fn the_mod_list_and_its_panel_fit_and_keep_separate_hit_targets() {
         let atlas = atlas();
@@ -1564,6 +1766,81 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_content_switch_reports_write_failure_and_can_be_retried() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join(crate::mod_list::FILE);
+        let mut list = mods(&[installed("content", "Content", None)]);
+        let mut ui = crate::options_ui::OptionsUi::default();
+        ui.mods_screen = Some(ModsScreen::new(427, 240, false, &list));
+        let row = |ui: &crate::options_ui::OptionsUi| {
+            let screen = ui.mods_screen.as_ref().unwrap();
+            let entry = screen.entries.iter().find(|e| e.index == Some(0)).unwrap();
+            (entry.footer_on, entry.status.clone())
+        };
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(ui.switch_mod_saved(&mut list, 0, home.path()), None);
+        assert!(!list.is_on(0));
+        assert_eq!(
+            row(&ui),
+            (
+                Some(false),
+                Some(tr("horizon.mods.screen.switch.save_failed").with_color(RED))
+            )
+        );
+        std::fs::remove_dir(&file).unwrap();
+        assert_eq!(ui.switch_mod_saved(&mut list, 0, home.path()), Some(true));
+        assert!(list.is_on(0));
+        assert!(ModList::load(home.path()).enabled.contains("content"));
+        assert_eq!(
+            row(&ui),
+            (
+                Some(true),
+                Some(tr("horizon.mods.screen.restart").with_color(GOLD))
+            )
+        );
+    }
+
+    #[cfg(feature = "switch-mods")]
+    #[test]
+    fn each_switch_package_has_only_one_toggle() {
+        let atlas = atlas();
+        let m = Measure(&atlas.font);
+        let mut wasm = installed("client", "Client", None);
+        wasm.1.switch_wasm_loaded = Some(false);
+        let mut broken = installed("", "Broken", None);
+        broken.0.problem = Some("Unreadable".into());
+        let list = mods(&[wasm, installed("content", "Content", None), broken]);
+        let mut screen = ModsScreen::new(427, 240, false, &list);
+        screen.toggle_in_footer = true;
+        for (index, expected) in [
+            (0, vec![Action::Switch(0)]),
+            (1, vec![Action::Toggle(1)]),
+            (2, vec![]),
+        ] {
+            screen.select(
+                screen
+                    .entries
+                    .iter()
+                    .position(|e| e.index == Some(index))
+                    .unwrap(),
+            );
+            let g = screen.geo();
+            let actions: Vec<_> = g
+                .buttons
+                .into_iter()
+                .chain(g.footer)
+                .map(|[x, y, w, h]| {
+                    screen
+                        .click(&m, f64::from(x + w / 2), f64::from(y + h / 2))
+                        .0
+                })
+                .filter(|action| matches!(action, Action::Toggle(_) | Action::Switch(_)))
+                .collect();
+            assert_eq!(actions, expected);
+        }
+    }
+
     #[cfg(feature = "switch-mods")]
     #[test]
     fn switch_replaces_issues_and_is_reachable_from_the_mod_list() {
@@ -1604,7 +1881,7 @@ mod tests {
                 .into_iter()
                 .find(|target| {
                     let [_, ty, _, th] = target.rect;
-                    ty >= y as f32 && ty < (row_y + ROW_H) as f32 && ty + th > row_y as f32
+                    ty == row_y as f32 && th == ROW_H as f32
                 })
                 .unwrap();
             assert_eq!(screen.panel_focus(row.rect), Some(rect));

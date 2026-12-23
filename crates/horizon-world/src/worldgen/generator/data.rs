@@ -97,8 +97,10 @@ fn read_bundle(
     name: &str,
 ) -> Result<Bundle, GeneratorError> {
     let path = dir.join(format!("{name}.json"));
-    let text =
-        fs::read_to_string(&path).map_err(|e| resource(format!("{}: {e}", path.display())))?;
+    // A sparse staged mod-content root holds only some bundles; the rest come
+    // from its base (#12774).
+    let text = horizon_core::staged_root::read_to_string(&path)
+        .map_err(|e| resource(format!("{}: {e}", path.display())))?;
     Ok(overrides.apply(name, serde_json::from_str(&text)?))
 }
 fn read_optional_bundle(
@@ -106,7 +108,7 @@ fn read_optional_bundle(
     overrides: &WorldgenOverrides,
     name: &str,
 ) -> Result<Option<Bundle>, GeneratorError> {
-    if dir.join(format!("{name}.json")).exists() {
+    if horizon_core::staged_root::exists(dir.join(format!("{name}.json"))) {
         read_bundle(dir, overrides, name).map(Some)
     } else {
         Ok(None)
@@ -294,9 +296,9 @@ impl GeneratorData {
         )?;
         let mut presets = read_optional_bundle(dir, ov, "presets")?.unwrap_or_default();
         let reports = dir.join("biome_parameters");
-        if reports.is_dir() {
-            for entry in fs::read_dir(&reports)? {
-                let path = entry?.path();
+        if horizon_core::staged_root::is_dir(&reports) {
+            // The reports live in the base of a sparse staged root (#12774).
+            for path in horizon_core::staged_root::read_dir(&reports)? {
                 let Some(stem) = path
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -306,7 +308,9 @@ impl GeneratorData {
                 };
                 presets
                     .entry(format!("minecraft:{stem}"))
-                    .or_insert(quantize_parameter_report(&fs::read_to_string(&path)?)?);
+                    .or_insert(quantize_parameter_report(
+                        &horizon_core::staged_root::read_to_string(&path)?,
+                    )?);
             }
         }
         let source_catalog =

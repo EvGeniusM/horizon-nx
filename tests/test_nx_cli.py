@@ -115,10 +115,12 @@ class NxTools(unittest.TestCase):
         self.assertFalse((self.root / "cache").exists())
 
     def test_doctor_reports_all_missing_inputs(self):
-        result = self.cli("doctor", "--json")
+        with mock.patch.dict(os.environ, HX_BEVY_HORIZON=str(self.root / "bevy"),
+                             HX_DEKO3D_LIB=str(self.root / "deko")):
+            result = self.cli("doctor", "--json")
         self.assertEqual(result.returncode, 1, result.stderr)
         problems = "\n".join(json.loads(result.stdout)["errors"])
-        for missing in ("atlas", "apple", "zoom", "Cargo.switch.lock", "horizon-patches.toml"):
+        for missing in ("atlas", "apple", "zoom", "aarch64-nintendo-horizon.json", "libuam.a"):
             self.assertIn(missing, problems)
 
     def test_stage_rejects_an_output_in_the_game_before_reading_any_inputs(self):
@@ -253,6 +255,23 @@ printf '%s\\n' "$@" > "$ARGS"
         self.assertEqual(version, standard + "M")
         self.assertEqual(set(features) ^ set(base), {"switch-mods"})
         self.assertTrue({"nx-allocator-cache", "deko3d"} <= set(base))
+
+    def test_switch_inputs_follow_the_archived_revision(self):
+        repo, build = self.root / "repo", self.root / "build"
+        repo.mkdir()
+        manifest = repo / "Cargo.toml"
+        manifest.write_text("[workspace]\n")
+        old = nx_build.sources(repo, build, self.root)
+        self.assertEqual(old["lock"], build / "inputs/Cargo.switch.lock")
+        self.assertEqual(old["patches"], build / "inputs/switch-patches")
+        self.assertIn("workshop", old)
+        manifest.write_text("[workspace.metadata.switch]\nvendored = true\n")
+        new = nx_build.sources(repo, build, self.root)
+        self.assertNotIn("workshop", new)
+        self.assertEqual(new["lock"], repo / "packaging/switch/Cargo.switch.lock")
+        self.assertEqual(new["config"], repo / "packaging/switch/horizon-patches.toml")
+        self.assertEqual(new["patches"], repo / "third_party/patches")
+        self.assertIn(str(new["lock"]), nx_build.missing(new))
 
     def test_digest_tracks_patches_independently_of_absolute_path(self):
         for name in ("left", "right"):

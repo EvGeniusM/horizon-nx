@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["crates/horizon-telemetry-server", "launcher", "crates/horizon-mod-registry", "third_party/wgpu-hal", "third_party/naga", "third_party/libmimalloc-sys", "third_party/gilrs-core", "third_party/wgpu_deko3d", "tools/fixtures/paper-trace-mod", "packaging/switch/stubs/if-addrs"]
+exclude = ["crates/horizon-telemetry-server", "launcher", "crates/horizon-mod-registry", "third_party/wgpu-hal", "third_party/naga", "third_party/libmimalloc-sys", "third_party/gilrs-core", "third_party/wgpu_deko3d", "tools/fixtures/paper-trace-mod", "packaging/switch/stubs/if-addrs", "third_party/patches/libc", "third_party/patches/getrandom-0.3", "third_party/patches/rustix", "third_party/patches/winit", "third_party/patches/arboard", "third_party/patches/socket2", "third_party/patches/wgpu", "third_party/patches/wgpu-core", "third_party/patches/wgpu-core-deps-windows-linux-android", "third_party/patches/libmimalloc-sys", "third_party/patches/fs4", "third_party/patches/mio"]
 members = [
     "crates/horizon-nx",
     "crates/horizon-guest-stack",
@@ -88,8 +88,7 @@ capture-log = true
 frame-route-version = 3
 frame-modes = ["performance", "frames", "diagnostics"]
 frame-evidence = 1
-lock = "Cargo.switch.lock"
-patches = "switch-patches"
+vendored = true
 
 [workspace.package]
 edition = "2024"

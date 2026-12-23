@@ -178,6 +178,20 @@ impl ModsState {
         game_dir: &std::path::Path,
         enabled: &std::collections::BTreeSet<String>,
     ) {
+        self.select_with_policy(game_dir, enabled, cfg!(target_os = "horizon"));
+    }
+
+    fn select_with_policy(
+        &mut self,
+        game_dir: &std::path::Path,
+        enabled: &std::collections::BTreeSet<String>,
+        restart_only: bool,
+    ) {
+        // The title menu can change the next launch's selection before start_mods.
+        // On Switch a later resource pack reload must still use the launch selection.
+        if restart_only {
+            self.applied = Some(enabled.clone());
+        }
         self.selected =
             horizon_mod_package::selection::content_packages(game_dir, enabled, &self.dev)
                 .filter(|selected| {
@@ -188,6 +202,13 @@ impl ModsState {
                 })
                 .collect();
         self.refused = Default::default();
+    }
+
+    fn applied_or_enabled(
+        &self,
+        enabled: &std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeSet<String> {
+        self.applied.as_ref().unwrap_or(enabled).clone()
     }
 
     fn report_refusals(&self, rows: &mut [Installed]) {
@@ -1657,10 +1678,7 @@ impl Game<'_> {
     /// The content mods the resources load with: the ones applied, which a
     /// switch that needs a restart doesn't change.
     pub(super) fn applied_mods(&self) -> std::collections::BTreeSet<String> {
-        self.mods
-            .applied
-            .clone()
-            .unwrap_or_else(|| self.settings.mods.enabled.clone())
+        self.mods.applied_or_enabled(&self.settings.mods.enabled)
     }
     /// The player turned content mods on or off (Options > Mods, or an
     /// install from Browse Mods): those with only assets and data apply now
@@ -1677,13 +1695,17 @@ impl Game<'_> {
         }
         // Native mods' `mod.<id>` lines follow the player's choice as they are
         // (`sync_native_switches`); a content mod with blocks, items or
-        // worldgen keeps the state it loaded with until a restart.
+        // worldgen keeps the state it loaded with until a restart. On the Switch every
+        // content mod does: its live pack reload never finished on the console (the
+        // overlay stayed on "Preparing resources"), so the choice is saved and the next
+        // launch applies it.
+        const RESTART_ONLY: bool = cfg!(target_os = "horizon");
         let content = &self.mods.content_ids;
         let mut next = wanted.clone();
 
         let mut waiting = Vec::new();
         for id in applied.symmetric_difference(&wanted) {
-            if !content.contains(id) || self.mods.live_ids.contains(id) {
+            if !content.contains(id) || (!RESTART_ONLY && self.mods.live_ids.contains(id)) {
                 continue;
             }
             log::info!("Horizon: mod {id} needs a restart to switch");
@@ -1694,8 +1716,13 @@ impl Game<'_> {
                 next.remove(id);
             }
         }
-        self.ui.options.mods_note = (!waiting.is_empty())
-            .then(|| lang::tr("horizon.mods.switch.restart", &[&waiting.join(", ")]));
+        let note = if RESTART_ONLY {
+            "horizon.mods.switch.restart_here"
+        } else {
+            "horizon.mods.switch.restart"
+        };
+        self.ui.options.mods_note =
+            (!waiting.is_empty()).then(|| lang::tr(note, &[&waiting.join(", ")]));
         let changed = applied
             .symmetric_difference(&next)
             .any(|id| content.contains(id));
@@ -2036,6 +2063,40 @@ mod tests {
     use super::*;
     use horizon_mod_package::runtime::Runtime;
     use mod_api::__private::native::BuiltMod;
+
+    #[test]
+    fn switch_pack_reload_keeps_the_selection_from_before_the_title_menu() {
+        let home = Fixture::new("title-selection");
+        let dir = home.0.join(mod_list::DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        for id in ["first", "second"] {
+            let manifest = format!(
+                "id='{id}'\nname='{id}'\nversion='1.0.0'\napi='0.2'\nside='both'\ncapabilities=['registries']\n"
+            );
+            let bytes = horizon_mod_package::Package::write_files(&manifest, &[]).unwrap();
+            std::fs::write(dir.join(format!("{id}.hmod")), bytes).unwrap();
+        }
+        let mut mods = ModsState::default();
+        let initial = std::collections::BTreeSet::from(["first".to_owned()]);
+        mods.select_with_policy(&home.0, &initial, true);
+        let enabled = std::collections::BTreeSet::from(["second".to_owned()]);
+        let reload = |mods: &ModsState| {
+            horizon_mod_package::selection::content_packages(
+                &home.0,
+                &mods.applied_or_enabled(&enabled),
+                &mods.dev,
+            )
+            .map(|p| p.package.manifest.id)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(reload(&mods), ["first"]);
+        let mut restarted = ModsState::default();
+        restarted.select_with_policy(&home.0, &enabled, true);
+        assert_eq!(reload(&restarted), ["second"]);
+        let mut desktop = ModsState::default();
+        desktop.select_with_policy(&home.0, &initial, false);
+        assert_eq!(reload(&desktop), ["second"]);
+    }
 
     #[test]
     fn only_clients_collect_registered_keys() {

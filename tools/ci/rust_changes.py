@@ -41,6 +41,12 @@ EMBEDDED = {
         "crates/horizon-client/src/advancements.rs",
         "crates/horizon-client/src/game/interface/advancements/mod.rs",
     ),
+    "third_party/patches/fs4/README.md": ("third_party/patches/fs4/src/lib.rs",),
+    "third_party/patches/getrandom-0.3/README.md": ("third_party/patches/getrandom-0.3/src/lib.rs",),
+    **{
+        f"third_party/patches/winit/src/changelog/{name}.md": ("third_party/patches/winit/src/changelog/mod.rs",)
+        for name in ["unreleased", *(f"v0.{minor}" for minor in range(8, 31))]
+    },
 }
 
 

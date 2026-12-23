@@ -140,7 +140,9 @@ pub struct UiResources {
 impl Game<'_> {
     /// A title screen over the current resources and their splash pool.
     pub(crate) fn new_title(&self, saves: PathBuf) -> Title {
-        Title::new(saves, &self.options.resources, &self.gui.splashes)
+        let mut title = Title::new(saves, &self.options.resources, &self.gui.splashes);
+        title.anticheat_warning_seen = self.settings.extras.anticheat_warning_ack;
+        title
     }
 }
 

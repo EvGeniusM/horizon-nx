@@ -174,28 +174,29 @@ static REGISTRY: OnceLock<HashMap<String, TrialConfig>> = OnceLock::new();
 pub fn load_registry(root: &Path) {
     REGISTRY.get_or_init(|| {
         let mut out = HashMap::new();
-        let Ok(namespaces) = std::fs::read_dir(root.join("data")) else {
-            return out;
-        };
-        for ns in namespaces.flatten() {
-            let base = ns.path().join("trial_spawner");
+        // `json_folder` sees a sparse staged root's namespaces (#12774).
+        let namespaces = crate::json_folder::namespaces(&root.join("data"));
+        for ns in namespaces {
+            let base = root.join("data").join(&ns).join("trial_spawner");
+            // The walk's entries resolve to whichever root holds them, so the
+            // relative name comes from the staged or the base folder.
+            let base_alt = horizon_core::staged_root::base(&base);
             let mut stack = vec![base.clone()];
             while let Some(dir) = stack.pop() {
-                for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-                    let path = entry.path();
+                for path in horizon_core::staged_root::read_dir(&dir).unwrap_or_default() {
                     if path.is_dir() {
                         stack.push(path);
                         continue;
                     }
-                    let (Ok(rel), Some(ns)) = (
-                        path.with_extension("")
-                            .strip_prefix(&base)
-                            .map(Path::to_path_buf),
-                        ns.file_name().to_str().map(str::to_owned),
-                    ) else {
-                        continue;
+                    let inside = path.with_extension("");
+                    let rel = match inside
+                        .strip_prefix(&base)
+                        .or_else(|_| inside.strip_prefix(base_alt.as_deref().unwrap_or(&base)))
+                    {
+                        Ok(rel) => rel.to_path_buf(),
+                        Err(_) => continue,
                     };
-                    let config = std::fs::read(&path)
+                    let config = horizon_core::staged_root::read(&path)
                         .ok()
                         .and_then(|b| serde_json::from_slice(&b).ok())
                         .and_then(|v| TrialConfig::decode(&crate::scoreboard::json_to_tag(&v)));

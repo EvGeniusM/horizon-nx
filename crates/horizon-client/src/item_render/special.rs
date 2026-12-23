@@ -49,7 +49,8 @@ const COPPER_GOLEM_LAYERS: [(&str, &str); 4] = [
 ];
 
 pub(super) fn load_parts(root: &Path) -> HashMap<String, ModelPart> {
-    let Ok(all) = std::fs::read(root.join("entity-models.json"))
+    // A sparse staged root keeps this table in its base (#12774).
+    let Ok(all) = horizon_core::staged_root::read(root.join("entity-models.json"))
         .map_err(|_| ())
         .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|_| ()))
     else {

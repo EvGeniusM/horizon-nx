@@ -36,8 +36,8 @@ no Microsoft sign-in"); release builds have it.
    - Release builds: the GitHub repository variable (not a secret: client IDs are public)
      `HORIZON_MSA_CLIENT_ID`; the launcher's build reads it with `option_env!` at compile time.
    - Switch NROs: `packaging/switch/build.sh` passes `HORIZON_MSA_CLIENT_ID` into its container,
-     where `msa.rs` reads it the same way; the workshop's release script fills it from the
-     repository variable and refuses to make a release without it.
+     where `msa.rs` reads it the same way; the release steps fill it from the repository variable and
+     refuse to make a release without it.
    - Any build, at run time: the environment variable `HORIZON_MSA_CLIENT_ID` overrides the built-in
      value (empty or unset = not configured). On the Switch that is `env.txt`, where players had to
      put their own app's ID before 0.3.2: when Microsoft refuses an ID from there

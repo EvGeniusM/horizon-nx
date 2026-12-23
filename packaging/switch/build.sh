@@ -7,16 +7,18 @@
 #   output  where the NRO goes (default target/aarch64-nintendo-horizon/release/horizon-<renderer>.nro)
 #
 # What the container mounts, each overridable:
-#   HX_BEVY_HORIZON  bevy-horizon checkout with the target spec, .cargo/config.toml and its crate
-#                    patches (default ~/workshop/horizon-port/bevy-horizon)
-#   HX_PATCHES       the workshop's crate patches and horizon-patches.toml
-#                    (default ~/workshop/horizon-port/patches)
-#   HX_NVK_LIB       vulkan: NVK's libvulkan_bh.a (default ~/bevy-horizon/nvk/lib)
-#   HX_DEKO3D_LIB    deko3d: what bevy-horizon's scripts/build_uam.sh leaves: libuam.a and the
-#                    patched libdeko3d_bh.a/libdeko3dd_bh.a that wgpu_deko3d links
-#                    (default ~/bevy-horizon/deko3d/lib)
+#   HX_BEVY_HORIZON  bevy-horizon checkout (target spec, .cargo/config.toml and its crate patches).
+#                    Default: a cache folder, ~/.cache/horizon-switch/bevy-horizon (or
+#                    $XDG_CACHE_HOME), cloned from github.com/JohnUzoka/bevy-horizon and checked
+#                    out at BEVY_HORIZON_REV. An override must already be at BEVY_HORIZON_REV.
+#   HX_NVK_LIB       vulkan: the folder holding NVK's libvulkan_bh.a (required)
+#   HX_DEKO3D_LIB    deko3d: the folder holding bevy-horizon's libuam.a and the patched
+#                    libdeko3d_bh.a/libdeko3dd_bh.a that wgpu_deko3d links (required; docs/switch.md)
+# The crate patches are vendored in third_party/patches and configured by
+# packaging/switch/horizon-patches.toml, which the container reads from this repository.
 # Other settings:
-#   HX_IMAGE         toolchain image (default bevy-horizon-toolchain:pre-curl, the v0.2.1 build's)
+#   HX_IMAGE         toolchain image (default horizon-switch-toolchain:local, built from the
+#                    pinned bevy-horizon Containerfile; docs/switch.md)
 #   HX_JOBS          cargo's parallel jobs (default 2: each rustc on the client takes GBs of RAM)
 #   HX_FEATURES      horizon-game's features besides the renderer's
 #                    (default audio,controllers,horizon-extras)
@@ -47,8 +49,22 @@ mkdir -p "$(dirname -- "$out")"
 out_dir=$(CDPATH= cd -- "$(dirname -- "$out")" && pwd)
 out_name=$(basename -- "$out")
 
-bevy_horizon=${HX_BEVY_HORIZON:-$HOME/workshop/horizon-port/bevy-horizon}
-patches=${HX_PATCHES:-$HOME/workshop/horizon-port/patches}
+BEVY_HORIZON_REV=989c23af6580bb5d73e9dddcfec955e5ce2e97eb
+bevy_horizon=${HX_BEVY_HORIZON:-${XDG_CACHE_HOME:-$HOME/.cache}/horizon-switch/bevy-horizon}
+if [ -n "${HX_BEVY_HORIZON:-}" ]; then
+    if [ "$(git -C "$bevy_horizon" rev-parse HEAD 2>/dev/null)" != "$BEVY_HORIZON_REV" ]; then
+        echo "error: $bevy_horizon is not at bevy-horizon $BEVY_HORIZON_REV" >&2
+        exit 1
+    fi
+else
+    if [ ! -e "$bevy_horizon/.git" ]; then
+        git clone --quiet https://github.com/JohnUzoka/bevy-horizon "$bevy_horizon"
+    fi
+    if [ "$(git -C "$bevy_horizon" rev-parse HEAD)" != "$BEVY_HORIZON_REV" ]; then
+        git -C "$bevy_horizon" fetch --quiet origin "$BEVY_HORIZON_REV"
+        git -C "$bevy_horizon" -c advice.detachedHead=false checkout --quiet "$BEVY_HORIZON_REV"
+    fi
+fi
 features=${HX_FEATURES:-audio,controllers,horizon-extras}
 version=${HORIZON_SWITCH_VERSION:-}
 if [ -n "$version" ] && ! valid_switch_version "$version"; then
@@ -75,14 +91,14 @@ export HX_NACP_VERSION
 
 case $renderer in
 vulkan)
-    lib=${HX_NVK_LIB:-$HOME/bevy-horizon/nvk/lib}
+    lib=${HX_NVK_LIB:?set HX_NVK_LIB to the folder holding the file libvulkan_bh.a from NVK}
     need=libvulkan_bh.a
     mount="$lib:/src/gpu-lib:ro"
     env_lib=HORIZON_NX_NVK_LIB=/src/gpu-lib
     features="$features,horizon-nx/vulkan"
     ;;
 deko3d)
-    lib=${HX_DEKO3D_LIB:-$HOME/bevy-horizon/deko3d/lib}
+    lib=${HX_DEKO3D_LIB:?set HX_DEKO3D_LIB to the folder holding the file libuam.a from bevy-horizon}
     need=libuam.a
     mount="$lib:/src/gpu-lib:ro"
     env_lib=BEVY_HORIZON_UAM_LIB=/src/gpu-lib
@@ -128,7 +144,6 @@ docker run --rm --ulimit core=0 \
     -v "$root:/src/horizon" \
     "$@" \
     -v "$bevy_horizon:/src/bevy-horizon:ro" \
-    -v "$patches:/src/patches:ro" \
     -v "$mount" \
     -v bh-cargo-registry:/usr/local/cargo/registry \
     -v "$out_dir:/out" \
@@ -145,13 +160,13 @@ docker run --rm --ulimit core=0 \
     -e BEVY_HORIZON_DEKO3D_DEBUG \
     -e HX_DEKO3D_DIAGNOSTICS="${HX_DEKO3D_DIAGNOSTICS:-0}" \
     -e HORIZON_GAME_BUILD_ID \
-    "${HX_IMAGE:-bevy-horizon-toolchain:pre-curl}" \
+    "${HX_IMAGE:-horizon-switch-toolchain:local}" \
     sh -euc '
         case ${HORIZON_SWITCH_VERSION:-}:$HX_DEKO3D_DIAGNOSTICS in
             *M:1) export BEVY_HORIZON_DEKO3D_DEBUG=1 ;;
             *M:*) unset BEVY_HORIZON_DEKO3D_DEBUG ;;
         esac
-        cfg="--config /src/bevy-horizon/.cargo/config.toml --config /src/patches/horizon-patches.toml"
+        cfg="--config /src/bevy-horizon/.cargo/config.toml --config /src/horizon/packaging/switch/horizon-patches.toml"
         std_lib="$(rustc --print sysroot)/lib/rustlib/src/rust/library"
         cargo update $cfg -p libc --manifest-path "$std_lib/Cargo.toml"
         if grep -A2 "^name = \"libc\"" "$std_lib/Cargo.lock" | grep -q "^source = "; then

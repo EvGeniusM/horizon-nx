@@ -793,11 +793,11 @@ fn build_with_gameplay<G: GameplayStateSource>(
         .map(analyse_shape)
         .collect::<io::Result<Vec<_>>>()?;
 
-    // Fluid tags.
+    // Fluid tags. A sparse staged mod-content root keeps these in its base,
+    // so the listing and reads go through `staged_root` (#12774).
     let mut fluid_definitions = TagDefinitions::default();
     let fluid_dir = root.join("data/minecraft/tags/fluid");
-    for entry in fs::read_dir(&fluid_dir)? {
-        let path = entry?.path();
+    for path in horizon_core::staged_root::read_dir(&fluid_dir)? {
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
@@ -805,7 +805,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             .apply_json(
                 &format!("minecraft:{stem}"),
                 "vanilla",
-                &fs::read_to_string(&path)?,
+                &horizon_core::staged_root::read_to_string(&path)?,
             )
             .map_err(|e| invalid(e.to_string()))?;
     }

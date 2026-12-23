@@ -299,7 +299,15 @@ pub fn open(root: &Path) -> Option<Arc<PreparedFiles>> {
 
 /// The file holding `path` (a file or folder under a prepared root) and
 /// `path` from that root; `None` when no root above it has a usable file.
+/// Under a sparse staged mod-content root the base root is asked first, so a
+/// staged root with no copies of its own still resolves through the base's
+/// file ([`crate::staged_root`]).
 pub fn find(path: &Path) -> Option<(Arc<PreparedFiles>, String)> {
+    if let Some(base) = crate::staged_root::base(path)
+        && let found @ Some(_) = find(&base)
+    {
+        return found;
+    }
     path.ancestors().skip(1).find_map(|root| {
         // Only a root holding one of the folders: no lookup for other paths.
         let rel = path.strip_prefix(root).ok()?;
@@ -314,6 +322,11 @@ pub fn find(path: &Path) -> Option<(Arc<PreparedFiles>, String)> {
 /// asking the disk: a texture's `.mcmeta` or LabPBR maps, mostly absent);
 /// else from the disk.
 pub fn read(path: &Path) -> io::Result<Vec<u8>> {
+    // A sparse staged root: its own write wins, else the base's file (its data
+    // file first, folder as the last resort).
+    if crate::staged_root::is_sparse(path) {
+        return crate::staged_root::read(path);
+    }
     match find(path) {
         Some((files, rel)) if holds_file(&rel) => files
             .read(&rel)
@@ -340,16 +353,24 @@ pub fn files_under(dir: &Path) -> Option<Vec<String>> {
 /// At most the first `max` bytes of `path`, from where [`read`] takes them:
 /// a header, without reading the whole file.
 pub fn read_head(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    // As in [`read`]: a sparse staged root's own file wins over the base's.
+    if crate::staged_root::is_sparse(path) {
+        return crate::staged_root::read_head(path, max);
+    }
     match find(path) {
         Some((files, rel)) if holds_file(&rel) => files
             .read_head(&rel, max)
             .unwrap_or_else(|| Err(io::ErrorKind::NotFound.into())),
-        _ => {
-            let mut bytes = Vec::new();
-            io::Read::read_to_end(&mut io::Read::take(File::open(path)?, max), &mut bytes)?;
-            Ok(bytes)
-        }
+        _ => read_head_disk(path, max),
     }
+}
+
+/// [`read_head`] straight from disk.
+pub(crate) fn read_head_disk(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let opened = File::open(path)?;
+    io::Read::read_to_end(&mut io::Read::take(opened, max), &mut bytes)?;
+    Ok(bytes)
 }
 
 /// [`read`] as UTF-8 text.

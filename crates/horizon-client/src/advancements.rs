@@ -210,18 +210,16 @@ impl Tree {
     /// own: the top pack's file for each id replaces it.
     pub fn load_with(data: &Path, overlay: &horizon_world::loot::PackOverlay) -> Tree {
         let mut tree = Tree::default();
-        let Ok(namespaces) = std::fs::read_dir(data) else {
-            return tree;
-        };
+        // `json_folder` sees a sparse staged root's namespaces (#12774).
+        let namespaces = horizon_world::json_folder::namespaces(data);
         // One JSON per id, the packs' over the game's own. Through `json_folder`: from
         // the prepared data file, and read once while a load holds the folder.
         let mut json: BTreeMap<String, Value> = BTreeMap::new();
-        for ns in namespaces.flatten() {
-            let Ok(folder) = horizon_world::json_folder::read(&ns.path().join("advancement"))
+        for ns in namespaces {
+            let Ok(folder) = horizon_world::json_folder::read(&data.join(&ns).join("advancement"))
             else {
                 continue;
             };
-            let ns = ns.file_name().to_string_lossy().into_owned();
             for file in &folder.files {
                 if let Ok(v) = serde_json::from_slice::<Value>(file.bytes().unwrap_or_default()) {
                     json.insert(format!("{ns}:{}", file.name), v);

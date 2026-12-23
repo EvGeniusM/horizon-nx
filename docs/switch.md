@@ -18,6 +18,11 @@ what Horizon does with it.
 
 ## Building an NRO
 
+For the NX wrapper use [the WSL build instructions](nx/DEVELOPMENT.md#сборка-в-wsl).
+For the direct commands below, work in a disposable source archive, set
+`HORIZON_GAME_BUILD_ID` to its commit and copy `packaging/switch/Cargo.switch.lock`
+to `Cargo.lock` there. Keep the host checkout's lockfile intact.
+
 ```sh
 sh packaging/switch/build.sh            # Vulkan on NVK
 sh packaging/switch/build.sh deko3d     # deko3d
@@ -27,12 +32,13 @@ sh packaging/switch/build.sh deko3d /tmp/horizon.nro
 The NRO goes to `target/aarch64-nintendo-horizon/release/horizon-<renderer>.nro` unless a path is
 given. The script's header lists every setting; the ones a first build needs:
 
-- `HX_BEVY_HORIZON`: a bevy-horizon checkout (target spec, `.cargo/config.toml`, crate patches) and
-  its toolchain image (`HX_IMAGE`).
-- `HX_PATCHES`: the workshop's crate patches and `horizon-patches.toml`.
-- Vulkan: `HX_NVK_LIB`, the folder holding NVK's `libvulkan_bh.a` (default `~/bevy-horizon/nvk/lib`).
-- deko3d: `HX_DEKO3D_LIB`, the folder bevy-horizon's `scripts/build_uam.sh` fills (default
-  `~/bevy-horizon/deko3d/lib`). Run that script once in the bevy-horizon checkout: it builds UAM
+- `HX_BEVY_HORIZON`: a bevy-horizon checkout (target spec, `.cargo/config.toml`, crate patches). By
+  default it is cloned to `~/.cache/horizon-switch/bevy-horizon` at the revision the build is written against.
+- `HX_IMAGE`: the toolchain image, `horizon-switch-toolchain:local` by default. Build it once from that
+  checkout's Containerfile: `docker build -f Containerfile -t horizon-switch-toolchain:local ~/.cache/horizon-switch/bevy-horizon`.
+- Crate patches: vendored in `third_party/patches` and configured by `packaging/switch/horizon-patches.toml`.
+- Vulkan: `HX_NVK_LIB`, the folder holding NVK's `libvulkan_bh.a` (required).
+- deko3d: `HX_DEKO3D_LIB`, the folder bevy-horizon's `scripts/build_uam.sh` fills (required). Run that script once in the bevy-horizon checkout: it builds UAM
   v1.1.0 (deko3d's shader compiler) as `libuam.a` and deko3d v0.5.0 with bevy-horizon's patches as
   `libdeko3d_bh.a` and `libdeko3dd_bh.a` (the validating debug library), and records the tags and
   patches in `deko3d/BUILD_INFO`. The script stops if `libuam.a` is missing. NVK isn't needed.

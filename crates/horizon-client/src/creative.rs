@@ -337,7 +337,8 @@ impl Creative {
         if path.exists() {
             Self::from_json(&serde_json::from_slice(&fs::read(path)?)?)
         } else {
-            Self::from_legacy(&serde_json::from_slice(&fs::read(
+            // The legacy table is not staged: it stays in a sparse root's base.
+            Self::from_legacy(&serde_json::from_slice(&horizon_core::staged_root::read(
                 root.join("creative-tabs.json"),
             )?)?)
         }

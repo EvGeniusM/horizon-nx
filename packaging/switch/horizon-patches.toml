@@ -1,0 +1,60 @@
+# [patch.crates-io] for the horizon workspace on target_os = "horizon".
+# Paths are absolute inside the Switch build container, where the build script mounts this
+# repository at /src/horizon and the pinned bevy-horizon checkout at /src/bevy-horizon
+# (packaging/switch/build.sh). Pass with: --config /src/horizon/packaging/switch/horizon-patches.toml
+# A patch only applies when Cargo.lock locks its exact version. The vendored sources are
+# listed with their licenses in THIRD_PARTY_NOTICES.md.
+
+[patch.crates-io]
+# libc 0.2.190: bevy-horizon's copy, locally edited. Adds the aarch64-libnx socket items
+# socket2 0.5.10 needs: msghdr (msg_iovlen is int), ip_mreqn, ip_mreq_source, recvmsg/sendmsg,
+# and IP_HDRINCL/IP_RECVTOS/IP_ADD_SOURCE_MEMBERSHIP/IP_DROP_SOURCE_MEMBERSHIP.
+libc = { path = "/src/horizon/third_party/patches/libc" }
+# getrandom 0.4.3 (jobserver/rand paths)
+getrandom = { path = "/src/bevy-horizon/patches/getrandom" }
+# getrandom 0.2.17 (ring, rand_core)
+getrandom02 = { path = "/src/bevy-horizon/patches/getrandom-0.2", package = "getrandom" }
+# getrandom 0.3.4 (ahash, horizon-friends/protocol/relay/telemetry) — locally made
+getrandom03 = { path = "/src/horizon/third_party/patches/getrandom-0.3", package = "getrandom" }
+ring = { path = "/src/bevy-horizon/patches/ring" }
+rustix = { path = "/src/horizon/third_party/patches/rustix" }
+# winit 0.30.13: locally made. Adds a Horizon platform_impl (libnx default NWindow) and gates the
+# wayland/x11 backends and their unix-only deps off target_os = "horizon".
+winit = { path = "/src/horizon/third_party/patches/winit" }
+# arboard 3.6.1: locally made. Gates the linux (x11rb/wl-clipboard-rs) backend off Horizon and
+# adds a no-op platform module; horizon-client-input already treats Clipboard::new() failing as
+# "no system clipboard".
+arboard = { path = "/src/horizon/third_party/patches/arboard" }
+polling = { path = "/src/bevy-horizon/patches/polling" }
+memmap2 = { path = "/src/bevy-horizon/patches/memmap2" }
+raw-window-handle = { path = "/src/bevy-horizon/patches/raw-window-handle" }
+# socket2 0.5.10: locally made. Gates IPV6_RECVHOPLIMIT/IPV6_RECVTCLASS (absent from libnx) off
+# Horizon and sets IovLen = c_int (libnx's msg_iovlen is int). Everything else resolves against
+# the patched libc.
+socket2 = { path = "/src/horizon/third_party/patches/socket2" }
+# wgpu 30.0.1 / wgpu-core 30.0.1 / wgpu-core-deps-windows-linux-android 30.0.1: locally made
+# (same edits as bevy-horizon's 29.0.4 patches, re-made on 30.0.1). Adds target_os = "horizon"
+# to the Vulkan backend gates so horizon-hdr's `wgpu::hal::api::Vulkan` and the NVK surface exist.
+# wgpu-hal itself is already patched by the workspace (third_party/wgpu-hal, 30.0.1).
+wgpu = { path = "/src/horizon/third_party/patches/wgpu" }
+wgpu-core = { path = "/src/horizon/third_party/patches/wgpu-core" }
+wgpu-core-deps-windows-linux-android = { path = "/src/horizon/third_party/patches/wgpu-core-deps-windows-linux-android" }
+# cpal 0.17.3: bevy-horizon's copy, unedited. Adds the Horizon (libnx audren) host at
+# src/host/horizon; its build.rs links libnx for target_os = "horizon". horizon bumped 0.16 ->
+# 0.17 to pick it up; the only 0.17 breakage for horizon is SampleRate struct -> u32 alias.
+cpal = { path = "/src/bevy-horizon/patches/cpal" }
+# libmimalloc-sys 0.1.49: locally made. mimalloc v3 (upstream's global allocator since the
+# rebase) has no OS layer for Horizon (its fallback is mmap): adds src/prim/horizon/prim.c (arenas
+# of 64 MiB from newlib's heap, commit/decommit no-ops, a 39-bit address space), selected by
+# MI_HORIZON, which build.rs defines for target_os = "horizon".
+libmimalloc-sys = { path = "/src/horizon/third_party/patches/libmimalloc-sys" }
+# fs4 1.1.0: locally made. Upstream's save.rs asks it for the free disk space (statvfs, which
+# libnx answers for the SD card); its unix backend has no Horizon arm, so file allocation takes
+# the set_len arm and the locks (no flock in libnx) report Unsupported.
+fs4 = { path = "/src/horizon/third_party/patches/fs4" }
+# mio 1.2.4: locally made. Upstream's server networking (lan/io_pool.rs, the integrated server's
+# own player too) polls with it. Its Horizon arms are the 3DS's (libctru: int poll flags, no
+# waker); on aarch64 (libnx) the poll flags are short, sockaddr_in has sin_len, and Waker wakes
+# through a loopback TCP pair (src/sys/unix/waker/socket.rs): libnx has no pipe, eventfd or
+# socketpair, and its poll(2) sees only sockets.
+mio = { path = "/src/horizon/third_party/patches/mio" }

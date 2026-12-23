@@ -1511,6 +1511,27 @@ fn content_root_loads_with_every_table() {
         let defaults = horizon_world::item_defaults::read(&root).unwrap();
         let items = Items::load(&root, new, &facts, &overlay, &defaults).unwrap();
         item_metadata_tests::assert_metadata(&root, &items, &defaults, ruby, n);
+        // The rest of the world-open chain, the fields a `--world` load unwraps
+        // after the "resources loaded" log. A sparse staged root keeps the
+        // base-only tables (`entity-models.json`) in the base, so the renderer
+        // that reads them must fall back, not crash (#12774).
+        horizon_client_render::block_entity_render::BlockEntityRenderer::load_with_visibility(
+            &resources,
+            new,
+            horizon_world::block_render::FaceVisibility::empty(),
+            &defaults,
+        )
+        .unwrap();
+        // The music tables and biome bundles list base-only folders the sparse
+        // root doesn't hold at all (`data/minecraft/…`): the staged-root pair's
+        // folder listing must fall back to the base, not just single files.
+        assert!(
+            horizon_core::staged_root::read_dir(root.join("data/minecraft/worldgen/biome"))
+                .map(|entries| !entries.is_empty())
+                .unwrap_or(false),
+            "a sparse root still lists the base's biome folder"
+        );
+        horizon_client::music::MusicTables::load(&root);
         let binding = independent_behaviours.item_binding("ruby:ruby").unwrap();
         assert_eq!(
             binding.block,
@@ -7615,4 +7636,127 @@ fn structure_modifiers_bundle_spawns_without_modifier_preserve_individual_files(
         10
     );
     fs::remove_dir_all(base.parent().unwrap()).unwrap();
+}
+
+/// The Switch's staged root is sparse: it holds only the build's own files and
+/// the marker, and every base file resolves through `staged_root` — the 23k-file
+/// copy libnx forces otherwise (#12774).
+#[test]
+fn a_sparse_overlay_holds_only_its_own_files() {
+    let scratch = std::env::temp_dir().join(format!("horizon-mod-sparse-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    let (base, out) = (scratch.join("base"), scratch.join("root"));
+    small_base(&base);
+    let overlay = Overlay::with_sparse(&base, &out, true).unwrap();
+    overlay.write("items.json", b"{\"mod\": 1}").unwrap();
+    overlay
+        .write(
+            "data/minecraft/tags/block/logs.json",
+            b"{\"values\": [\"mod:log\"]}",
+        )
+        .unwrap();
+    assert!(out.join(SPARSE_MARKER).is_file());
+    // Only the build's own files: nothing linked or copied from the base.
+    let staged = tree(&out);
+    assert!(
+        staged.keys().all(|name| name == "items.json"
+            || name == "data/minecraft/tags/block/logs.json"
+            || name == SPARSE_MARKER
+            || staged[name].is_none()),
+        "the sparse root carried base files: {staged:?}"
+    );
+    // As `build_with_conditions` does for a built or reused sparse root.
+    horizon_core::staged_root::register(&out, &base);
+    assert!(horizon_core::staged_root::is_sparse(
+        &out.join("items.json")
+    ));
+    assert_eq!(
+        horizon_core::staged_root::read(out.join("assets/minecraft/lang/en_us.json")).unwrap(),
+        b"{\"a\": 1}",
+        "a base file must read through the staged path"
+    );
+    assert_eq!(
+        horizon_core::staged_root::read(out.join("items.json")).unwrap(),
+        b"{\"mod\": 1}",
+        "the staged write wins over the base"
+    );
+    assert!(horizon_core::staged_root::exists(out.join("empty.log")));
+    // `json_folder` merges: the staged file shadows the base's, the base's other
+    // files stay listed.
+    let folder = horizon_world::json_folder::read(&out.join("data/minecraft/tags/block")).unwrap();
+    assert_eq!(folder.files.len(), 1);
+    assert_eq!(folder.files[0].name, "logs");
+    assert_eq!(
+        folder.files[0].bytes().unwrap(),
+        b"{\"values\": [\"mod:log\"]}"
+    );
+    // A folder the staged root doesn't hold at all lists from the base.
+    let folder = horizon_world::json_folder::read(&out.join("assets/minecraft/lang")).unwrap();
+    assert_eq!(folder.files[0].bytes().unwrap(), b"{\"a\": 1}");
+    fs::remove_dir_all(&scratch).unwrap();
+}
+
+#[test]
+fn sparse_roots_keep_base_resources_for_code_and_mixed_inventories() {
+    use horizon_mod_package::{enabled::EnabledMods, manifest::Side};
+    let (base, _) = block_base("mixed-inventory", &[]);
+    let scratch = base.parent().unwrap();
+    fs::write(base.join("horizon-resources.json"), b"{}").unwrap();
+    fs::write(base.join("base-only.txt"), b"base").unwrap();
+    let client = folder_mod(
+        &scratch.join("hud"),
+        &[
+            (
+                "horizon-mod.toml",
+                &format!("{}side = \"client\"\n", manifest("hud", "")),
+            ),
+            ("assets/hud/lang/en_us.json", "{}"),
+        ],
+    );
+    let inventory = EnabledMods::new([
+        ("glint".to_owned(), Side::Both),
+        ("hud".to_owned(), Side::Client),
+    ]);
+    let packages = [glint_mod(&scratch.join("glint")), client];
+    for mods in [&packages[..0], &packages[..]] {
+        let open = |cache: &Path| resource_root(&base, scratch, mods, cache, &inventory).unwrap();
+        let first = open(&scratch.join("cache"));
+        assert_ne!(first, base);
+        assert_eq!(
+            horizon_core::staged_root::read(first.join("base-only.txt")).unwrap(),
+            b"base"
+        );
+        // A fresh cache path has no process-local registration. Reopening
+        // must discover the fallback from disk, even on a desktop host.
+        let cache = scratch.join("reopened");
+        let root = cache.join("mod-content").join(first.file_name().unwrap());
+        fs::create_dir_all(root.parent().unwrap()).unwrap();
+        fs::rename(first, &root).unwrap();
+        if !sparse_mod_root() {
+            fs::remove_file(root.join("base-only.txt")).unwrap();
+            fs::write(root.join(SPARSE_MARKER), b"1").unwrap();
+        }
+        fs::write(root.join("sentinel"), b"").unwrap();
+        assert_eq!(open(&cache), root);
+        assert!(root.join("sentinel").exists());
+        assert_eq!(
+            horizon_core::staged_root::read(root.join("base-only.txt")).unwrap(),
+            b"base"
+        );
+        let layer = resolved_resources(&base, root, scratch, mods, scratch.join("layers")).unwrap();
+        assert_eq!(
+            enabled_inventory_at(layer.prepared(), layer.data()).unwrap(),
+            inventory
+        );
+        if !mods.is_empty() {
+            assert!(
+                layer
+                    .data()
+                    .read("data/glint/recipe/diamond_from_dirt.json")
+                    .is_ok()
+            );
+            assert!(layer.source().read("assets/hud/lang/en_us.json").is_ok());
+        }
+    }
+    fs::remove_dir_all(scratch).unwrap();
 }

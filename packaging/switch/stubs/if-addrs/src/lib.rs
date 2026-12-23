@@ -1,4 +1,4 @@
-//! The Switch build's stand-in for if-addrs (packaging/switch/cargo-patch.toml). newlib on
+//! The Switch build's stand-in for if-addrs (packaging/switch/build.sh passes it as a patch). newlib on
 //! Horizon OS has no `getifaddrs`, and a Switch has one address at a time: the one libnx's
 //! `gethostid` returns (nifm's current IPv4 address, in network byte order; the loopback address
 //! when there is no connection).

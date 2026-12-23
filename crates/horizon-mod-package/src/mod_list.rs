@@ -488,6 +488,30 @@ impl ModList {
         self.info.get(&row.id)?.switch_wasm_loaded
     }
 
+    /// The Mods page commits the player's choice before reporting it or reloading anything.
+    pub fn toggle_saved(&mut self, index: usize, dir: &Path) -> std::io::Result<Option<bool>> {
+        let Some(row) = self.installed.get(index) else {
+            return Ok(None);
+        };
+        if row.dev || row.id.is_empty() {
+            return Ok(None);
+        }
+        if self
+            .info
+            .get(&row.id)
+            .is_some_and(|info| info.switch_wasm_loaded.is_some())
+        {
+            return self.switch_wasm_saved(index, dir);
+        }
+        let previous = (self.enabled.clone(), self.disabled.clone());
+        self.toggle(index);
+        if let Err(error) = self.write_switch_settings(&dir.join(FILE)) {
+            (self.enabled, self.disabled) = previous;
+            return Err(error);
+        }
+        Ok(Some(self.is_on(index)))
+    }
+
     /// Persist the requested state before changing the live selection.
     pub fn switch_wasm_saved(&mut self, index: usize, dir: &Path) -> std::io::Result<Option<bool>> {
         if self.switch_wasm_loaded(index).is_none() {

@@ -67,9 +67,10 @@ fn read_uncached(dir: &Path) -> io::Result<Arc<Folder>> {
         None => list(dir)?
             .into_iter()
             .map(|(name, path)| {
+                // The error replays later, away from the read: name the file.
                 let bytes = fs::read(&path)
                     .map(Vec::into_boxed_slice)
-                    .map_err(|e| (e.kind(), e.to_string()));
+                    .map_err(|e| (e.kind(), format!("{}: {e}", path.display())));
                 File { name, path, bytes }
             })
             .collect(),
@@ -114,7 +115,7 @@ pub fn read(dir: &Path) -> io::Result<Arc<Folder>> {
             .map_err(|(kind, message)| io::Error::new(kind, message));
     }
 
-    let result = read_uncached(dir).map_err(|e| (e.kind(), e.to_string()));
+    let result = read_uncached(dir).map_err(|e| (e.kind(), format!("{}: {e}", dir.display())));
     {
         let mut published = flight.result.lock().unwrap_or_else(|e| e.into_inner());
         *published = Some(result.clone());
@@ -143,25 +144,71 @@ fn prepared(dir: &Path) -> Option<Vec<File>> {
                 path: dir.join(format!("{name}.json")),
                 bytes: bytes
                     .map(Vec::into_boxed_slice)
-                    .map_err(|e| (e.kind(), e.to_string())),
+                    .map_err(|e| (e.kind(), format!("{full}: {e}"))),
             })
         })
         .collect();
     // In `list`'s order: by id, not by file name.
     files.sort_by(|a, b| a.name.cmp(&b.name));
+    // A sparse staged root's own files shadow the base bundle's.
+    if horizon_core::staged_root::base(dir).is_some() {
+        let own = walk(dir);
+        files.retain(|f| !own.iter().any(|o| o.name == f.name));
+        files.extend(own);
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+    }
     Some(files)
+}
+
+/// `dir`'s own `.json` files, named inside it as `prepared` names the bundle's.
+fn walk(dir: &Path) -> Vec<File> {
+    let mut out = Vec::new();
+    let mut stack = match fs::read_dir(dir) {
+        Ok(read) => vec![read],
+        Err(_) => return out,
+    };
+    while let Some(entries) = stack.pop() {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Ok(read) = fs::read_dir(&path) {
+                    stack.push(read);
+                }
+            } else if path.extension().is_some_and(|e| e == "json") {
+                let Ok(inside) = path.strip_prefix(dir) else {
+                    continue;
+                };
+                let name: Vec<_> = inside.iter().map(|c| c.to_string_lossy()).collect();
+                let Some(name) = name.join("/").strip_suffix(".json").map(str::to_owned) else {
+                    continue;
+                };
+                let bytes = fs::read(&path)
+                    .map(Vec::into_boxed_slice)
+                    .map_err(|e| (e.kind(), e.to_string()));
+                out.push(File { name, path, bytes });
+            }
+        }
+    }
+    out
 }
 
 /// The namespace folders under a `data` folder, sorted: those on the disk and
 /// those a prepared root holds only in its data file.
 pub fn namespaces(data: &Path) -> Vec<String> {
-    let mut out: Vec<String> = fs::read_dir(data)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-        .collect();
+    let here = |dir: &Path| -> Vec<String> {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+            .collect()
+    };
+    let mut out = here(data);
+    // A sparse staged root's namespaces live in its base folder (#12774).
+    if let Some(base) = horizon_core::staged_root::base(data) {
+        out.extend(here(&base));
+    }
     if let Some(files) = horizon_core::prepared_files::files_under(data) {
         out.extend(
             files
@@ -180,6 +227,33 @@ pub fn namespaces(data: &Path) -> Vec<String> {
 /// can't be is warned and skipped, as vanilla's `PathPackResources` keeps
 /// what it found.
 pub fn list(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    // A sparse staged mod-content root lists its own files plus the base's;
+    // see `horizon_core::staged_root`.
+    if let Some(base) = horizon_core::staged_root::base(dir) {
+        // Either root may not hold the folder at all (the mod's `c` namespaces
+        // exist only in the staged tree; the vanilla ones only in the base):
+        // a folder one root holds is still a folder. What the staged tree
+        // holds wins, the base supplies the rest.
+        let (mut named, extra) = match (list_here(dir), list_here(&base)) {
+            (Ok(named), Ok(extra)) => (named, Some(extra)),
+            (Ok(named), Err(e)) if e.kind() == std::io::ErrorKind::NotFound => (named, None),
+            (Err(e), Ok(extra)) if e.kind() == std::io::ErrorKind::NotFound => (extra, None),
+            (Err(e), _) | (_, Err(e)) => return Err(e),
+        };
+        if let Some(extra) = extra {
+            for entry in extra {
+                if !named.iter().any(|(n, _)| *n == entry.0) {
+                    named.push(entry);
+                }
+            }
+        }
+        named.sort_by(|a, b| a.0.cmp(&b.0));
+        return Ok(named);
+    }
+    list_here(dir)
+}
+
+fn list_here(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
     let mut files = Vec::new();
     let mut stack = vec![fs::read_dir(dir)?];
     while let Some(entries) = stack.pop() {

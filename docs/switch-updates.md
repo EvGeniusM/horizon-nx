@@ -91,9 +91,9 @@ It writes `horizon-0.3.6M.nro` and its release manifest under
 selected for linking. To build the M configuration with validation for diagnosis, run
 `sh packaging/switch/build-m.sh --diagnostics`. This writes a separate
 `horizon-0.3.6M-diagnostics.nro`.
-Both entry points use the Switch toolchain and crate patches configured in `build.sh`.
-The workspace lockfile used for the build must resolve those patches because Cargo runs with
-`--locked`.
+Run these commands in an isolated archive with `packaging/switch/Cargo.switch.lock` copied to
+`Cargo.lock`. The NX wrapper (`./horizon build --variant M`) does this for the selected commit.
+The container uses `packaging/switch/horizon-patches.toml` and the pinned bevy-horizon checkout.
 
 The M build runs external Wasm mods with Wasmi. Generate its shared Wasm standard library
 from the same checkout and include it beside the NRO in the Switch installation:
@@ -109,22 +109,24 @@ to 16 MiB of Wasm memory. Launch the game through title override.
 The versioned pack step writes a schema 2 manifest alongside each output as `<output.nro>.release.json`.
 In the release bundle, name the NRO `horizon.nro` and its manifest `release.json`.
 
-The port's workshop (`horizon-port/scripts/hx-release.sh VERSION`) does the build:
+The release is built from a committed release branch, with these steps. The helper that once automated
+them lives in the maintainer's own tooling and is not part of this repository.
 
-1. It refuses to run unless the clone is committed and its HEAD is on the fork's release branch
-   (`switch`, or `HX_RELEASE_BRANCH`'s). It also refuses if the tag `vVERSION` already exists.
-2. It builds the NRO with `HORIZON_SWITCH_VERSION=VERSION` and packs it with the NACP version
-   `VERSION`.
-3. It writes `horizon.nro`, `horizon.nro.sha256` and `release.json` to `~/switch-release/vVERSION/`
-   and keeps the ELF as `~/nro-elf/horizon-client-vVERSION`.
-4. It adds `horizon-switch-VERSION.zip` for a first install: `switch/horizon/horizon.nro` plus the
-   `client.txt` without which the NRO runs a dedicated server.
-5. It tags the commit it built `vVERSION` and pushes the tag. The tag stays on that commit, which
-   is `release.json`'s revision, even when the branch moves on.
+1. Build the NRO with `HORIZON_SWITCH_VERSION=VERSION` and `HX_NACP_VERSION=VERSION` set, for example
+   `sh packaging/switch/build.sh deko3d /path/to/out/horizon.nro`. The release commit must be checked out
+   and pushed.
+2. Write `horizon.nro.sha256` (`sha256sum horizon.nro`) and `release.json` with `schema` 2, `target`
+   `switch`, `repository`, `version`, `tag` and the built commit's full revision.
+3. Pack `horizon-switch-VERSION.zip` with `switch/horizon/horizon.nro` and the `switch/horizon/client.txt`
+   that makes the NRO start the game. Without it the NRO runs a dedicated server.
+4. Tag the built commit `vVERSION` and push the tag. The tag stays on that commit, which is
+   `release.json`'s revision, even when the branch moves on.
 
-Write the release notes beside them (`RELEASE-NOTES.md`). Publish the four files as a GitHub release
-on the existing tag `vVERSION`, with the notes as its description. It must not be a pre-release.
-The script prints the steps and the equivalent `gh release create` command.
+Write the release notes (`RELEASE-NOTES.md`), then publish the four files as a GitHub release on the
+existing tag `vVERSION`, not as a pre-release:
+
+`gh release create vVERSION --verify-tag --notes-file RELEASE-NOTES.md horizon.nro horizon.nro.sha256 release.json horizon-switch-VERSION.zip`
+
 
 A development build counts as 0.0.0, so the first release can already be tested: a Switch running a
 development build offers it, installs it, and its next launch says it was updated and names the

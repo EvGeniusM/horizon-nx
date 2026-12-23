@@ -749,12 +749,10 @@ impl StructureSpawns {
                 }
             }
         }
-        for ns in fs::read_dir(root.join("data"))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let dir = ns.path().join("worldgen/structure");
+        // `json_folder` sees a sparse staged root's namespaces and its base's
+        // structure files (#12774).
+        for ns in crate::json_folder::namespaces(&root.join("data")) {
+            let dir = root.join("data").join(&ns).join("worldgen/structure");
             let Ok(files) = crate::json_folder::list(&dir) else {
                 continue;
             };
@@ -765,11 +763,7 @@ impl StructureSpawns {
                 else {
                     continue;
                 };
-                insert(
-                    &mut overrides,
-                    format!("{}:{}", ns.file_name().to_string_lossy(), name),
-                    &v,
-                );
+                insert(&mut overrides, format!("{ns}:{name}"), &v);
             }
         }
         Self { overrides }

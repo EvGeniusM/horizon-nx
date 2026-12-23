@@ -2,7 +2,7 @@
 //! fuel times, brewing times), evaluated from the data pack's JSON.
 use crate::items::{ItemStack, Items};
 use serde_json::Value;
-use std::{collections::HashMap, fs, path::Path};
+use std::{collections::HashMap, path::Path};
 
 /// Evaluator for `context_int_provider` / `context_float_provider` values.
 pub struct Providers {
@@ -29,14 +29,7 @@ impl Providers {
             std::iter::once("minecraft".to_owned())
                 .chain(horizon_items::content_namespaces::namespaces(root))
                 .collect();
-        namespaces.extend(
-            fs::read_dir(root.join("data"))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter(|entry| entry.path().is_dir())
-                .map(|entry| entry.file_name().to_string_lossy().into_owned()),
-        );
+        namespaces.extend(crate::json_folder::namespaces(&root.join("data")));
         for namespace in namespaces {
             let data = root.join("data").join(&namespace);
             load_dir(&data.join("context_int_provider"), &namespace, &mut ints);

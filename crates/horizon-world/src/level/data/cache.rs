@@ -202,9 +202,10 @@ fn sources_digest(root: &Path) -> io::Result<[u8; 32]> {
     .iter()
     .map(|relative| root.join(relative))
     .collect();
-    let mut fluids: Vec<PathBuf> = fs::read_dir(root.join("data/minecraft/tags/fluid"))?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<io::Result<_>>()?;
+    // A sparse staged root keeps the fluid tags in its base: the merged
+    // listing returns paths in whichever root holds each file (#12774).
+    let mut fluids: Vec<PathBuf> =
+        horizon_core::staged_root::read_dir(root.join("data/minecraft/tags/fluid"))?;
     fluids.sort();
     paths.extend(fluids);
     paths_digest(root, &paths)

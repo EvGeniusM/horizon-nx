@@ -27,7 +27,8 @@ impl FogTables {
                 "data/minecraft/worldgen/biome/{}.json",
                 name.trim_start_matches("minecraft:")
             ));
-            let Ok(bytes) = std::fs::read(path) else {
+            // `prepared_files` reads a sparse staged root through its base (#12774).
+            let Ok(bytes) = horizon_core::prepared_files::read(&path) else {
                 continue;
             };
             let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {

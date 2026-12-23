@@ -165,6 +165,9 @@ pub struct Extras {
     /// painted texel of a player's outer layer drawn as a slab
     /// (`horizon_client::mobs::skin_layers`).
     pub three_d_skin_layers: bool,
+    /// The multiplayer anti-cheat warning was acknowledged with OK (`anticheatWarningAck`): it is
+    /// shown once, before the first Multiplayer screen. No Extras page entry.
+    pub anticheat_warning_ack: bool,
     /// The PvP & HUD page's options (`pvp`).
     pub pvp: crate::pvp::Pvp,
 }
@@ -217,6 +220,7 @@ impl Default for Extras {
             music_off: Vec::new(),
             music_page: false,
             three_d_skin_layers: false,
+            anticheat_warning_ack: false,
             pvp: Default::default(),
         }
     }
@@ -384,6 +388,7 @@ impl Extras {
                 }
                 "musicPage" => e.music_page = flag(e.music_page),
                 SKIN_LAYERS_KEY => e.three_d_skin_layers = flag(e.three_d_skin_layers),
+                "anticheatWarningAck" => e.anticheat_warning_ack = flag(e.anticheat_warning_ack),
                 key => {
                     e.pvp.parse_line(key, value);
                 }
@@ -447,6 +452,10 @@ impl Extras {
             bool_text(self.three_d_skin_layers),
         );
         text.push_str(&format!("{EMOTE_KEY}:{}\n", self.emote_key));
+        text.push_str(&format!(
+            "anticheatWarningAck:{}\n",
+            bool_text(self.anticheat_warning_ack)
+        ));
         self.pvp.serialize(&mut text);
         text
     }
@@ -984,6 +993,15 @@ mod tests {
             ..Extras::default()
         };
         assert!(Extras::parse(&on.serialize()).wheel_cycles_settings);
+    }
+
+    #[test]
+    fn the_anticheat_warning_answer_is_off_by_default_and_kept() {
+        assert!(!Extras::default().anticheat_warning_ack);
+        assert!(!Extras::parse("anticheatWarningAck:maybe\n").anticheat_warning_ack);
+        let answered = Extras::parse("anticheatWarningAck:true\n");
+        assert!(answered.anticheat_warning_ack);
+        assert!(Extras::parse(&answered.serialize()).anticheat_warning_ack);
     }
 
     #[test]

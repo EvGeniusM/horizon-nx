@@ -286,6 +286,15 @@ of P1: the others follow P1's answer.
   (`lod::ZoomAim`, `fov.rs`). Off until a measurement shows those tiles arrive
   while the zoom is still held.
 
+### Anti-cheat warning (`anticheatWarningAck`)
+- Horizon's own, with no Extras page entry. The first click on Multiplayer opens a
+  warning that some servers run anti-cheat software that may not accept Horizon and
+  may ban the player, with one **OK**. OK saves `anticheatWarningAck:true` in
+  `horizon-extras.txt` and goes on to vanilla's safety screen or the server list; the
+  warning does not come back. Escape leaves for the title without saving, so the warning
+  returns on the next click. Delete the line to see it again
+  (`Mode::AnticheatWarning` in `crates/horizon-client/src/title.rs`).
+
 ## Shared rules
 
 - All extras are hidden with F1 and drawn in the HUD layer: under screens, over

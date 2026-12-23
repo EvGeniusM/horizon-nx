@@ -10,7 +10,6 @@ pub use mod_api::client::music::{Music, MusicLayer};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
-    fs,
     path::Path,
 };
 
@@ -188,15 +187,20 @@ pub struct MusicTables {
 impl MusicTables {
     pub fn load(root: &Path) -> Self {
         let read = |dir: &str| -> HashMap<String, Layer> {
-            let Ok(entries) = fs::read_dir(root.join("data/minecraft").join(dir)) else {
+            // A sparse staged mod-content root keeps `data` in its base
+            // (#12774): list and read through the staged-root pair.
+            let Ok(entries) =
+                horizon_core::staged_root::read_dir(root.join("data/minecraft").join(dir))
+            else {
                 return HashMap::new();
             };
             entries
-                .flatten()
-                .filter_map(|e| {
-                    let path = e.path();
+                .into_iter()
+                .filter_map(|path| {
                     let name = path.file_stem()?.to_str()?.to_owned();
-                    let json: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+                    let json: Value =
+                        serde_json::from_slice(&horizon_core::staged_root::read(&path).ok()?)
+                            .ok()?;
                     Some((format!("minecraft:{name}"), Layer::parse(&json)))
                 })
                 .collect()

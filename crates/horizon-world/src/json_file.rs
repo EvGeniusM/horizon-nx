@@ -6,11 +6,13 @@
 //! of that message.
 
 use serde::de::{Deserialize, DeserializeOwned};
-use std::{fs, io, path::Path};
+use std::{io, path::Path};
 
-/// `path`'s bytes; an I/O error names the file.
+/// `path`'s bytes; an I/O error names the file. Under a sparse staged
+/// mod-content root a file the root doesn't hold comes from its base
+/// (`horizon_core::staged_root`), through the base's data file when it has one.
 pub fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
-    fs::read(path).map_err(|e| named(path, e))
+    horizon_core::staged_root::read(path).map_err(|e| named(path, e))
 }
 
 /// `bytes` as JSON; a parse error names `path`.
@@ -37,14 +39,15 @@ fn named(path: &Path, error: io::Error) -> io::Error {
 #[cfg(test)]
 fn test_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("horizon-json-file-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
     dir
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn a_parse_error_names_the_file() {

@@ -324,7 +324,21 @@ impl ResourceSource {
                 .filter(|entry| entry.path().is_dir())
                 .map(|entry| entry.file_name().to_string_lossy().into_owned())
                 .collect();
+            // A sparse staged mod-content root holds only its generated tables:
+            // the namespaces (every `assets` one, the sounds among them) live
+            // in its base folder (#12774).
+            if let Some(base) = horizon_core::staged_root::base(root) {
+                names.extend(
+                    fs::read_dir(base.join(top))
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter(|entry| entry.path().is_dir())
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned()),
+                );
+            }
             names.sort();
+            names.dedup();
             return names;
         }
         fn collect<'a>(names: impl Iterator<Item = &'a str>, top: &str) -> Vec<String> {
@@ -741,7 +755,12 @@ impl ResourceSource {
 // their directory walks. Host tests exercise the same branch with a real bundle.
 fn prepared_index(root: &Path) -> Option<Arc<prepared_files::PreparedFiles>> {
     if cfg!(any(target_os = "horizon", test)) {
-        prepared_files::open(root)
+        // A sparse staged mod-content root keeps its files in the base root's
+        // bundle; fall through to it so listing, fingerprints and reads match
+        // the base (#12774).
+        horizon_core::prepared_files::open(root).or_else(|| {
+            horizon_core::staged_root::base(root).and_then(|base| prepared_files::open(&base))
+        })
     } else {
         None
     }

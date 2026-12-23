@@ -708,7 +708,8 @@ pub(crate) fn load_tag_lists(
     // Vanilla's tags; with content mods also the convention (`c`) tags and the mods' own.
     for namespace in crate::content_namespaces::tag_namespaces(root) {
         let dir = root.join(format!("data/{namespace}/tags/{kind}"));
-        if dir.exists() {
+        // A sparse staged root keeps the tag folders in its base (#12774).
+        if horizon_core::staged_root::is_dir(&dir) {
             walk(&dir, &namespace, &mut raw)?;
         }
     }

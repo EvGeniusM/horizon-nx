@@ -830,6 +830,9 @@ def seed_servers(game_home):
     (game_home / 'servers.dat').write_bytes(root)
     with (game_home / 'options.txt').open('a') as options:
         options.write('skipMultiplayerWarning:true\n')
+    # The anti-cheat warning has been answered too, as it is once for a real player.
+    with (game_home / 'horizon-extras.txt').open('a') as extras:
+        extras.write('anticheatWarningAck:true\n')
 
 
 def quick_tap(game, side):

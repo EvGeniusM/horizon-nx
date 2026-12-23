@@ -22,6 +22,8 @@ def digest(path):
         raise FileNotFoundError(path)
     tree = hashlib.sha256()
     for item in sorted(path.rglob("*")):
+        if item.relative_to(path).parts[0] == ".git":
+            continue
         if item.is_symlink():
             raise ValueError(f"Unexpected symlink in build inputs: {item}")
         if item.is_file():
@@ -59,6 +61,17 @@ def sources(repo, build, deko):
     kit = build / "switch-toolchain"
     metadata = tomllib.loads((repo / "Cargo.toml").read_text())["workspace"].get("metadata", {})
     switch = metadata.get("switch", {})  # Older revisions use the original layout.
+    if switch.get("vendored"):
+        packaging = repo / "packaging/switch"
+        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+        bevy = Path(os.environ.get("HX_BEVY_HORIZON") or cache / "horizon-switch/bevy-horizon")
+        return {
+            "lock": packaging / "Cargo.switch.lock",
+            "patches": repo / "third_party/patches",
+            "config": packaging / "horizon-patches.toml",
+            "bevy": bevy.resolve(),
+            "uam": deko / "libuam.a", "deko3d": deko / "libdeko3d_bh.a",
+        }
     return {
         "lock": build / "inputs" / switch.get("lock", "Cargo.switch.lock"),
         "patches": build / "inputs" / switch.get("patches", "switch-patches"),
@@ -72,7 +85,7 @@ def missing(inputs):
     required.extend(path for key, path in inputs.items() if key not in {"bevy", "patches", "workshop"})
     errors = [str(p) for p in required if not p.is_file() or not p.stat().st_size]
     for key in ("patches", "workshop"):
-        if not inputs[key].is_dir() or not any(inputs[key].iterdir()):
+        if key in inputs and (not inputs[key].is_dir() or not any(inputs[key].iterdir())):
             errors.append(str(inputs[key]))
     return errors
 
@@ -108,9 +121,11 @@ def package(repo, build, cache, deko, image, revision, channel, compile_nro, mod
             raise ValueError("Missing build inputs: " + ", ".join(errors))
         for name in ("build.sh", "build-m.sh", "pack.sh"):
             subprocess.run(["sh", "-n", tree / "packaging/switch" / name], check=True)
-        shutil.copytree(inputs["patches"], tree / "switch-patches", symlinks=True, copy_function=shutil.copy)
+        if "workshop" in inputs:
+            shutil.copytree(inputs["patches"], tree / "switch-patches", symlinks=True, copy_function=shutil.copy)
+            inputs["patches"] = tree / "switch-patches"
         shutil.copyfile(inputs["lock"], tree / "Cargo.lock")
-        inputs.update(lock=tree / "Cargo.lock", patches=tree / "switch-patches")
+        inputs["lock"] = tree / "Cargo.lock"
         hashes = {key: digest(path) for key, path in inputs.items()}
         record = dict(revision=rev, version=version, features=features, inputs=hashes)
         record.update(capabilities(tree, channel))
@@ -123,10 +138,12 @@ def package(repo, build, cache, deko, image, revision, channel, compile_nro, mod
         output.mkdir(exist_ok=True)
         out = Path(tempfile.mkdtemp(dir=output, prefix=version + "-"))
         nro = out / f"horizon-{version}.nro"
-        env = dict(os.environ, HX_BEVY_HORIZON=str(inputs["bevy"]), HX_PATCHES=str(inputs["config"].parent),
+        env = dict(os.environ, HX_BEVY_HORIZON=str(inputs["bevy"]),
                    HX_IMAGE=identifier, HX_DEKO3D_LIB=str(deko), HX_TARGET_DIR=str(build / "target"),
                    HX_JOBS=os.environ.get("HX_JOBS", "3"), HORIZON_GAME_BUILD_ID=rev,
                    HORIZON_SWITCH_VERSION=version, HX_NACP_VERSION=version, HX_FEATURES=",".join(features[:-1]))
+        if "workshop" in inputs:
+            env["HX_PATCHES"] = str(inputs["config"].parent)
         for name in ("HX_DEKO3D_DIAGNOSTICS", "BEVY_HORIZON_DEKO3D_DEBUG"):
             env.pop(name, None)
         print(f"Build log: {out / 'build.log'}", flush=True)

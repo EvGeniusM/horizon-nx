@@ -18,10 +18,10 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(root.join("saves")).unwrap();
-        Self {
-            title: Title::new(root.join("saves"), &root, ""),
-            root,
-        }
+        let mut title = Title::new(root.join("saves"), &root, "");
+        // The anti-cheat warning has its own tests below; the rest go straight past it.
+        title.anticheat_warning_seen = true;
+        Self { title, root }
     }
     pub(super) fn world(&self, folder: &str, name: &str) {
         crate::save::write_dat(
@@ -268,6 +268,45 @@ fn direct_connection_remembers_the_address_on_cancel_escape_and_join() {
     f.title.escape();
     f.click("Direct Connection");
     assert!(f.title.focused_field().unwrap().1.is_empty());
+}
+
+#[test]
+fn the_anticheat_warning_comes_once_before_the_multiplayer_screens() {
+    let mut f = Fixture::new();
+    f.title.anticheat_warning_seen = false;
+    f.click("Multiplayer");
+    assert!(matches!(f.title.mode, Mode::AnticheatWarning));
+    // Escape leaves without taking it as read.
+    f.title.escape();
+    assert!(matches!(f.title.mode, Mode::Main));
+    assert!(!f.title.anticheat_warning_seen);
+    f.click("Multiplayer");
+    assert!(matches!(f.title.mode, Mode::AnticheatWarning));
+    // OK saves the answer and goes on to the usual SafetyScreen.
+    assert_eq!(f.click("OK"), Action::None);
+    assert!(f.title.anticheat_warning_seen);
+    assert!(matches!(f.title.mode, Mode::MultiplayerWarning { .. }));
+    f.click("Proceed");
+    f.title.escape();
+    assert!(matches!(f.title.mode, Mode::Main));
+    // Answered: Multiplayer no longer asks again.
+    f.click("Multiplayer");
+    assert!(matches!(f.title.mode, Mode::MultiplayerWarning { .. }));
+}
+
+#[test]
+fn ok_on_the_anticheat_warning_opens_the_list_when_the_safety_screen_is_off() {
+    use crate::multiplayer::Screen;
+    let mut f = Fixture::new();
+    f.title.anticheat_warning_seen = false;
+    f.title.skip_multiplayer_warning = true;
+    f.click("Multiplayer");
+    assert!(matches!(f.title.mode, Mode::AnticheatWarning));
+    f.click("OK");
+    assert!(matches!(
+        f.title.mode,
+        Mode::Multiplayer(Screen::List { .. })
+    ));
 }
 
 /// While the game gates the title (a mod listens to the screen hooks), the

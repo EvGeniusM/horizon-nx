@@ -619,12 +619,30 @@ pub fn resource_root_with_conditions(
         // A reused root warns as the build did.
         let warnings = fs::read_to_string(out.join(WARNINGS)).unwrap_or_default();
         warnings.lines().for_each(|w| log::warn!("Horizon: {w}"));
+        // A sparse root (or one built sparse earlier and stamped the same):
+        // readers need the base fallback from the first read.
+        if fs::read(out.join(super::SPARSE_MARKER)).is_ok() {
+            horizon_core::staged_root::register(&out, base);
+        }
         // Used again: kept another day. Marked beside the root, not in it: the pack overlay
         // laid over the root reads its files, and a rewritten one would rebuild it (#12403).
         super::root_lifetime::renew_root(&out);
         return Ok(out);
     }
     if has_content {
+        // A staged root build happens on a first launch with content mods and
+        // again whenever the stamp's inputs change (a new NRO: the build id is
+        // part of it, or changed mod files). On Switch it used to copy every
+        // prepared file to the SD card: minutes with nothing on screen but the
+        // wordmark, which read as a hang (#12774). A sparse root writes only
+        // the mod's tables; say so, and how often.
+        if cfg!(target_os = "horizon") {
+            log::info!(
+                "Horizon: mod content root {}: building: writes the mod's tables, once per mod \
+                 set and NRO version",
+                out.file_name().unwrap_or_default().to_string_lossy()
+            );
+        }
         for warning in build_with_conditions(base, jar_store, mods, &out, inventory, conditions)? {
             log::warn!("Horizon: {warning}");
         }
@@ -638,6 +656,10 @@ pub fn resource_root_with_conditions(
             &serde_json::to_vec(inventory)?,
         )?;
         overlay.write(GENERATED_FILES, b"[]")?;
+    }
+    if fs::read(out.join(super::SPARSE_MARKER)).is_ok() {
+        // Register the base fallback before the first read of the new root.
+        horizon_core::staged_root::register(&out, base);
     }
     fs::write(out.join(STAMP), stamp)?;
     // Old roots go on a thread of their own: removing one linked file by file takes seconds, and

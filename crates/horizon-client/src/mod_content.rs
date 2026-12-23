@@ -2763,15 +2763,36 @@ mod carver_registry;
 #[path = "mod_content_biomes.rs"]
 pub mod biomes;
 
-/// The overlay being written: `out` mirrors `base` through links, and a
-/// directory becomes real only when something inside it is written.
+/// Whether a staged root is built without the base's files: Switch (libnx has
+/// no links; the linked alternative copies ~23k prepared files, ~15 min of SD
+/// writes per mod set and NRO version, #12774) and host tests
+/// (`HORIZON_SPARSE_MOD_ROOT`).
+pub fn sparse_mod_root() -> bool {
+    cfg!(target_os = "horizon")
+        || std::env::var_os("HORIZON_SPARSE_MOD_ROOT").is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+/// In a sparse staged root: readers resolve base files through
+/// `horizon_core::staged_root`; an old root without this marker is a full copy
+/// and registers nothing.
+pub const SPARSE_MARKER: &str = "horizon-mod-content-sparse";
+
+/// The overlay being written: `out` mirrors `base` through links (or, when
+/// [`sparse_mod_root`], only its own files), and a directory becomes real only
+/// when something inside it is written.
 struct Overlay<'a> {
     written: std::sync::Mutex<std::collections::BTreeSet<String>>,
     base: &'a Path,
     out: &'a Path,
+    /// Whether this root is sparse ([`sparse_mod_root`], decided once here so
+    /// the marker and the linking can never disagree mid-build).
+    sparse: bool,
 }
 impl Overlay<'_> {
     fn new<'a>(base: &'a Path, out: &'a Path) -> Result<Overlay<'a>> {
+        Self::with_sparse(base, out, sparse_mod_root())
+    }
+    fn with_sparse<'a>(base: &'a Path, out: &'a Path, sparse: bool) -> Result<Overlay<'a>> {
         if fs::symlink_metadata(out).is_ok() {
             fs::remove_dir_all(out)?;
         }
@@ -2780,8 +2801,20 @@ impl Overlay<'_> {
             base,
             out,
             written: Default::default(),
+            sparse,
         };
-        overlay.link_children(Path::new(""))?;
+        // A sparse root (Switch, or HORIZON_SPARSE_MOD_ROOT in tests) keeps only
+        // what the build writes; readers fall back to `base` through
+        // `horizon_core::staged_root`. libnx has no links, so the alternative is
+        // copying all ~23k prepared files: 15 min of SD writes per mod set and
+        // NRO version (#12774).
+        if sparse {
+            // Code-only inventories also need the base fallback. Keep this
+            // metadata out of the list of generated game resources.
+            fs::write(out.join(SPARSE_MARKER), b"1")?;
+        } else {
+            overlay.link_children(Path::new(""))?;
+        }
         Ok(overlay)
     }
     fn link_children(&self, rel: &Path) -> Result<()> {
@@ -2799,7 +2832,8 @@ impl Overlay<'_> {
         }
         Ok(())
     }
-    /// Makes `rel`'s directories real, each holding links to the base's.
+    /// Makes `rel`'s directories real, each holding links to the base's (or
+    /// nothing, when [`sparse_mod_root`] skipped the linking).
     fn dir(&self, rel: &Path) -> Result<()> {
         let mut at = PathBuf::new();
         for part in rel.iter() {
@@ -2820,7 +2854,9 @@ impl Overlay<'_> {
                 fs::remove_file(&path)?;
             }
             fs::create_dir(&path)?;
-            self.link_children(&at)?;
+            if !self.sparse {
+                self.link_children(&at)?;
+            }
         }
         Ok(())
     }
@@ -2866,8 +2902,10 @@ fn link(target: &Path, at: &Path) -> std::io::Result<()> {
     } else {
         #[cfg(not(target_os = "horizon"))]
         return link_file(target, at, |target, at| fs::hard_link(target, at));
-        // libnx does not expose hard links or symlinks. Only enabled content mods
-        // build a staged root; a plain game continues to use the original resources.
+        // libnx does not expose hard links or symlinks, but a Switch staged
+        // root is sparse: [`sparse_mod_root`] skips the base entirely and the
+        // readers fall back to it (`horizon_core::staged_root`, #12774). This
+        // copy survives only for a staged root built without the sparse flag.
         #[cfg(target_os = "horizon")]
         return fs::copy(target, at).map(|_| ());
     }
