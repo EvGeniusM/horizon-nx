@@ -193,7 +193,7 @@ class ControlFixture:
             if evidence:
                 mod = override_id or name.split("-")[0]
                 with zipfile.ZipFile(self.root / name, "w") as z:
-                    z.writestr("horizon-mod.toml", f'id="{mod}"\nversion="{version}"')
+                    z.writestr(zipfile.ZipInfo("horizon-mod.toml"), f'id="{mod}"\nversion="{version}"')
             else:
                 (self.root / name).touch()
             mods[name] = bench.digest(self.root / name)
@@ -427,6 +427,19 @@ class ControlProfileTest(ControlFixture, unittest.TestCase):
         runs[1]["game_log"] = runs[0]["game_log"]
         with self.assertRaisesRegex(ValueError, "reused game log"):
             bench.atlas_farm.compare(runs, controls=True)
+
+    def test_current_and_archived_controls_check_the_release_channel(self):
+        for version in ("0.3.6", "0.3.6M", "0.3.8", "0.3.8M"):
+            with self.subTest(version=version):
+                folder = self.root / version / bench.FOLDER
+                variant = "M0" if version.endswith("M") else "BASE"
+                bench.stage(folder, self.binary(version), None, self.city, variant, False,
+                            runtime=self.runtime, farm="dense")
+                meta = json.loads((folder / "bench.json").read_text())
+                bench.validate_manifest(meta)
+                meta["release"]["repository"] = "other/horizon-nx"
+                with self.assertRaisesRegex(ValueError, "channel"):
+                    bench.validate_manifest(meta)
 
     def test_empty_controls_require_the_correct_build(self):
         for variant, version in (("BASE", "0.3.6M"), ("M0", "0.3.6")):

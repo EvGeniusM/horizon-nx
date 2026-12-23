@@ -10,7 +10,7 @@ platforms don't use it; they have the launcher.
 ## What the player sees
 
 1. The title's version line, bottom left, names the release: `Horizon 26.3 (Rust), Switch 0.1.0`,
-   `Horizon 26.3 (Rust), Switch 0.3.6M` for a modded release, or `Switch dev build` for a development build.
+   `Horizon 26.3 (Rust), Switch 0.3.8M` for a modded release, or `Switch dev build` for a development build.
 2. With the first title screen of a launch, a background thread asks GitHub's API for the
    repository's releases. Without a connection the check fails quietly. Only the log records it.
 3. If there's a newer Switch release, a toast says so, and the title's Realms button (disabled on
@@ -78,19 +78,19 @@ A development build compares as 0.0.0 in its own update channel.
 
 ## Making a release
 
-These commands build the standard 0.3.6 and modded 0.3.6M NROs from the same commit.
+These commands build the standard 0.3.8 and modded 0.3.8M NROs from the same commit.
 
 ```sh
-HORIZON_SWITCH_VERSION=0.3.6 HX_NACP_VERSION=0.3.6 sh packaging/switch/build.sh vulkan /tmp/horizon-0.3.6.nro
+HORIZON_SWITCH_VERSION=0.3.8 HX_NACP_VERSION=0.3.8 sh packaging/switch/build.sh vulkan /tmp/horizon-0.3.8.nro
 sh packaging/switch/build-m.sh
 ```
 
 The M entry point builds the Cargo release profile with deko3d and `switch-mods`.
-It writes `horizon-0.3.6M.nro` and its release manifest under
+It writes `horizon-0.3.8M.nro` and its release manifest under
 `target/aarch64-nintendo-horizon/release/`. The deko3d build script reports the archive
 selected for linking. To build the M configuration with validation for diagnosis, run
 `sh packaging/switch/build-m.sh --diagnostics`. This writes a separate
-`horizon-0.3.6M-diagnostics.nro`.
+`horizon-0.3.8M-diagnostics.nro`.
 Run these commands in an isolated archive with `packaging/switch/Cargo.switch.lock` copied to
 `Cargo.lock`. The NX wrapper (`./horizon build --variant M`) does this for the selected commit.
 The container uses `packaging/switch/horizon-patches.toml` and the pinned bevy-horizon checkout.

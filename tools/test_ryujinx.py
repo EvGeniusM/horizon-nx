@@ -20,16 +20,76 @@ class RyujinxTest(unittest.TestCase):
         struct.pack_into("<4sII", self.data, 16, b"NRO0", 0, 0x100)
         self.data[0x100:0x104] = b"ASET"
         struct.pack_into("<QQ", self.data, 0x118, 0x100, 0x4000)
-        self.data[0x3260:0x3266] = b"0.3.6M"
+        self.data[0x3260:0x3266] = b"0.3.8M"
         self.write_nro()
         self.release = dict(schema=2, target="switch", repository="EvGeniusM/horizon-nx",
-                            version="0.3.6M", tag="v0.3.6M", revision="a" * 40)
+                            version="0.3.8M", tag="v0.3.8M", revision="a" * 40)
         self.manifest = self.nro.with_suffix(".nro.release.json")
         self.manifest.write_text(json.dumps(self.release))
         mods = {name: hashlib.sha256(name.encode()).hexdigest() for name in ryujinx.MODS}
         for name in mods:
             (self.root / name).write_text(name)
         self.enterContext(patch.object(ryujinx, "MODS", mods))
+        self.runtime = self.root / "horizon-wasm-std.wasm"
+        self.runtime.write_bytes(b"runtime")
+        self.enterContext(patch.object(ryujinx, "RUNTIME_SHA256", hashlib.sha256(b"runtime").hexdigest(),
+                                       create=True))
+
+    def test_wrong_version_or_tag(self):
+        for changes in (dict(version="0.3.7M", tag="v0.3.7M"), dict(tag="v0.3.8")):
+            self.manifest.write_text(json.dumps(self.release | changes))
+            with self.assertRaisesRegex(ValueError, "version"):
+                ryujinx.verify(self.nro, self.root)
+
+    def test_verify_only_checks_runtime_when_requested(self):
+        self.runtime.write_bytes(b"bad")
+        with patch.object(ryujinx, "PACKAGES", self.root):
+            argv = ["ryujinx", "--verify", "--nro", str(self.nro)]
+            with patch("sys.argv", argv):
+                ryujinx.main()
+            with patch("sys.argv", argv + ["--runtime", str(self.runtime)]), self.assertRaisesRegex(ValueError, "SHA256"):
+                ryujinx.main()
+
+    def test_offline_launch_isolates_keys_and_resume_checks_config(self):
+        template = self.root / "Ryujinx"
+        (template / "bis/system/Contents/registered").mkdir(parents=True)
+        keys = template / "system/prod.keys"
+        keys.parent.mkdir()
+        keys.touch()
+        settings = ryujinx.OFFLINE | {"enable_internet_access": True}
+        (template / "Config.json").write_text(json.dumps(settings))
+        argv = ["ryujinx", "--nro", str(self.nro), "--exe", str(self.nro),
+                "--resources", str(self.root / "absent")]
+        self.enterContext(patch.object(ryujinx, "PACKAGES", self.root))
+        self.enterContext(patch.object(ryujinx, "profile_root", return_value=self.root))
+        self.enterContext(patch.object(ryujinx, "windows", side_effect=str))
+        self.enterContext(patch.object(ryujinx, "check_boot"))
+        launch = self.enterContext(patch.object(ryujinx, "launch"))
+        launch.return_value.returncode = 0
+        with patch("sys.argv", argv):
+            ryujinx.main()
+        profile = launch.call_args.args[1]
+        self.assertFalse((profile / "system/prod.keys").samefile(keys))
+        ryujinx.offline_config(profile)
+        (profile / "Config.json").write_text(json.dumps(settings))
+        with patch("sys.argv", argv + ["--resume", str(profile)]), self.assertRaisesRegex(ValueError, "Offline"):
+            ryujinx.main()
+        launch.assert_called_once()
+
+    def test_resume_preserves_preferences_and_rejects_modified_runtime(self):
+        profile = self.root / "profile"
+        runtime = self.runtime.rename(self.root / "custom.wasm")
+        ryujinx.stage(profile, self.nro, self.root, self.root / "absent", runtime=runtime)
+        game = profile / "sdcard/Horizon"
+        settings = game / "horizon-mods.txt"
+        self.assertEqual(settings.read_text().splitlines(),
+                         ["mod.appleskin_hzn:true", "mod.world_atlas:true", "mod.zoom:true"])
+        settings.write_text("mod.zoom:false\n")
+        ryujinx.verify_profile(profile, ryujinx.MODS)
+        self.assertEqual(settings.read_text(), "mod.zoom:false\n")
+        (game / "horizon-wasm-std.wasm").write_bytes(b"bad")
+        with self.assertRaisesRegex(ValueError, "SHA256"):
+            ryujinx.verify_profile(profile, ryujinx.MODS)
 
     def write_nro(self):
         self.nro.write_bytes(self.data)
@@ -38,16 +98,16 @@ class RyujinxTest(unittest.TestCase):
     def test_base_control_verifies_its_own_channel_without_packages(self):
         self.data[0x3265] = 0
         self.write_nro()
-        self.release.update(repository="JohnUzoka/horizon-nx", version="0.3.6", tag="v0.3.6")
+        self.release.update(repository="JohnUzoka/horizon-nx", version="0.3.8", tag="v0.3.8")
         self.manifest.write_text(json.dumps(self.release))
-        _, release = ryujinx.verify(self.nro, self.root / "absent", version="0.3.6", mods={})
+        _, release = ryujinx.verify(self.nro, self.root / "absent", version="0.3.8", mods={})
         self.assertEqual(release, self.release)
         with self.assertRaisesRegex(ValueError, "channel"):
             ryujinx.verify(self.nro, self.root)
         self.release.update(repository="EvGeniusM/horizon-nx")
         self.manifest.write_text(json.dumps(self.release))
         with self.assertRaisesRegex(ValueError, "channel"):
-            ryujinx.verify(self.nro, self.root, version="0.3.6", mods={})
+            ryujinx.verify(self.nro, self.root, version="0.3.8", mods={})
 
     def test_resuming_rejects_a_modified_or_extra_package(self):
         profile = self.root / "profile"

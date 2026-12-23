@@ -25,7 +25,7 @@ import lab
 import ryujinx
 
 WORLD = "AtlasSpruce263"
-RUNTIME_SHA256 = "c1d04e08fb402134fb849ae6cb5d5af518c1e5612d715a75b3757c2a5bd3ec5f"
+RUNTIME_SHA256 = ryujinx.RUNTIME_SHA256
 FOLDER = "Horizon-036M-Atlas-Bench"
 POINTS = {1: (1537.5, 82, 1027.5), 2: (1529.5, -37, 1016.5)}
 PHASES = {1: "scan", 2: "save", 3: "radar.tick", 4: "draw_blips"}
@@ -89,10 +89,6 @@ def route(short=False, atlas=True, *, farm=None, capture=None, route_version=atl
 def capture_id(farm, variant):
     # The Rust recorder accepts at most 48 ASCII bytes including the "farm_" prefix.
     return f"{farm}_{variant}_{uuid.uuid4().hex}"[:43]
-
-
-def release_version(variant):
-    return "0.3.6" if variant == "BASE" else "0.3.6M"
 
 
 def mod_settings(variant, *, legacy_coords=False):
@@ -328,7 +324,7 @@ def stage(folder, nro, member, city, variant, smoke, *, runtime=None, farm=None,
         raise ValueError("The Switch WASM runtime is required")
     ryujinx.check(runtime, RUNTIME_SHA256)
     packages = {} if variant in atlas_farm.EMPTY else atlas_farm.common_mods()
-    original, release = ryujinx.verify(nro, ryujinx.PACKAGES, version=release_version(variant), mods=packages)
+    original, release = ryujinx.verify(nro, ryujinx.PACKAGES, modded=variant != "BASE", mods=packages)
     passport = nro.parent / "build.json"
     build = None
     if passport.is_file():
@@ -693,8 +689,7 @@ def validate_manifest(meta):
     scenario = route_for_manifest(meta)
     farm, variant = meta["farm"], meta["variant"]
     release = meta["release"]
-    if release["version"] != release_version(variant):
-        raise ValueError("wrong release version")
+    ryujinx.validate_release(release, modded=variant != "BASE")
     build = atlas_farm.build_info(meta.get("build"), variant, release["revision"], meta["original"])
     hashes = meta["sha256"].copy()
     capture = meta["capture"]

@@ -116,7 +116,9 @@ REV=$(git rev-parse HEAD)
 ./horizon build --rev "$REV" --variant BASE
 ```
 
-- Для штатного M выполни `python3 tools/ryujinx.py --verify --nro "$NRO"`.
+- Для проверки 0.3.8M укажи путь к проверенной общей библиотеке Wasm из внешнего комплекта
+  в переменной `RUNTIME` и выполни `python3 tools/ryujinx.py --verify --nro "$NRO" --runtime "$RUNTIME"`.
+  Без явного пути проверка пропускает библиотеку, а запуск ищет её в `packages/horizon-wasm-std.wasm`.
   Убери `--verify` для запуска. BASE и диагностика проверяются отдельно по [методике](BENCHMARKS.md).
 - Сохрани `run.json`, `ryujinx.log` и лог игры из виртуальной SD. Для повторного входа в тот же мир есть
   `--resume` с каталогом профиля и тем же `--nro`. Личные ключи не копируй в Git и не меняй через жёсткие ссылки.

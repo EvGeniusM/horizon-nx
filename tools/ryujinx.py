@@ -1,4 +1,4 @@
-"""Verify Horizon 0.3.6M and run it from WSL in a dedicated Windows profile."""
+"""Verify Horizon and run it from WSL in a dedicated Windows profile."""
 import argparse
 import hashlib
 import json
@@ -15,6 +15,10 @@ from switch_test_profile import write_test_config
 
 BUILD = Path(os.environ.get("HORIZON_NX_BUILD", Path.home() / "horizon-build"))
 PACKAGES = Path(os.environ.get("HORIZON_NX_MODS", Path(__file__).resolve().parents[2] / "horizon-mods")) / "packages"
+VERSION = "0.3.8M"
+PROFILE_PREFIX = VERSION.replace(".", "") + "-"
+RUNTIME_NAME = "horizon-wasm-std.wasm"
+RUNTIME_SHA256 = "c1d04e08fb402134fb849ae6cb5d5af518c1e5612d715a75b3757c2a5bd3ec5f"
 MODS = {
     "appleskin_hzn-0.2.3.hmod": "afcdd7a6ff98f3e1118775299e9391512ffe28bfcbbe322ea458fe2ea36d099e",
     "world_atlas-0.4.1.hmod": "a7972e25096906b3a10bbb2813259f60ca6358a80f4be68522a5b81a0bea2a1e",
@@ -30,21 +34,30 @@ def check(path, expected):
     return actual
 
 
-def verify(nro, packages, *, version="0.3.6M", mods=None):
-    repositories = {"0.3.6M": "EvGeniusM/horizon-nx", "0.3.6": "JohnUzoka/horizon-nx"}
-    if version not in repositories:
-        raise ValueError("Unsupported Switch version")
+def validate_release(release, *, modded):
+    version = release.get("version")
+    repository = "EvGeniusM/horizon-nx" if modded else "JohnUzoka/horizon-nx"
+    versions = ("0.3.6M", VERSION) if modded else ("0.3.6", VERSION.removesuffix("M"))
+    if (version not in versions or release.get("schema") != 2 or release.get("target") != "switch"
+            or release.get("repository") != repository or release.get("tag") != "v" + version):
+        raise ValueError("Wrong Switch release channel or version")
+    if not re.fullmatch("[0-9a-f]{40}", release.get("revision", "")):
+        raise ValueError("Missing build revision")
+    return version
+
+
+def verify(nro, packages, *, version=None, modded=True, mods=None):
+    """Verify an exact build version or any supported release of the requested channel."""
     digest, filename = (nro.parent / "SHA256SUMS").read_text().split()
     if filename != nro.name:
         raise ValueError("Unexpected NRO checksum entry")
     check(nro, digest)
     release = json.loads(nro.with_suffix(".nro.release.json").read_text())
-    if (release.get("schema"), release.get("target"), release.get("repository"),
-            release.get("version"), release.get("tag")) != (
-            2, "switch", repositories[version], version, "v" + version):
-        raise ValueError("Wrong Switch release channel or version")
-    if not re.fullmatch("[0-9a-f]{40}", release.get("revision", "")):
-        raise ValueError("Missing build revision")
+    if version is not None:
+        if release.get("version") != version:
+            raise ValueError("Wrong Switch release channel or version")
+        modded = version.endswith("M")
+    version = validate_release(release, modded=modded)
     with nro.open("rb") as f:
         f.seek(16)
         magic, _, aset = struct.unpack("<4sII", f.read(12))
@@ -68,8 +81,10 @@ def ensure_client(sd):
         marker.touch(exist_ok=False)
 
 
-def stage(profile, nro, packages, resources):
-    digest, release = verify(nro, packages)
+def stage(profile, nro, packages, resources, *, runtime=None):
+    digest, release = verify(nro, packages, version=VERSION)
+    runtime = runtime or packages / RUNTIME_NAME
+    check(runtime, RUNTIME_SHA256)
     sd = profile / "sdcard"
     mods = sd / "Horizon/horizon-mods"
     mods.mkdir(parents=True)
@@ -77,17 +92,24 @@ def stage(profile, nro, packages, resources):
     check(Path(shutil.copyfile(nro, sd / "horizon.nro")), digest)
     for name, sha in MODS.items():
         check(Path(shutil.copyfile(packages / name, mods / name)), sha)
+    check(Path(shutil.copyfile(runtime, mods.parent / RUNTIME_NAME)), RUNTIME_SHA256)
+    ids = sorted(name.rsplit("-", 1)[0] for name in MODS)
+    with (mods.parent / "horizon-mods.txt").open("x") as settings:
+        settings.writelines(f"mod.{key}:true\n" for key in ids)
     if resources.is_dir():
         shutil.copytree(resources, sd / "resources")
     else:
         print("No prepared resources. Boot test only.")
     (profile / "run.json").write_text(json.dumps(
-        dict(release=release, nro=digest, mods=MODS), indent=2) + "\n")
+        dict(release=release, nro=digest, mods=MODS, runtime_sha256=RUNTIME_SHA256), indent=2) + "\n")
 
 
 def verify_profile(profile, expected):
     folder = profile / "sdcard/Horizon/horizon-mods"
     recorded = json.loads((profile / "run.json").read_text())
+    if recorded.get("runtime_sha256") != RUNTIME_SHA256:
+        raise ValueError("Unexpected Wasm runtime in the resumed profile")
+    check(folder.parent / RUNTIME_NAME, RUNTIME_SHA256)
     installed = {f.name for f in folder.iterdir() if f.suffix.lower() == ".hmod"}
     if recorded["mods"] != expected or installed != set(expected):
         raise ValueError("Unexpected packages in the resumed profile")
@@ -131,7 +153,7 @@ def profile_root():
     return root
 
 
-def new_profile(root, *, prefix="036M-", offline=False):
+def new_profile(root, *, prefix=PROFILE_PREFIX, offline=False):
     template = root / "Ryujinx"
     firmware = Path("bis/system/Contents/registered")
     if not (template / firmware).is_dir() or not (template / "system/prod.keys").is_file():
@@ -195,15 +217,18 @@ def main():
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--resume", type=Path, help="Reuse a previous test profile")
     parser.add_argument("--nro", type=Path)
+    parser.add_argument("--runtime", type=Path, help=f"Wasm runtime (default: {PACKAGES / RUNTIME_NAME})")
     parser.add_argument("--resources", type=Path, default=BUILD / "resources")
     parser.add_argument("--exe", type=Path, default=Path("/mnt/g/Switch Emulator/Ryujinx.exe"))
     args = parser.parse_args()
-    nro = args.nro or max((BUILD / "output").glob("0.3.6M-*/horizon-0.3.6M.nro"),
+    nro = args.nro or max((BUILD / "output").glob(f"{VERSION}-*/horizon-{VERSION}.nro"),
                           key=lambda p: p.stat().st_mtime_ns, default=None)
     if not nro:
-        parser.error("Build 0.3.6M first")
-    digest, release = verify(nro, PACKAGES)
-    print(nro, digest, release["revision"], f"NACP 0.3.6M + {len(MODS)} packages OK", flush=True)
+        parser.error(f"Build {VERSION} first")
+    digest, release = verify(nro, PACKAGES, version=VERSION)
+    if args.runtime is not None and (args.verify or args.resume):
+        check(args.runtime, RUNTIME_SHA256)
+    print(nro, digest, release["revision"], f"NACP {VERSION} + {len(MODS)} packages OK", flush=True)
     if args.verify:
         return
     if not args.exe.is_file():
@@ -211,19 +236,20 @@ def main():
     root = profile_root()
     if args.resume:
         profile = args.resume.resolve()
-        if profile.parent != root or not profile.name.startswith("036M-"):
-            parser.error("Expected a HorizonNX/036M-* test profile")
+        if profile.parent != root or not profile.name.startswith(PROFILE_PREFIX):
+            parser.error(f"Expected a HorizonNX/{PROFILE_PREFIX}* test profile")
         if json.loads((profile / "run.json").read_text())["nro"] != digest:
             parser.error("Select the original build with --nro")
         check(profile / "sdcard/horizon.nro", digest)
+        offline_config(profile)
         verify_profile(profile, MODS)
         ensure_client(profile / "sdcard")
     else:
         try:
-            profile = new_profile(root)
+            profile = new_profile(root, offline=True)
         except ValueError as exc:
             parser.error(str(exc))
-        stage(profile, nro, PACKAGES, args.resources)
+        stage(profile, nro, PACKAGES, args.resources, runtime=args.runtime)
     print("Ryujinx profile:", windows(profile), flush=True)
     previous = reports(profile)
     path = game_log(profile)
