@@ -4,12 +4,12 @@ import json
 import sys
 import unittest
 
-from nx_frame_fixtures import FrameFixture, TOOLS, bench, nx_profiles
+from nx_frame_fixtures import FrameFixture, TOOLS, bench, memory_evidence, nx_profiles
 
 sys.path.insert(0, str(TOOLS))
 try:
     import nx_frame_series as series
-    from nx_frame_clocks import calibration_choice
+    from nx_frame_report import build_report
     from nx_frame_run import inspect_run
 finally:
     sys.path.pop(0)
@@ -48,19 +48,21 @@ class SeriesFixture(FrameFixture):
         graphics = dict(render_distance=8, simulation_distance=6, lod_distance=0, lod_used=0,
                         far_detail="Full", resolution_scale=100, vsync="on", max_fps=60)
         write(self.root / "conditions.json", dict(world_sha256=world, clocks=self.clocks, graphics=graphics))
-        pilots, inspections = [], []
+        pilots = []
         for label in ("pilotF", "pilotD", "P"):
-            _, result, _ = self.launch(label)
+            _, result, observation = self.launch(label)
             template = self.root / label / "run/bench.json"
-            pilots.append(dict(template=str(template.relative_to(self.root)),
-                               result=str(result.relative_to(self.root))))
-            if label != "P":
-                inspections.append(inspect_run(result, template))
-        choice = calibration_choice(inspections)
-        self.assertTrue(choice["verified"], choice)
-        write(self.root / "calibration.json", choice)
-        write(self.root / "qualification.json", dict(schema=1, pilots=pilots, memory_verified=False,
-                                                      cpu_calibrated=True, capture_ready=True))
+            report = self.root / label / "report/summary.json"
+            report.parent.mkdir()
+            write(report, build_report(inspect_run(result, template)).summary)
+            pilots.append(dict(template=str(template.relative_to(self.root)), transfer=f"{label}/transfer",
+                               result=str(result.relative_to(self.root)), report=str(report.relative_to(self.root)),
+                               observation=str(observation.relative_to(self.root))))
+        self.pilots = write(self.root / "pilots.json", dict(
+            version=1, pilots=pilots, nro=str(self.nro.relative_to(self.root)), conditions="conditions.json"))
+        self.qualification = series.qualify(self.pilots, self.root / "ready")
+        self.assertTrue(self.qualification["capture_ready"])
+        self.assertTrue(self.qualification["cpu_calibrated"])
 
     def result(self, variant, smoke, evidence=True, mode="performance", epsilon=None):
         capture = f"dense_{variant}_{len(self.ids)+1:032x}"
@@ -77,6 +79,24 @@ class SeriesFixture(FrameFixture):
                 busy = dict(kind="busy", requested_us=1000, wall_us=1000, delta_ticks=19200, error=None)
                 sleep = dict(kind="sleep", requested_us=10000, wall_us=10000, delta_ticks=0, error=None)
                 record["calibration"].update(kind="pilot", epsilon_us=10, pairs=[busy]*32 + [sleep]*4)
+            # All four measured calls ran, three finished in the same microsecond.
+            path = result / "frames-v1.csv"
+            rows = path.read_text().splitlines()
+            rows[3] = rows[3].replace(",46000000,", ",45999900,")
+            rows[4:4] = ["span,main,10,,5,45999900,46000000,0,0,,,,,",
+                         "span,main,11,10,45,45999900,45999980,0,0,,,,,"]
+            footer = rows[-1].split(",")
+            for i in (4, 13):
+                footer[i] = str(int(footer[i]) + 2)
+            rows[-1] = ",".join(footer)
+            path.write_text("\n".join(rows) + "\n")
+            for phase in (5, 44, 45, 46, 47):
+                count = int(phase in (5, 45))
+                record["sources"].append(dict(phase=phase, rows=count, starts=1, zero_us=1-count,
+                                              clipped_start=0, mod_id=None, hook_id=None))
+            lane = record["lanes"]["main"]
+            lane.update(starts=lane["starts"]+5, rows=lane["rows"]+2, zero_us=5, output_peak=lane["rows"]+2)
+        record["memory_budget"] = memory_evidence(record, dict(unavailable="before_unavailable"))
         write(result / "logs/frame-host-v1.jsonl", record)
         with (result / "logs/latest.log").open("a") as stream:
             stream.write("Horizon: world settings: render distance 8, simulation distance 6, LOD Distance 0 "
@@ -101,12 +121,12 @@ class SeriesFixture(FrameFixture):
         return write(self.root / f"{kind}.json", dict(
             version=1, series_id=f"test-{kind}", kind=kind, nro=str(self.nro.relative_to(self.root)),
             left=side(left), right=side(right), order=[["L", "R"], ["R", "L"], ["L", "R"]],
-            conditions="conditions.json", calibration=None if kind == "atlas" else "calibration.json",
-            qualification="qualification.json"))
+            conditions="conditions.json", calibration=None if kind == "atlas" else "ready/calibration.json",
+            qualification="ready/qualification.json"))
 
-    def trial(self, kind, count=6):
+    def trial(self, kind, count=6, *, config=None):
         dest = self.root / "series" / kind
-        series.freeze(self.config(kind), dest)
+        series.freeze(config or self.config(kind), dest)
         for label in self.orders[kind][:count]:
             before, result, observation = self.launch(label)
             series.reserve(dest, before)
@@ -318,7 +338,7 @@ class FrameSeries(SeriesFixture, unittest.TestCase):
         dest = self.trial("atlas", 2)
         before, _, _ = self.launch("P")
         for path in (self.root / "P/run/bench.json", self.root / "P/run/manifest.json",
-                     dest / "plan.json", self.root / "qualification.json"):
+                     dest / "plan.json", self.root / "ready/qualification.json"):
             original = path.read_bytes()
             path.write_bytes(original+b" ")
             with self.subTest(path=path), self.assertRaises(ValueError):

@@ -13,7 +13,9 @@ import tempfile
 import atlas_bench as bench
 import atlas_farm
 import nx_frame_clocks as clocks
-from nx_frame_run import immutable, inspect_run, read_object, verified_template
+from nx_frame_evidence import HOST_LOG
+from nx_frame_report import build_report, publish_directory
+from nx_frame_run import Inspection, immutable, inspect_run, read_object, verified_template
 from nx_frame_smoke import digest, fingerprint, verify_build
 import nx_profiles as profiles
 
@@ -156,21 +158,137 @@ def result_hashes(result):
                 manifest_sha256=files.get("bench.json", {}).get("sha256"))
 
 
-def qualification_inputs(root, data):
-    require(type(data["schema"]) is int and data["schema"] == 1 and data["capture_ready"] is True,
-            "expected qualification schema 1 and capture_ready")
-    for key in ("cpu_calibrated", "memory_verified"):
-        require(type(data[key]) is bool, f"invalid {key}")
-    require(isinstance(data["pilots"], list) and data["pilots"], "missing pilot references")
-    pilots = []
-    for item in data["pilots"]:
-        result = local(root, item["result"])
-        template = local(root, item["template"])
-        hashes = result_hashes(result)
-        require(hashes["trace_sha256"] and hashes["manifest_sha256"], "missing pilot files")
-        pilots.append(dict(item, capture=result.name, template_sha256=digest(template), **hashes))
-    require(len({p["capture"] for p in pilots}) == len(pilots), "duplicate pilot capture")
-    return dict(data, pilots=pilots)
+PILOT_PATHS = ("template", "transfer", "result", "observation", "report")
+
+
+def immutable_b(meta):
+    data = json.loads(immutable(meta))
+    require(data["variant"] == "B", "expected variant B")
+    # verify_side has already checked the complete mode-specific policy.
+    del data["mode"]
+    data.pop("frame_detail", None)
+    return data
+
+
+def pilot_summary(root, paths, side, conditions, previous_ids):
+    result = local(root, paths["result"])
+    run = inspect_run(result, local(root, paths["template"]))
+    check = run.check
+    require(check["valid"] and check["complete"] and check["evidence_verified"] and check["input"] == "neutral",
+            f"invalid pilot {result.name}: {check['errors']}")
+    require(encode(run.template) == encode(side["meta"]), "changed pilot template")
+    report = local(root, paths["report"])
+    require(encode(read_object(report)) == encode(build_report(run).summary), "pilot report mismatch")
+    path = local(root, paths["observation"])
+    pending = reservation(root, dict(profile_sha256=side["profile_sha256"]), path.with_name("before.json"))
+    require(previous_ids <= ids(pending["before"]), "missing previous pilot IDs")
+    entry = {}
+    observation = observation_data(root, pending, path, result, entry, previous_ids)
+    reference = conditions["clocks"]
+    if side["name"] == "F" and observation.get("cache") == "cold":
+        reference = dict(reference, cache="cold")
+    verify_conditions(run, result, observation, reference, conditions["graphics"])
+
+    host = run.evidence
+    budget = check.get("memory_budget")
+    issues = []
+    if not budget:
+        issues.append("missing memory_budget")
+    elif not budget["reserve_ok"]:
+        issues.append("losses or reserve below 20%")
+    summary = dict(paths, role="pilot", mode=host["mode"], capture=result.name,
+                   template_sha256=side["hashes"]["bench.json"], profile_sha256=side["profile_sha256"],
+                   boot_sha256=fingerprint(side["boot"]), report_sha256=digest(report),
+                   before_sha256=pending["before_sha256"], observation_sha256=entry["observation_sha256"],
+                   evidence_sha256=observation["evidence_sha256"],
+                   host_sha256=digest(result / HOST_LOG), cache=observation["cache"],
+                   start_us=host["start_us"], end_us=host["end_us"], memory_budget=budget,
+                   cpu=host["cpu"], gpu=host["gpu"], gpu_coverage=host["gpu_coverage"],
+                   issues=issues, **result_hashes(result))
+    if side["name"] != "P":
+        # The reader reconciles rows and zero-duration calls with the lane totals.
+        phases = {5, 44, 45, 46, 47}
+        sources = [s for s in host["sources"] if s["phase"] in phases]
+        if {s["phase"] for s in sources} != phases:
+            issues.append("missing Idle source")
+        for span in run.trace.spans.values():
+            if span.phase not in phases:
+                continue
+            parent = run.trace.spans.get(span.parent_id)
+            if (span.phase == 5 and parent) or (span.phase != 5 and (not parent or parent.phase != 5)):
+                issues.append("invalid Idle boundaries")
+                break
+        if side["name"] == "F" and not check["coverage_ok"]:
+            issues.append("frames coverage below 95%")
+        summary.update(sources=sources, gpu_support=check["gpu_support"], snapshots=host["snapshots"],
+                       freq_hz=check["freq_hz"], epsilon_us=check["epsilon_us"],
+                       all_frames=check["all_frames"], long=check["long"])
+    return summary, Inspection(check, None), set(observation["after"])
+
+
+def qualification_inputs(root, cfg, conditions):
+    nro = local(root, cfg["nro"])
+    items = cfg["pilots"]
+    require(isinstance(items, list) and len(items) == 3, "expected B-frames, B-diagnostics, B-performance")
+    pilots, detailed = [], []
+    common = None
+    previous_ids = set()
+    for name, item in zip("FDP", items):
+        paths = {key: item[key] for key in PILOT_PATHS}
+        side, _ = verify_side(root, dict(name=name, template=paths["template"], transfer=paths["transfer"]),
+                              nro, None, conditions["world_sha256"])
+        data = immutable_b(side["meta"])
+        require(common is None or encode(common) == encode(data), "different pilot inputs")
+        common = data
+        pilot, sample, previous_ids = pilot_summary(root, paths, side, conditions, previous_ids)
+        pilots.append(pilot)
+        if name != "P":
+            detailed.append(sample)
+    choice = clocks.calibration_choice(detailed)
+    memory = [p["memory_budget"] for p in pilots]
+    return dict(schema=1, nro=relative(root, nro), nro_sha256=digest(nro),
+                boot_nro_sha256=common["sha256"]["horizon.nro"], revision=common["build"]["revision"],
+                immutable_b=common, conditions=cfg["conditions"], conditions_sha256=digest(local(root, cfg["conditions"])),
+                pilots=pilots, capture_ready=not any(p["issues"] for p in pilots),
+                memory_verified=all(m and m["heap_verified"] and m["reserve_ok"] for m in memory),
+                cpu_calibrated=choice["verified"], calibration_choice=choice)
+
+
+def qualify(config: Path, dest: Path) -> dict:
+    config, dest = config.absolute(), dest.absolute()
+    root = config.parent
+    require(".." not in config.parts, "unsafe config path")
+    relative(root, dest)
+    cfg = read_object(config)
+    require(type(cfg["version"]) is int and cfg["version"] == 1, "invalid version")
+    conditions = read_object(local(root, cfg["conditions"]))
+    validate_conditions(conditions)
+    qualification = qualification_inputs(root, cfg, conditions)
+    inputs = []
+    for p in qualification["pilots"]:
+        inputs.extend(local(root, p[k]) for k in ("result", "transfer"))
+        inputs.extend(local(root, p[k]).parent for k in ("template", "observation", "report"))
+    with publish_directory(dest, inputs=inputs) as stage:
+        stage.mkdir()
+        (stage / "qualification.json").write_bytes(encode(qualification))
+        (stage / "calibration.json").write_bytes(encode(qualification["calibration_choice"]))
+    return qualification
+
+
+def validate_conditions(conditions):
+    ref = conditions["clocks"]
+    graphics = conditions["graphics"]
+    require(isinstance(graphics, dict) and graphics.keys() == clocks.WORLD.groupindex.keys()
+            and graphics["vsync"] in ("on", "off") and graphics["far_detail"] in ("Full", "Reduced")
+            and all(type(value) is int and 0 <= value < 10**10 for key, value in graphics.items()
+                    if key not in ("vsync", "far_detail")), "invalid graphics")
+    require(all(clocks.label(ref[k]) for k in ("device", "console_mode", "cache", "source", "profile", "method"))
+            and ref["unit"] == "MHz" and all(isinstance(ref[k], list) and len(ref[k]) == 3
+                                              for k in ("mhz", "step_mhz", "rounding"))
+            and all(clocks.mhz(v) and ((method == "exact" and step is None)
+                                       or (method == "nearest" and clocks.mhz(step)))
+                    for v, method, step in zip(ref["mhz"], ref["rounding"], ref["step_mhz"])),
+            "invalid clocks reference")
 
 
 def make_plan(config):
@@ -188,29 +306,18 @@ def make_plan(config):
     require(cfg["order"] == ORDER and [cfg[k]["name"] for k in SIDES.values()] == list(PAIRS[kind]),
             "invalid order or sides")
     conditions = record(local(root, cfg["conditions"]))
-    ref = conditions["clocks"]
-    graphics = conditions["graphics"]
-    require(isinstance(graphics, dict) and graphics.keys() == clocks.WORLD.groupindex.keys()
-            and graphics["vsync"] in ("on", "off") and graphics["far_detail"] in ("Full", "Reduced")
-            and all(type(value) is int and 0 <= value < 10**10 for key, value in graphics.items()
-                    if key not in ("vsync", "far_detail")), "invalid graphics")
-    require(all(clocks.label(ref[k]) for k in ("device", "console_mode", "cache", "source", "profile", "method"))
-            and ref["unit"] == "MHz" and all(isinstance(ref[k], list) and len(ref[k]) == 3
-                                              for k in ("mhz", "step_mhz", "rounding"))
-            and all(clocks.mhz(v) and ((method == "exact" and step is None)
-                                       or (method == "nearest" and clocks.mhz(step)))
-                    for v, method, step in zip(ref["mhz"], ref["rounding"], ref["step_mhz"])),
-            "invalid clocks reference")
-    qualification = qualification_inputs(root, record(local(root, cfg["qualification"])))
-    if "memory_evidence" in qualification:
-        name = qualification["memory_evidence"]
-        files[name] = digest(local(root, name))
+    validate_conditions(conditions)
+    qualification = record(local(root, cfg["qualification"]))
+    require(qualification["capture_ready"] is True, "qualification requires capture_ready")
+    actual = qualification_inputs(root, dict(cfg, pilots=qualification["pilots"]), conditions)
+    require(encode(qualification) == encode(actual), "qualification mismatch")
     calibration = epsilon = None
     if kind == "atlas":
         require(cfg["calibration"] is None, "unexpected calibration")
     else:
         calibration = record(local(root, cfg["calibration"]))
         epsilon = calibration["epsilon_us"]
+        require(encode(calibration) == encode(qualification["calibration_choice"]), "qualification calibration mismatch")
         require(calibration["verified"] is True and qualification["cpu_calibrated"] is True
                 and type(epsilon) is int and 10 <= epsilon <= 25
                 and calibration["cpu"] in ("thread_ticks", "deprecated")
@@ -222,6 +329,8 @@ def make_plan(config):
     for key in SIDES.values():
         sides[key], hashes = verify_side(root, cfg[key], nro, epsilon, conditions["world_sha256"])
         common.append(hashes)
+    require(encode(immutable_b(sides["right"]["meta"])) == encode(qualification["immutable_b"]),
+            "qualification inputs differ from series")
     changed = compare_inputs(kind, sides["left"], sides["right"], common)
     return dict(cfg, **sides, config=config.name, root=str(root), files=files, differences=changed,
                 conditions=conditions, calibration=calibration, qualification=qualification)
@@ -344,9 +453,9 @@ def observation_data(root, pending, path, result, entry, used):
     entry.update(after=data["after"])
     previous, present = ids(pending["before"]), ids(data["after"])
     require(previous <= present and present - previous == {result.name}, "expected one matching new ID")
+    require(result.name not in used, "repeated or pilot capture")
     require(result.name == data["capture"], "capture mismatch")
     require(data["profile_sha256"] == pending["profile_sha256"], "observation profile_sha256 mismatch")
-    require(result.name not in used, "repeated or pilot capture")
     source = local(path.parent, data["evidence"])
     require(digest(source) == data["evidence_sha256"], "observation evidence_sha256 mismatch")
     return data
@@ -360,6 +469,14 @@ def remember_result(root, series, result, entry):
     with profiles.directory(result):
         entry.update(result=name)
     entry.update(result_hashes(result))
+
+
+def verify_conditions(run, result, observation, reference, graphics):
+    readings = clocks.clock_check(reference, observation, run)
+    require(readings["verified"], f"clock errors: {readings['errors']}")
+    settings = clocks.world_settings(bench.read_log(result / "logs/latest.log"))
+    require(settings["verified"] and encode(settings["settings"]) == encode(graphics),
+            "graphics mismatch")
 
 
 def binding(series, plan, pending, result, path, used):
@@ -380,11 +497,7 @@ def binding(series, plan, pending, result, path, used):
                     "calibration mismatch")
         entry.update(stage="conditions")
         conditions = plan["conditions"]
-        readings = clocks.clock_check(conditions["clocks"], observation, run)
-        require(readings["verified"], f"clock errors: {readings['errors']}")
-        settings = clocks.world_settings(bench.read_log(result / "logs/latest.log"))
-        require(settings["verified"] and encode(settings["settings"]) == encode(conditions["graphics"]),
-                "graphics mismatch")
+        verify_conditions(run, result, observation, conditions["clocks"], conditions["graphics"])
         entry.update(status="accepted", stage="verified", capture=result.name)
     except INVALID as exc:
         entry.update(reason=str(exc))
@@ -527,9 +640,10 @@ def bind(series: Path, result: Path, observation: Path) -> dict:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    freeze_cmd = commands.add_parser("freeze")
-    freeze_cmd.add_argument("config", type=Path, metavar="CONFIG")
-    freeze_cmd.add_argument("--out", dest="dest", type=Path, metavar="DIR", required=True)
+    for name in ("qualify", "freeze"):
+        cmd = commands.add_parser(name)
+        cmd.add_argument("config", type=Path, metavar="CONFIG")
+        cmd.add_argument("--out", dest="dest", type=Path, metavar="DIR", required=True)
     for name in ("reserve", "bind", "reject", "status"):
         cmd = commands.add_parser(name)
         cmd.add_argument("series", type=Path, metavar="DIR")
@@ -544,9 +658,11 @@ def main(argv=None):
     args = vars(parser.parse_args(argv))
     action = args.pop("action")
     try:
-        fn = dict(freeze=freeze, reserve=reserve, bind=bind, reject=reject, status=status)[action]
+        fn = dict(qualify=qualify, freeze=freeze, reserve=reserve, bind=bind, reject=reject, status=status)[action]
         response = fn(**args)
         print(encode(response).decode())
+        if action == "qualify":
+            return int(not response["capture_ready"])
         return int(action == "bind" and response["status"] != "accepted")
     except INVALID as exc:
         print(json.dumps(dict(error=str(exc))))

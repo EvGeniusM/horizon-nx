@@ -1,6 +1,7 @@
 """Effects come from predeclared pairs and fresh evidence, never report files."""
 
 from contextlib import redirect_stderr
+import csv
 import io
 import json
 import sys
@@ -237,3 +238,165 @@ class Comparison(SeriesFixture, unittest.TestCase):
         self.assertIsNone(a["summary"])
         self.assertIn("capture", str(a["errors"]))
         self.assertIn("trace", str(a["errors"]))
+
+    def test_trial_from_frozen_inputs_to_index(self):
+        folder = self.trial("atlas")
+        self.assertTrue(compare.compare_series(folder)["valid"])
+        path = self.root / "ready/qualification.json"
+        original = path.read_bytes()
+        write(path, dict(self.qualification, nro_sha256="b"*64))
+        with self.assertRaisesRegex(ValueError, "qualification"):
+            series.freeze(self.config("atlas"), self.root / "foreign")
+        path.write_bytes(original)
+        output = self.root / "index"
+        self.assertEqual(compare.main([str(folder), "--out", str(output)]), 0)
+        self.assertTrue((output / "index.html").is_file())
+        item = series.read_object(output / "comparison.json")["series"][0]
+        self.assertFalse(item["qualification"]["memory_verified"])
+        with (output / "pairs.csv").open() as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual(len(rows), 3)
+        for row, pair in zip(rows, item["pairs"]):
+            self.assertEqual(int(row["delta_us"]), pair["delta_us"])
+            for side in ("left", "right"):
+                self.assertEqual(row[side + "_capture"], pair[side]["capture"])
+                self.assertEqual(int(row[side + "_p95_us"]), 20_000)
+        pilot = self.qualification["pilots"][2]
+        self.assertEqual(pilot["role"], "pilot")
+        frames = self.trial("frames", 0)
+        before, _, _ = self.launch("P")
+        write(before, dict(series.read_object(before), ids=self.ids[:2]))
+        series.reserve(frames, before)
+        entry = series.bind(frames, self.root / pilot["result"], self.root / pilot["observation"])
+        self.assertEqual(entry["status"], "rejected")
+        self.assertIn("pilot", entry["reason"])
+        (self.root / pilot["result"] / "frames-v1.csv").write_text("changed")
+        self.assertIn("changed pilot", compare.compare_series(folder)["errors"])
+
+    def test_legacy_pilot_readable_but_not_qualified(self):
+        pilot = self.qualification["pilots"][0]
+        result = self.root / pilot["result"]
+        path = result / "logs/frame-host-v1.jsonl"
+        record = series.read_object(path)
+        del record["memory_budget"]
+        write(path, record)
+        run = series.inspect_run(result, self.root / pilot["template"])
+        self.assertTrue(run.check["valid"], run.check)
+        write(self.root / pilot["report"], compare.build_report(run).summary)
+        q = series.qualify(self.pilots, self.root / "legacy")
+        self.assertFalse(q["capture_ready"])
+        self.assertFalse(q["memory_verified"])
+        write(self.root / "ready/qualification.json", q)
+        with self.assertRaisesRegex(ValueError, "capture_ready"):
+            series.freeze(self.config("atlas"), self.root / "bad")
+
+    def refresh_pilot(self, pilot, record):
+        result = self.root / pilot["result"]
+        write(result / "logs/frame-host-v1.jsonl", record)
+        run = series.inspect_run(result, self.root / pilot["template"])
+        self.assertTrue(run.check["valid"], run.check)
+        write(self.root / pilot["report"], compare.build_report(run).summary)
+
+    def test_pilot_calibration_independent_of_capture(self):
+        pilot = self.qualification["pilots"][0]
+        observation = self.root / pilot["observation"]
+        write(observation, dict(series.read_object(observation), cache="cold"))
+        record = series.read_object(self.root / pilot["result"] / "logs/frame-host-v1.jsonl")
+        record["calibration"]["pairs"][-1]["delta_ticks"] = 192_000
+        self.refresh_pilot(pilot, record)
+        q = series.qualify(self.pilots, self.root / "cold")
+        self.assertTrue(q["capture_ready"])
+        self.assertFalse(q["cpu_calibrated"])
+        self.assertEqual(q["pilots"][0]["cache"], "cold")
+        write(self.root / "ready/qualification.json", q)
+        self.assertTrue(compare.compare_series(self.trial("atlas"))["valid"])
+        with self.assertRaisesRegex(ValueError, "calibration"):
+            series.freeze(self.config("frames"), self.root / "bad")
+
+    def test_pilot_buffer_reserve(self):
+        for pilot in self.qualification["pilots"][::-1]:
+            record = series.read_object(self.root / pilot["result"] / "logs/frame-host-v1.jsonl")
+            record["memory_budget"]["heap"] = dict(
+                source="newlib.__malloc_max_sbrked_mem", scope="process_start_to_host_sources",
+                before_peak_bytes=1000, arena_peak_bytes=2000, heap_limit_bytes=5000)
+            self.refresh_pilot(pilot, record)
+        q = series.qualify(self.pilots, self.root / "verified")
+        self.assertTrue(q["memory_verified"])
+        record["lanes"]["main"]["stack_peak"] = 52
+        self.refresh_pilot(pilot, record)
+        q = series.qualify(self.pilots, self.root / "full")
+        self.assertFalse(q["capture_ready"])
+        self.assertFalse(q["memory_verified"])
+
+    def test_pilot_coverage_and_idle(self):
+        pilot = self.qualification["pilots"][0]
+        record = series.read_object(self.root / pilot["result"] / "logs/frame-host-v1.jsonl")
+        trace = self.root / pilot["result"] / "frames-v1.csv"
+        original = trace.read_text()
+        trace.write_text(original.replace("36,16000000,45999900", "36,16000000,44000000"))
+        self.refresh_pilot(pilot, record)
+        self.assertFalse(series.qualify(self.pilots, self.root / "gap")["capture_ready"])
+        trace.write_text(original)
+        record["sources"] = [s for s in record["sources"] if s["phase"] != 44]
+        record["lanes"]["main"]["starts"] -= 1
+        record["lanes"]["main"]["zero_us"] -= 1
+        self.refresh_pilot(pilot, record)
+        self.assertFalse(series.qualify(self.pilots, self.root / "idle")["capture_ready"])
+
+    def test_pilot_report_rechecked_after_freeze(self):
+        folder = self.trial("atlas")
+        pilot = self.qualification["pilots"][1]
+        path = self.root / pilot["report"]
+        with self.assertRaises((ValueError, OSError)):
+            series.qualify(self.pilots, path.parent / "new")
+        self.assertFalse((path.parent / "new").exists())
+        write(path, dict(series.read_object(path), frames=2))
+        item = compare.compare_series(folder)
+        self.assertFalse(item["valid"])
+        self.assertIn("pilot report mismatch", item["errors"])
+        self.assertIsNone(item["summary"])
+
+    def test_pilot_requires_one_new_id_in_sequence(self):
+        pilot = self.qualification["pilots"][1]
+        path = self.root / pilot["observation"]
+        before = path.with_name("before.json")
+        initial = series.read_object(before)
+        observed = series.read_object(path)
+        for label, change, after in (
+            ("old", dict(ids=observed["after"]), observed["after"]),
+            ("ambiguous", {}, [*observed["after"], "another"]),
+            ("lost", dict(ids=[]), [pilot["capture"]]),
+            ("profile", dict(profile_sha256="b"*64), observed["after"]),
+        ):
+            write(before, initial | change)
+            write(path, dict(observed, after=after))
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                series.qualify(self.pilots, self.root / label)
+        write(before, initial)
+        write(path, observed)
+        self.assertEqual(pilot["before_sha256"], series.digest(before))
+        before.write_bytes(before.read_bytes() + b" ")
+        with self.assertRaisesRegex(ValueError, "qualification mismatch"):
+            series.freeze(self.config("atlas"), self.root / "bad")
+
+    def test_comparison_requires_shared_pilot_evidence(self):
+        atlas = self.trial("atlas")
+        pilot = self.qualification["pilots"][2]
+        source = self.root / pilot["observation"]
+        alt = self.root / "other"
+        alt.mkdir()
+        (alt / "before.json").write_bytes(source.with_name("before.json").read_bytes())
+        (alt / "sample.txt").write_text("another observation")
+        write(alt / "observation.json", dict(series.read_object(source),
+                                             evidence_sha256=series.digest(alt / "sample.txt")))
+        cfg = series.read_object(self.pilots)
+        cfg["pilots"][2]["observation"] = "other/observation.json"
+        series.qualify(write(self.pilots, cfg), self.root / "other-ready")
+        config = self.config("frames")
+        write(config, dict(series.read_object(config), qualification="other-ready/qualification.json"))
+        frames = self.trial("frames", config=config)
+        self.assertTrue(compare.compare_series(frames)["valid"])
+        self.assertTrue(compare.compare_series(atlas)["valid"])
+        for item in compare.compare_all([atlas, frames])["series"]:
+            self.assertIn("different qualification", item["errors"])
+            self.assertFalse(item["valid"])

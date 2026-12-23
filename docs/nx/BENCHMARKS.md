@@ -86,7 +86,7 @@ import tempfile
 trial, run, variant, mode, world, runtime, *inputs = sys.argv[1:]
 base = Path(os.environ["HORIZON_BENCH_ROOT"])
 parent = base / trial
-if parent.resolve(strict=True) != parent or parent.parent != base or not parent.name.startswith("frame-3-"):
+if parent.resolve(strict=True) != parent or parent.parent != base or not parent.name.startswith(("frame-3-", "frame-4-")):
     raise ValueError("Invalid trial directory")
 with tempfile.TemporaryDirectory(dir=parent, prefix="stage-") as tmp:
     template = Path(tmp).relative_to(base) / "Horizon-036M-Atlas-Bench"
@@ -218,6 +218,307 @@ done
 В `cold/close.json` или `repeat/close.json` сохраняются обе строки и результат запроса.
 В копии отключено подтверждение выхода. Для приёмки по-прежнему нужен нулевой код выхода
 эмулятора и успешная проверка данных. При ошибке или таймауте (660 с) автоматического повтора нет.
+
+## Отчёт о кадре и серии на Lite
+
+Используй одну проверенную M и отдельное дерево на ПК. Вся серия хранится локально. Входы,
+шаблоны и копии результатов сохраняй до конца проверки. Команды рассчитаны на Bash в Ubuntu
+из корня проекта с переменными из [подготовки](#подготовка-и-запуск-a-и-b).
+Для нового опыта **замени** создание `trial` в примере выше следующим блоком. Затем
+выполни цикл Ryujinx и [общую проверку](DEVELOPMENT.md#проверки) этой ревизии.
+В обоих циклах укажи `$trial/smoke/$pair` вместо `$trial/$pair` для `run` и `root`.
+Временную подготовку оставь в корне опыта. При продолжении восстанови имя каталога и
+сверь сохранённые результаты. Запускай только недостающие пары.
+
+```bash
+work=$(mktemp -d "$HORIZON_BENCH_ROOT/frame-4-XXXXXXXX")
+trial=$(basename "$work")
+printf '%s\n' "$work"
+mkdir "$work"/{build,smoke,lite,data,reports,observations,series}
+cp "$NRO" "$NRO.release.json" "$(dirname "$NRO")"/{build.json,SHA256SUMS} "$work/build/"
+NRO="$work/build/horizon-0.3.6M.nro"
+```
+
+### Один результат
+
+Нужны исходный `run/bench.json` на ПК и одна неизменённая копия `results/<ID>` под тем же
+именем. Для примера возьми первый пилот из следующего раздела. Задай `id` по новому каталогу.
+Все пути к результатам и отчётам ниже абсолютные. Каталог назначения должен быть новым,
+вне входов, с уже существующим родителем, без ссылок и `..`.
+
+```bash
+result="$work/data/${id:?}"
+template="$work/lite/pilotF/run/bench.json"
+./horizon bench frames-check "$result" --template "$template"
+./horizon bench frames-report "$result" --template "$template" --out "$work/reports/$id"
+```
+
+При отказе `frames-check` запусти вторую команду отдельно для диагноза. Успех даёт код 0,
+невалидный прогон — 1. У `frames-report` код 2 означает ошибку аргументов, входного пути,
+шаблона или публикации. Для отдельной справки можно добавить `--clocks 1020 461 1331 --clock-source meter`.
+Эти числа останутся неподтверждёнными. Для квалификации создавай отчёт без этих аргументов.
+
+Открой `index.html` локально. Сначала сверь ID, режим и качество данных. Выбери пик на шкале,
+соседние интервалы и связанные события. Для длинного интервала сравни собственное время
+операций, остаток обёрток и пробелы. В `Idle` различаются обработка системных сообщений,
+сброс логов, вход в мир и серверные пакеты. Пропущенный источник CPU или GPU оставляет
+значение неизвестным. Длительность `ServerWait` уже входит в снимок. В `summary.json`
+сохранены метрики и статусы, в `frames.csv` — интервалы. При неполной трассе проверь
+первую ошибку и доступные строки. При обрыве до CSV диагноз возможен без FPS и кадров.
+
+### Профили и перенос
+
+Подготовь три незачётных B в порядке `pilotF` (frames), `pilotD` (diagnostics), `P`
+(performance). Для каждого задай имя и режим. Полный запуск проходит без `--smoke`.
+Служебный P остаётся пилотом даже при `eligible=true`. В зачёт идут только новые ID.
+
+```bash
+prepare_lite() {
+    local name=$1 variant=$2 mode=$3 base="$trial/lite/$1" folder=Horizon-036M-Atlas-Bench
+    local run="$base/run" template="$base/stage/$folder" transfer="$base/transfer/$folder"
+    local -a inputs=("$NRO") detail=()
+    if [ "$variant" = B ]; then inputs+=("$MEMBER"); fi
+    if [ "$#" = 4 ]; then detail=(--cpu-epsilon-us "$4"); fi
+    ./horizon bench stage "$template" "${inputs[@]}" "$WORLD" --runtime "$RUNTIME" \
+      --variant "$variant" --farm dense --scenario farm-idle-v1 --mode "$mode" "${detail[@]}"
+    ./horizon bench new "$template" "$run"
+    ./horizon bench verify "$run/manifest.json" "$run/$folder"
+    ./horizon bench reusable "$run" "$transfer"
+    sha256sum "$HORIZON_BENCH_ROOT/$transfer"/{args.txt,client.txt,env.txt,horizon.nro,profile.hzb}
+}
+prepare_lite pilotF B frames
+prepare_lite pilotD B diagnostics
+prepare_lite P B performance
+```
+
+Перед переносом сверь каждый профиль на ПК. Пример для `pilotF` использует собранный
+локальный `bench-reset` из `./horizon check`. На свежей временной копии дважды восстанови чистую игру.
+Сверь два разных ID, содержимое `bench.json` с эталоном с учётом замены ID и неизменность
+мира, профиля, настроек и NRO.
+
+```bash
+name=pilotF
+folder=Horizon-036M-Atlas-Bench
+scratch=$(mktemp -d "$work/check-XXXXXXXX")
+boot="$scratch/$folder"
+cp -r "$work/lite/$name/transfer/$folder" "$boot"
+./horizon bench seed "$trial/lite/$name/run" "${boot#"$HORIZON_BENCH_ROOT"/}/world.hzb"
+sha256sum "$boot"/{args.txt,client.txt,env.txt,horizon.nro,profile.hzb,world.hzb} > "$scratch/inputs.sha256"
+helper="$HOME/build-cache/horizon/bench-reset/debug/bench-reset"
+first=$("$helper" --launch "$boot")
+second=$("$helper" --launch "$boot")
+test "$first" != "$second"
+sha256sum --check "$scratch/inputs.sha256"
+```
+
+На SD работай только по сигналу владельца по [правилам переноса](#консоль-и-данные).
+Проверь каталог `/switch/Horizon-036M-Atlas-Bench/`, хеши и сохранность новых результатов.
+В этом каталоге заранее разрешена замена только проверенного `profile.hzb`. Для замены
+`horizon.nro` и любой другой записи или удаления получи отдельное согласие на путь и действие.
+Сохрани проверенный общий мир. При нескольких заменах записывай NRO последним. Перечитай
+изменённые файлы и сверь SHA-256. После сбоя заново открой DBI и проверь состояние.
+Для каждой попытки запиши назначение и исходный список ID. Пользователь открывает иконку
+один раз и оставляет управление в покое. После его сигнала забери только новый результат
+и недостающие общие журналы. Проверь копию до следующего старта.
+
+### Условия и допуск пилотов
+
+Перед первой попыткой зафиксируй в `$work/conditions.json` мир, графику и способ наблюдения
+частот на всём окне. Далее приведены **синтетические** данные для примера формата. Подставляй
+свои проверенные значения, ID и SHA-256. Указывай наблюдаемые CPU, GPU и RAM по порядку,
+десятичными строками в МГц. Для точного показания нужен `exact` с шагом `null`, для округления
+до ближайшего деления — `nearest` с известным шагом. Допуск равен половине шага, максимум
+1 МГц. Настройка профиля сама по себе частоты не подтверждает.
+
+```json
+{
+  "world_sha256":"1e7c6abdd3704f8bcdb60ca8c7ea52a437832880e2b3a8f13c0f467da63f490c",
+  "graphics":{"render_distance":8,"simulation_distance":6,"lod_distance":0,"lod_used":0,
+              "far_detail":"Full","resolution_scale":100,"vsync":"on","max_fps":60},
+  "clocks":{"device":"synthetic","console_mode":"handheld","cache":"warm","source":"synthetic",
+            "profile":"high","method":"fixture","unit":"MHz","mhz":["1020","460.8","1331"],
+            "step_mhz":[null,"1",null],"rounding":["exact","nearest","exact"]}
+}
+```
+
+Дай каждой попытке собственный каталог `$work/observations/<attempt>`. Сохрани до запуска
+`before.json` со всеми имеющимися ID и SHA-256 проверенного на SD файла `profile.hzb`.
+Здесь перед запуском ещё нет результатов.
+
+```json
+{"ids":[],"profile_sha256":"a48729cf4d92420fe466933a7d96659d5b6f802ce433ffe188724859cb03ece9"}
+```
+
+Для каждого пилота и зачётного запуска сохраняй `before.json` рядом с `observation.json`.
+Проверь, что старые ID сохранились и появился ровно один новый. Между пилотами результаты
+должны оставаться на месте. После запуска добавь исходную запись показаний. Укажи её
+относительный путь, SHA-256, полный список ID после запуска и точные границы окна из
+трассы в микросекундах. Сопоставь наблюдение со всем окном. Первый пилот F может быть
+холодным, тогда запиши `"cache":"cold"`. При неизвестных показаниях, колебаниях или
+троттлинге останови приёмку и сохрани причину.
+
+```json
+{
+  "device":"synthetic","console_mode":"handheld","cache":"warm","source":"synthetic",
+  "profile":"high","method":"fixture","stable":true,"throttled":false,"mhz":["1020","461","1331"],
+  "start_us":16000000,"end_us":46000000,"capture":"dense_B_734f85ea0c4d47a48b4bac234864d954",
+  "profile_sha256":"a48729cf4d92420fe466933a7d96659d5b6f802ce433ffe188724859cb03ece9",
+  "after":["dense_B_734f85ea0c4d47a48b4bac234864d954"],"evidence":"sample.txt",
+  "evidence_sha256":"714c44fa3e6aab6e9c2c9aaf59af8f56effe724d40c74059bf490f67a770400f"
+}
+```
+
+Для каждого пилота создай [отдельный отчёт](#один-результат) со своим шаблоном.
+В `$work/pilots.json` укажи пути от `$work`. Здесь имена каталогов попыток совпадают с
+именами пилотов. В `transfer` указывай родителя `Horizon-036M-Atlas-Bench`.
+
+```json
+{"version":1,"nro":"build/horizon-0.3.6M.nro","conditions":"conditions.json","pilots":[
+  {"template":"lite/pilotF/run/bench.json","transfer":"lite/pilotF/transfer",
+   "result":"data/dense_B_734f85ea0c4d47a48b4bac234864d954","observation":"observations/pilotF/observation.json",
+   "report":"reports/dense_B_734f85ea0c4d47a48b4bac234864d954/summary.json"},
+  {"template":"lite/pilotD/run/bench.json","transfer":"lite/pilotD/transfer",
+   "result":"data/dense_B_aa38964d1a23453ab5dec4688f432aa1","observation":"observations/pilotD/observation.json",
+   "report":"reports/dense_B_aa38964d1a23453ab5dec4688f432aa1/summary.json"},
+  {"template":"lite/P/run/bench.json","transfer":"lite/P/transfer",
+   "result":"data/dense_B_48f5e4bad7374381920914544d79a891","observation":"observations/P/observation.json",
+   "report":"reports/dense_B_48f5e4bad7374381920914544d79a891/summary.json"}
+]}
+```
+
+```bash
+./horizon bench frames-series qualify "$work/pilots.json" --out "$work/qualified"
+```
+
+Код 1 означает ошибку входа или отказ в допуске. Если каталог создан, изучи `pilots[].issues`.
+Проверь три независимых результата в `qualified/qualification.json`. Для продолжения
+нужен `capture_ready`. Проверь нулевые потери, запас ≥20% на каждой активной дорожке,
+стеке и очереди перехода. Служебные записи должны быть заполнены полностью, 5/5 для P и F,
+7/7 для D. У F проверь покрытие ≥95% в целом и на длинных кадрах. У D проверь два снимка
+в первых подходящих `Control` после 10 и 20 секунд, длительность и связь с интервалами.
+При пробеле разбери соседние кадры до серии.
+
+- `memory_verified` требует подтверждённого максимума арены во всех трёх режимах. Счётчик
+  newlib охватывает время от старта процесса до выгрузки таблиц источников, включая кэши.
+  Бюджет записи и выгрузки проверяется отдельно. Эти величины не складывай.
+- `cpu_calibrated` требует согласованных подробных пилотов. Для пригодных проб
+  `epsilon_us` равен большему из 10 и максимального превышения в занятых пробах в мкс.
+  Превышение свыше 25 мкс исключает калибровку. Возьми допуск из `qualified/calibration.json`
+  до серии и оставь неизменным. При отсутствии калибровки остаётся независимое сравнение
+  A и P в `performance`, если остальные условия подтверждены.
+
+```bash
+prepare_lite A A performance
+epsilon=$(python3 -B -c 'import json,sys
+d=json.load(open(sys.argv[1]))
+print(d["epsilon_us"] if d["verified"] else "")' "$work/qualified/calibration.json")
+kinds=(atlas)
+if [ -n "$epsilon" ]; then
+    prepare_lite F B frames "$epsilon"
+    prepare_lite D B diagnostics "$epsilon"
+    kinds=(frames memory atlas)
+fi
+```
+
+Проверь новые профили тем же способом. Для P используй эталон пилота. Все три пилотных
+ID исключаются из зачёта.
+
+### Три серии по три пары
+
+При `cpu_calibrated=false` пропусти F и D. Готовь, замораживай и сравнивай только
+`atlas`. При продолжении в новой оболочке восстанови `kinds=(atlas)` или, для полной
+серии с подтверждённой калибровкой, `kinds=(frames memory atlas)`.
+
+Сохрани в `$work` конфигурации для выбранных серий. Меняй `kind`, уникальный `series_id`, стороны с их
+путями и для `atlas` задай `"calibration":null`. Пример `frames.json` использует общие
+условия и результаты квалификации.
+
+```json
+{
+  "version":1,"kind":"frames","series_id":"lite-frames-1","nro":"build/horizon-0.3.6M.nro",
+  "left":{"name":"P","template":"lite/P/run/bench.json","transfer":"lite/P/transfer"},
+  "right":{"name":"F","template":"lite/F/run/bench.json","transfer":"lite/F/transfer"},
+  "order":[["L","R"],["R","L"],["L","R"]],
+  "conditions":"conditions.json","calibration":"qualified/calibration.json",
+  "qualification":"qualified/qualification.json"
+}
+```
+
+| Файл и `kind` | L | R | Порядок | Разность p95 |
+|---|---|---|---|---|
+| `frames.json`, `frames` | P | F | PF FP PF | цена записи F − P |
+| `memory.json`, `memory` | F | D | FD DF FD | цена снимков D − F |
+| `atlas.json`, `atlas` | A | P | AP PA AP | добавка Atlas P − A |
+
+Заморозь планы до первого зачётного запуска. Запиши SHA-256 каждого плана отдельно. Оставь исходные
+файлы на месте. Каждый старт получает новый ID, даже при двух одинаковых профилях подряд.
+
+```bash
+for kind in "${kinds[@]}"; do
+    ./horizon bench frames-series freeze "$work/$kind.json" --out "$work/series/$kind"
+    sha256sum "$work/series/$kind/plan.json"
+done
+```
+
+Для одной позиции посмотри `next`, сверь номер попытки, имя и хеш профиля с SD.
+В отдельном каталоге сохрани `before.json` как выше и зарезервируй позицию до запуска.
+
+```bash
+series="$work/series/${kinds[0]}"
+./horizon bench frames-series status "$series"
+attempt="$work/observations/${kinds[0]}-1-1"
+./horizon bench frames-series reserve "$series" --before "$attempt/before.json"
+```
+
+После сигнала владельца проверь ровно один новый ID, скопируй результат, запиши наблюдение
+и обнови `id`. Проверь одиночный отчёт с шаблоном назначенного профиля. Затем выполни
+
+```bash
+./horizon bench frames-series bind "$series" "$work/data/${id:?}" --observation "$attempt/observation.json"
+./horizon bench frames-series status "$series"
+```
+
+При восстановлении сначала вызови `status` и проверь SHA-256 плана. При открытой позиции
+закончи проверку этой попытки. Если результата нет, сохрани список после запуска в
+`after.json` вида `{"ids":[]}` с фактическими ID и закрой попытку явно.
+
+```bash
+./horizon bench frames-series reject "$series" --reason no_result --after "$attempt/after.json"
+./horizon bench frames-series status "$series"
+```
+
+Для нескольких новых ID используй `ambiguous_ids`, при прерывании — `interrupted`.
+У отказа `bind` код 1. Проверь журнал через `status` перед повтором. Если попытка уже
+закрыта с отказом, оставь её и причину в журнале. После отказа второго старта первый
+становится `superseded`. В обоих случаях повтори пару с начала по `next`, с новым номером
+попытки, новыми каталогами и запусками. При повреждении входа останови серию.
+Не редактируй журнал, не заменяй ранее принятый результат и не переноси запуск в другую пару.
+
+### Сводка и решение
+
+После каждого блока можно передать только готовые серии и указать новый выходной каталог.
+Для отдельного A/B используй `./horizon bench frames-compare "$work/series/atlas" --out "$work/atlas-only"`.
+Для полного итога все серии должны опираться на одну тройку пилотов. Собери их вместе.
+
+```bash
+./horizon bench frames-compare "$work/series/frames" "$work/series/memory" \
+    "$work/series/atlas" --out "$work/final"
+```
+
+Открой `final/index.html`. Из пары перейди к обоим отчётам в `runs/<ID>/`. Переноси каталог
+целиком. Сверь `pairs.csv` и `comparison.json`. Код 0 подтверждает переданные серии,
+для всего комплекта дополнительно нужен `delivery_complete=true`. Код 1 означает
+отказ, неполную серию или ошибку чтения и публикации, код 2 — неверные аргументы.
+При неполной сводке смотри `missing`, ошибки и ссылки на доступные попытки.
+При повторном чтении после восстановления выбери новый каталог.
+
+Для каждой пары вычисляй p95 справа минус p95 слева и падение FPS
+`100 × (1 − FPS справа / FPS слева)`, независимо от порядка запуска. Оставь три
+разности, медиану и размах. Кадры разных запусков не объединяй. Бюджет записи принят,
+если медиана добавки p95 ≤1 мс и медиана падения FPS ≤3%. Снимки оцени отдельно.
+Для Atlas воспроизводимый сдвиг требует одного знака и модуля ≥3 мс во всех трёх парах.
+Размах больше модуля медианы означает нестабильную величину эффекта. Указывай условия
+и ограничения измерения. Причину отдельного пика проверяй новым опытом.
 
 ## Atlas · маршрут фермы v2
 

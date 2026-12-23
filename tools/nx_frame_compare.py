@@ -4,7 +4,6 @@ import argparse
 import csv
 from fractions import Fraction
 from itertools import combinations
-import json
 from pathlib import Path
 import re
 from statistics import median
@@ -13,7 +12,7 @@ import sys
 import nx_frame_html
 import nx_frame_series as journal
 from nx_frame_report import build_report, publish_directory, write_bundle
-from nx_frame_run import immutable, inspect_run, read_object
+from nx_frame_run import inspect_run, read_object
 
 
 def loss(pair):
@@ -48,6 +47,8 @@ def public_error(exc):
     if re.fullmatch(r"(?:position [1-6]: changed [a-z0-9_]+|invalid reservation at position [1-6]|"
                     r"journal checksum mismatch at [0-9]+|plan.json SHA-256 mismatch|"
                     r"changed [APFD]/(?:bench|manifest|route)\.json|changed transfer: [APFD]|"
+                    r"pilot report mismatch|qualification mismatch|qualification calibration mismatch|"
+                    r"qualification inputs differ from series|different pilot inputs|"
                     r"invalid accepted launch|repeated or pilot capture|invalid order or sides)", text):
         return text
     if text.startswith("changed pilot:"):
@@ -159,10 +160,11 @@ def collect(item, plan, slots, runs):
 def shared(plan):
     # Compare the same B inputs even for non-adjacent series (atlas vs memory).
     side = plan["right" if plan["kind"] == "atlas" else "left"]
-    meta = json.loads(immutable(side["meta"]))
-    del meta["mode"]
-    meta.pop("frame_detail", None)
-    return dict(nro=plan["files"][str(Path(plan["nro"]))], conditions=plan["conditions"], B=meta)
+    meta = journal.immutable_b(side["meta"])
+    fields = ("capture", "inventory_sha256", "observation_sha256", "before_sha256")
+    pilots = {p["mode"]: {key: p[key] for key in fields} for p in plan["qualification"]["pilots"]}
+    return dict(nro=plan["files"][str(Path(plan["nro"]))], conditions=plan["conditions"], B=meta,
+                qualification=pilots)
 
 
 def compare_all(paths, runs=None):
