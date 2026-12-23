@@ -47,6 +47,15 @@ class NxTools(unittest.TestCase):
         self.assertIn("--out", help_text.stdout)
         self.assertEqual(self.cli("bench", "frames-report").returncode, 2)
 
+    def test_frame_series_routes_each_local_operation(self):
+        for command, option in (("freeze", "--out"), ("reserve", "--before"),
+                                ("bind", "--observation"), ("reject", "--after"), ("status", "DIR")):
+            with self.subTest(command=command):
+                help_text = self.cli("bench", "frames-series", command, "--help")
+                self.assertEqual(help_text.returncode, 0, help_text.stderr)
+                self.assertIn(option, help_text.stdout)
+        self.assertEqual(self.cli("bench", "frames-series", "reserve", "missing").returncode, 2)
+
     def test_missing_checkout_never_uses_parent_repository(self):
         result = self.cli("status", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)

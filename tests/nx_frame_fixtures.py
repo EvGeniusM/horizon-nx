@@ -29,8 +29,12 @@ class FrameFixture(ControlFixture):
                     scenario="farm-idle-v1", mode=mode, cpu_epsilon_us=epsilon)
         nx_profiles.new(source, run)
         template = run / "bench.json"
+        return self.capture_files(folder, template, f"dense_{variant}_" + "b" * 32)
+
+    @staticmethod
+    def capture_files(folder, template, capture):
         meta = json.loads(template.read_bytes())
-        capture = meta["capture"] = f"dense_{variant}_" + "b" * 32
+        meta["capture"] = capture
         result = folder / capture
         (result / "logs").mkdir(parents=True)
         route, manifest = result / "route.json", result / "bench.json"

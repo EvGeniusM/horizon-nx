@@ -127,6 +127,18 @@ def emit(run, folder, digit, fault=None):
 
 
 class FrameSmoke(ControlFixture, unittest.TestCase):
+    def test_build_rejects_duplicate_release_fields(self):
+        nro = self.frame_binary(evidence=True, detailed=True)
+        source = self.root / bench.FOLDER
+        bench.stage(source, nro, None, self.city, "A", False, runtime=self.runtime,
+                    scenario="farm-idle-v1", mode="performance")
+        meta = json.loads((source / "bench.json").read_bytes())
+        nx_frame_smoke.verify_build(nro, meta)
+        release = nro.with_suffix(".nro.release.json")
+        release.write_text('{"schema": 0, ' + release.read_text()[1:])
+        with self.assertRaises(ValueError):
+            nx_frame_smoke.verify_build(nro, meta)
+
     def test_close_only_after_both_exit_messages(self):
         profile = self.root / "profile with spaces"
         evidence = profile / "cold"

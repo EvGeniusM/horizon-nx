@@ -38,6 +38,30 @@ def fingerprint(inventory):
     return hashlib.sha256(data).hexdigest()
 
 
+def verify_build(nro: Path, meta: dict) -> None:
+    """Check original release inputs and the retitled executable without launching."""
+    nro = nro.absolute()
+    packages = atlas_farm.common_mods()
+    for path in (nro, nro.parent / "SHA256SUMS", *(ryujinx.PACKAGES / name for name in packages)):
+        with nx_profiles.local_file(path):
+            pass
+    nx_frame_run.read_object(nro.with_suffix(".nro.release.json"))
+    original, release = ryujinx.verify(nro, ryujinx.PACKAGES, mods=packages)
+    if original != meta["original"] or fingerprint(release) != fingerprint(meta["release"]):
+        raise ValueError("Wrong original M build")
+    with nx_profiles.local_file(nro.parent / "build.json") as stream:
+        passport = json.load(stream, object_pairs_hook=atlas_bench.object_fields)
+    build = atlas_farm.build_info(passport, meta["variant"], release["revision"], original)
+    if json.dumps(build, sort_keys=True) != json.dumps(meta["build"], sort_keys=True):
+        raise ValueError("Original M build.json differs from the staged profile")
+    mode = meta["mode"]
+    if mode not in build.get("frame_modes", ("performance",)):
+        raise ValueError("Frame mode unsupported by the original M build")
+    expected = hashlib.sha256(atlas_bench.benchmark_nro(nro, release)).hexdigest()
+    if expected != meta["sha256"]["horizon.nro"]:
+        raise ValueError("Staged NRO does not match the retitled original")
+
+
 def prepare(args, output):
     root = Path(os.environ["HORIZON_BENCH_ROOT"])
     repo = Path(__file__).resolve().parents[1]
@@ -50,20 +74,8 @@ def prepare(args, output):
     meta = nx_frame_run.verified_template(template)
     if not meta["smoke"]:
         raise ValueError("Expected v3 smoke profile")
-    original, release = ryujinx.verify(args.nro, ryujinx.PACKAGES, mods=atlas_farm.common_mods())
-    if (original, release) != (meta["original"], meta["release"]):
-        raise ValueError("Wrong original M build")
-    with nx_profiles.local_file(args.nro.absolute().parent / "build.json") as stream:
-        passport = json.load(stream, object_pairs_hook=atlas_bench.object_fields)
-    build = atlas_farm.build_info(passport, meta["variant"], release["revision"], original)
-    if json.dumps(build, sort_keys=True) != json.dumps(meta["build"], sort_keys=True):
-        raise ValueError("Original M build.json differs from the staged profile")
+    verify_build(args.nro, meta)
     mode = meta["mode"]
-    if mode not in build.get("frame_modes", ("performance",)):
-        raise ValueError("Frame mode unsupported by the original M build")
-    expected = hashlib.sha256(atlas_bench.benchmark_nro(args.nro, release)).hexdigest()
-    if expected != meta["sha256"]["horizon.nro"]:
-        raise ValueError("Staged NRO does not match the retitled original")
     if not args.exe.is_file():
         raise ValueError(f"Missing emulator {args.exe}")
     resources = args.resources.absolute()
@@ -92,7 +104,7 @@ def prepare(args, output):
             nx_profiles.transfer(source.parent, sd / STORE, [name])
         nx_profiles.transfer(boot, sd, BOOT)
         nx_profiles.transfer(resources, sd / "resources", [*assets["dirs"], *assets["files"]])
-    return profile, template, inputs, assets, "frame_evidence" in build, mode
+    return profile, template, inputs, assets, "frame_evidence" in meta["build"], mode
 
 
 def check_inputs(sd, inputs, assets):
