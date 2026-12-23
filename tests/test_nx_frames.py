@@ -78,13 +78,22 @@ class Reader(unittest.TestCase):
             self.assertEqual(trace.checks[0].population, 100)
 
     def test_main_phase_codes(self):
-        for phase in [*range(15, 20), *range(21, 39), *range(40, 44)]:
+        for phase in [*range(15, 20), *range(21, 39), *range(40, 48)]:
             with self.subTest(phase=phase):
                 trace = load(synthetic([2], [span(1, phase, 0, 2)]))
                 self.assertTrue(trace.complete, trace.issues)
                 self.assertEqual(breakdown(trace).frames[0].phase_us, {phase: 2})
                 self.assert_invalid(synthetic([2], [span(1, phase, 0, 2, lane="server")]), "phase_lane")
         self.assert_invalid(synthetic([2], [span(1, 20, 0, 2)]), "phase_lane")
+
+    def test_idle_only_wraps_the_main_thread(self):
+        idle = span(1, 5, 0, 5)
+        trace = load(synthetic([5], [idle]))
+        self.assertTrue(trace.complete, trace.issues)
+        frame = breakdown(trace).frames[0]
+        self.assertEqual(frame.phase_us, {})
+        self.assertEqual(frame.unattributed_us, 5)
+        self.assert_invalid(synthetic([5], [span(1, 5, 0, 5, lane="server")]), "phase_lane")
 
     def test_broken_trace(self):
         cases = [

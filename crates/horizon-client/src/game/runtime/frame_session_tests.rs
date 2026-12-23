@@ -1340,6 +1340,114 @@ fn boundary(s: &mut Session, at_us: u64, reads: &mut u64) {
     .unwrap();
 }
 
+#[test]
+fn frame_idle_children_leave_unmeasured_gaps() {
+    use horizon_mod_runtime::frame_bench::spans::{Edge, Lane, Limits, Track};
+    let run = RunId::new("idle").unwrap();
+    let origin = Instant::now();
+    let track = Track::new(
+        Lane::Main,
+        Limits {
+            spans: 12,
+            depth: 3,
+            transition: 2,
+        },
+    );
+    live::arm(run, origin, track).unwrap();
+    live::edge(run, Edge::Open, 0).unwrap();
+    let us = std::cell::Cell::new(0);
+    let now = || origin + Duration::from_micros(us.get());
+    let calls = std::cell::RefCell::new(Vec::new());
+    let call = |name| calls.borrow_mut().push(name);
+    assert!(window_handler::idle_before_control(
+        &mut (),
+        now,
+        Some((
+            || {
+                call("messages");
+                false
+            },
+            || {
+                call("flush");
+                live::edge(run, Edge::Advance, 110_000).unwrap();
+                us.set(220_000);
+            }
+        )),
+        |_, exit| {
+            assert!(!exit);
+            call("closing");
+            true
+        },
+        |_| call("entry"),
+        |_, ()| {
+            call("title");
+            us.set(225_000);
+            true
+        },
+        |_| call("packs"),
+    ));
+    assert_eq!(
+        calls.into_inner(),
+        ["messages", "flush", "closing", "entry", "title", "packs"]
+    );
+
+    // A HOME exit still flushes before the save. No world or pack work follows.
+    assert!(!window_handler::idle_before_control(
+        &mut (),
+        now,
+        Some((|| true, || us.set(225_001))),
+        |_, exit| !exit,
+        |_| unreachable!(),
+        |_, ()| unreachable!(),
+        |_| unreachable!(),
+    ));
+    let next = live::scope_with(Phase::Events, now);
+    us.set(225_002);
+    next.finish_with(now);
+    live::edge(run, Edge::Close, 225_003).unwrap();
+    let main = live::take(run).unwrap();
+    assert!(main.complete());
+    assert_eq!(main.counts().zero_us, 4);
+    let mut spans = main.spans().collect::<Vec<_>>();
+    spans.sort_by_key(|s| s.meta.id);
+    let rows = spans
+        .iter()
+        .map(|s| (s.meta.phase, s.start_us, s.end_us, s.parent_id))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            (Phase::Idle, 0, 225_000, None),
+            (Phase::FlushLogs, 0, 220_000, Some(spans[0].meta.id)),
+            (Phase::Idle, 225_000, 225_001, None),
+            (Phase::FlushLogs, 225_000, 225_001, Some(spans[2].meta.id)),
+            (Phase::Events, 225_001, 225_002, None),
+        ]
+    );
+}
+
+#[test]
+fn frame_idle_disabled_skips_clock_and_keeps_operations() {
+    let mut calls = Vec::new();
+    assert!(window_handler::idle_before_control(
+        &mut calls,
+        || panic!("idle sampled a disabled clock"),
+        None::<(fn() -> bool, fn())>,
+        |calls, exit| {
+            assert!(!exit);
+            calls.push("closing");
+            true
+        },
+        |calls| calls.push("entry"),
+        |calls, ()| {
+            calls.push("title");
+            true
+        },
+        |calls| calls.push("packs"),
+    ));
+    assert_eq!(calls, ["closing", "entry", "title", "packs"]);
+}
+
 fn synthetic_b(s: &mut Session, start: u64, tick: bool) {
     let origin = s.origin.unwrap();
     let at = |dt| move || origin + Duration::from_micros(start + dt);
@@ -1580,6 +1688,23 @@ fn frame_detail_density() {
             let at = start + i * 30_000_000 / 1800;
             boundary(&mut s, at, &mut reads);
             synthetic_b(&mut s, at, i % 3 == 0);
+            let us = std::cell::Cell::new(at + 41);
+            let now = || s.origin.unwrap() + Duration::from_micros(us.get());
+            assert!(window_handler::idle_before_control(
+                &mut (),
+                now,
+                Some((
+                    || {
+                        us.set(at + 42);
+                        false
+                    },
+                    || us.set(at + 43)
+                )),
+                |_, _| true,
+                |_| us.set(at + 44),
+                |_, ()| true,
+                |_| us.set(at + 45),
+            ));
             let key = s.take_key().unwrap();
             s.receive_gpu(key, Ok(42), at + 100);
             if i % 3 == 0 {
@@ -1606,6 +1731,23 @@ fn frame_detail_density() {
             (reads, f.frames, f.gpus, f.checks, server.rows),
             (1801, 1800, 1800, 7, 600)
         );
+        assert_eq!(
+            (m.starts, m.rows, m.zero_us, m.stack_peak),
+            (26406, 24606, 1800, 3)
+        );
+        assert_eq!((m.lost, server.lost), (0, 0));
+        for phase in [
+            Phase::Idle,
+            Phase::AppletMessages,
+            Phase::FlushLogs,
+            Phase::WorldEntry,
+            Phase::ServerPacks,
+        ] {
+            assert_eq!(
+                d.main.spans().filter(|s| s.meta.phase == phase).count(),
+                1800
+            );
+        }
         assert_eq!(s.evidence.as_ref().unwrap().counts.unwrap().tick.calls, 600);
         assert!(dir.path().join("route.done").exists());
         println!(
@@ -1786,8 +1928,10 @@ fn density_render(game: &mut Game<'_>, result: std::path::PathBuf) {
         assert!(atlas[3] > 0);
         // Re-evaluate the forecast with this sample and a separate allowance
         // for markers not driven by the offscreen fixture.
-        let projected = (m.rows + 24 * (24 + 3)) * 1800 / 24;
-        println!("external B projected main={projected} including 27 additional operations/frame");
+        let projected = (m.rows + 24 * (24 + 3 + 5)) * 1800 / 24;
+        println!(
+            "external B projected main={projected} including 24 events, 3 probes and 5 idle rows/frame"
+        );
         assert!(projected * 5 <= frame_window::MAIN_SPANS as u64 * 4);
     }
 }

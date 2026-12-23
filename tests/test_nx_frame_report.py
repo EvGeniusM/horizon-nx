@@ -87,6 +87,30 @@ class Projection(unittest.TestCase):
         self.assertEqual(report.summary["all_frames"]["missing_cpu"], [0, 2])
         self.assertEqual(report.summary["all_frames"]["missing_gpu_fraction"], 1)
 
+    def test_idle_children_and_legacy_events(self):
+        # A zero-duration call has no wire row. Only the enclosing Idle crosses both gaps.
+        rows = synthetic([100000, 125000], [span(1, 5, 0, 225000),
+                                            span(2, 45, 1000, 221000, parent=1)])
+        trace = load(rows)
+        self.assertTrue(trace.complete, trace.issues)
+        report = project(trace)
+        self.assertEqual([r["total_idle_us"] for r in report.rows], [100000, 125000])
+        self.assertEqual([r["self_flush_logs_us"] for r in report.rows], [99000, 121000])
+        self.assertEqual([r["unattributed_us"] for r in report.rows], [1000, 4000])
+        for frame in report.detail["frames"].values():
+            parts = {part["span_id"]: part for part in frame["parts"]}
+            self.assertIsNone(parts[1]["self_us"])
+            self.assertEqual(parts[2]["self_us"], parts[2]["total_us"])
+        for r in report.rows:
+            self.assertNotIn("self_idle_us", r)
+            for column in ("self_applet_messages_us", "self_world_entry_us",
+                           "self_server_packs_us", "self_events_us"):
+                self.assertEqual(r[column], 0)
+        self.assertEqual(report.summary["all_frames"]["coverage_without_events"], 220000 / 225000)
+        legacy = project(load(synthetic([225000], [span(1, 10, 0, 225000)])))
+        self.assertEqual(legacy.rows[0]["self_events_us"], 225000)
+        self.assertEqual(legacy.rows[0]["total_idle_us"], 0)
+
     def test_events_excludes_only_own_time(self):
         data = synthetic([20], [span(1, 10, 0, 19), span(2, 33, 1, 16, parent=1)])
         report = project(load(data))

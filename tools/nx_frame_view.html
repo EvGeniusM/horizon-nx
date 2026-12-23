@@ -474,7 +474,7 @@ function inspect(r,f) {
       toggle = add(name,"button",label);
       toggle.setAttribute("aria-expanded","true");
     } else add(name,"span",label);
-    for (const v of [offset(p.start_us,r.start_us),offset(p.end_us,r.start_us),p.total_us,p.self_us])
+    for (const v of [offset(p.start_us,r.start_us),offset(p.end_us,r.start_us),p.total_us,show(p.self_us)])
       row.insertCell().textContent = v;
     const info = row.insertCell();
     info.className = "info";

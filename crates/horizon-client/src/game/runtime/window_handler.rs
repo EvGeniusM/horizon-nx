@@ -310,21 +310,7 @@ impl Game<'_> {
         }
     }
 
-    /// winit's `about_to_wait`: what happens between frames (stop requests, the closing
-    /// save, world entry, the control socket, pads), then the next frame.
-    pub(super) fn idle(&mut self, event_loop: &dyn EventLoopCtl) {
-        let events = frame_scope(FramePhase::Events);
-        // Refresh applet focus for winit before the next frame, and keep the log tail on
-        // disk in case the process is killed. A HOME exit takes the normal closing save.
-        // Only P1 drains those process-wide messages when several views share this loop.
-        #[cfg(target_os = "horizon")]
-        let applet_exit = !self.options.split_guest && {
-            let exit = !horizon_nx::process_applet_messages();
-            horizon_nx::flush_logs();
-            exit
-        };
-        #[cfg(not(target_os = "horizon"))]
-        let applet_exit = false;
+    fn idle_closing(&mut self, event_loop: &dyn EventLoopCtl, applet_exit: bool) -> bool {
         // A splitscreen player's game has nothing to save: P1's shuts the process down.
         let client_quit = self.client_quit.get();
         if !self.options.split_guest
@@ -341,7 +327,7 @@ impl Game<'_> {
             if let Err(error) = self.begin_closing_save(true) {
                 self.error = Some(error);
                 event_loop.exit();
-                return;
+                return false;
             }
         }
         if self.pending_save.is_some() {
@@ -363,13 +349,16 @@ impl Game<'_> {
                     self.exit_on_error(event_loop);
                 }
             }
-            return;
+            return false;
         }
-        if let Err(error) = horizon_client::spans::time("world_entry", || self.resume_world_entry())
-        {
+        true
+    }
+
+    fn idle_world_requests(&mut self, event_loop: &dyn EventLoopCtl, entry: Result<()>) -> bool {
+        if let Err(error) = entry {
             self.error = Some(error);
             self.exit_on_error(event_loop);
-            return;
+            return false;
         }
         // The world a backup made before its upgrade opens (EditWorldScreen's callback).
         if let Some(folder) = self.title.as_mut().and_then(|t| t.take_open_request())
@@ -377,7 +366,7 @@ impl Game<'_> {
         {
             self.error = Some(error);
             event_loop.exit();
-            return;
+            return false;
         }
         // A Realm's address came back (GetServerDetailsTask hands over to ConnectScreen).
         if let Some(action) = self.title.as_mut().and_then(|t| t.take_connect_request())
@@ -385,10 +374,33 @@ impl Game<'_> {
         {
             self.error = Some(error);
             event_loop.exit();
+            return false;
+        }
+        true
+    }
+
+    /// winit's `about_to_wait`: what happens between frames (stop requests, the closing
+    /// save, world entry, the control socket, pads), then the next frame.
+    pub(super) fn idle(&mut self, event_loop: &dyn EventLoopCtl) {
+        // Only P1 drains process-wide messages. A HOME exit takes the normal closing save.
+        #[cfg(target_os = "horizon")]
+        let applet = (!self.options.split_guest).then_some((
+            || !horizon_nx::process_applet_messages(),
+            horizon_nx::flush_logs,
+        ));
+        #[cfg(not(target_os = "horizon"))]
+        let applet = None::<(fn() -> bool, fn())>;
+        if !idle_before_control(
+            self,
+            Instant::now,
+            applet,
+            |game, exit| game.idle_closing(event_loop, exit),
+            Self::resume_world_entry,
+            |game, entry| game.idle_world_requests(event_loop, entry),
+            Self::tick_server_packs,
+        ) {
             return;
         }
-        horizon_client::spans::time("server_packs", || self.tick_server_packs());
-        drop(events);
         horizon_client::spans::time("control", || self.poll_control(event_loop));
         if self.pending_save.is_some() {
             #[cfg(target_os = "horizon")]
@@ -457,6 +469,51 @@ impl Game<'_> {
             Instant::now(),
         ));
     }
+}
+
+fn idle_call<T>(
+    phase: FramePhase,
+    now: Option<&impl Fn() -> Instant>,
+    call: impl FnOnce() -> T,
+) -> T {
+    let Some(now) = now else { return call() };
+    let guard = horizon_mod_runtime::frame_bench::live::scope_with(phase, now);
+    let result = call();
+    guard.finish_with(now);
+    result
+}
+
+/// Only the calls themselves have measured time. Closing and title requests
+/// stay inside Idle but outside the children, even when they stop this pass.
+pub(super) fn idle_before_control<C, R>(
+    game: &mut C,
+    now: impl Fn() -> Instant,
+    applet: Option<(impl FnOnce() -> bool, impl FnOnce())>,
+    closing: impl FnOnce(&mut C, bool) -> bool,
+    entry: impl FnOnce(&mut C) -> R,
+    requests: impl FnOnce(&mut C, R) -> bool,
+    packs: impl FnOnce(&mut C),
+) -> bool {
+    let idle = horizon_mod_runtime::frame_bench::live::scope_with(FramePhase::Idle, &now);
+    let clock = idle.id().map(|_| &now);
+    let exit = applet.is_some_and(|(messages, flush)| {
+        let exit = idle_call(FramePhase::AppletMessages, clock, messages);
+        idle_call(FramePhase::FlushLogs, clock, flush);
+        exit
+    });
+    let proceed = closing(game, exit) && {
+        let result = horizon_client::spans::time("world_entry", || {
+            idle_call(FramePhase::WorldEntry, clock, || entry(game))
+        });
+        requests(game, result)
+    };
+    if proceed {
+        horizon_client::spans::time("server_packs", || {
+            idle_call(FramePhase::ServerPacks, clock, || packs(game))
+        });
+    }
+    idle.finish_with(now);
+    proceed
 }
 
 impl ApplicationHandler for Game<'_> {

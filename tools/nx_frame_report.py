@@ -25,13 +25,13 @@ from nx_frames import MEASURED, SAMPLE_ERRORS, WRAPPERS, Trace
 
 # Wire values from frame_bench/spans.rs. The gaps are reserved.
 PHASES = {
-    **dict(enumerate("Frame Render Tick Control".split(), 1)),
+    **dict(enumerate("Frame Render Tick Control Idle".split(), 1)),
     **dict(enumerate(
         "Events HudPrepare ModCall Present MemorySnapshot Packets WorldUpdate Chunks Input TickWork "
         "ServerTick Visibility WorldPrepare Entities Resources Textures Encode FinishEncoder Submit "
         "Acquire QueueWait CompletionWait Limiter EventWait ServerWait Recovery SceneControl Results "
         "Profiler".split(), 10)),
-    **dict(enumerate("Scan Save RadarTick DrawBlips".split(), 40)),
+    **dict(enumerate("Scan Save RadarTick DrawBlips AppletMessages FlushLogs WorldEntry ServerPacks".split(), 40)),
 }
 EVENTS = 10
 TRACKS = ("frames", "main", "server", "gpu", "checks")
@@ -88,7 +88,8 @@ def project_frame(timing, trace, summary, invalid_cpu):
                 totals[span.phase] += part.total_us
                 starts += span.phase == MOD_CALL and not part.continued
             parts.append(dict(span_id=key, start_us=part.start_us, end_us=part.end_us,
-                              self_us=part.self_us, total_us=part.total_us,
+                              self_us=None if span.phase in WRAPPERS else part.self_us,
+                              total_us=part.total_us,
                               continued=part.continued, continues=part.continues))
     gpu = trace.gpus.get(frame.id)
     data = dict(parts=parts, gaps=gaps, gpu=vars(gpu) if gpu else None)

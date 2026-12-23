@@ -14,6 +14,7 @@ pub enum Phase {
     Render,
     Tick,
     Control,
+    Idle = 5,
     Events = 10,
     HudPrepare,
     ModCall,
@@ -47,6 +48,10 @@ pub enum Phase {
     Save,
     RadarTick,
     DrawBlips,
+    AppletMessages = 44,
+    FlushLogs,
+    WorldEntry,
+    ServerPacks,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct SpanMeta {

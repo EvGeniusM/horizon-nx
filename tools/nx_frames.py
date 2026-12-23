@@ -8,8 +8,9 @@ import re
 
 U64 = 2**64 - 1
 WIDTH = {"run": 19, "frame": 10, "span": 14, "gpu": 7, "check": 16, "end": 18}
-WRAPPERS = {1, 2, 3, 4}
-MAIN_ONLY = {*range(15, 20), *range(21, 39), *range(40, 44)}
+IDLE = 5
+WRAPPERS = {1, 2, 3, 4, IDLE}
+MAIN_ONLY = {*range(15, 20), *range(21, 39), *range(40, 48)}
 MEASURED = {10, 11, 12, 13, 14} | MAIN_ONLY
 SERVER_TICK = 20
 SNAPSHOT = 14
@@ -200,7 +201,7 @@ def parse_span(line, r):
     lane = token(r[1], {"main", "server"}, "lane")
     phase = token(uint(r[4], 8), WRAPPERS | MEASURED | {SERVER_TICK}, "phase")
     require(phase != SERVER_TICK or lane == "server", "phase_lane")
-    require(phase not in MAIN_ONLY or lane == "main", "phase_lane")
+    require(lane == "main" or (phase != IDLE and phase not in MAIN_ONLY), "phase_lane")
     return Span(line, lane, uint(r[2]), optional(r[3]), phase, uint(r[5]), uint(r[6]),
                 bool(uint(r[7], 1)), bool(uint(r[8], 1)), optional(r[9], 32),
                 optional(r[10]), optional(r[11], 32), optional(r[12], 32), optional(r[13]))
