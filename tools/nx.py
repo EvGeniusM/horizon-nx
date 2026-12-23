@@ -244,6 +244,8 @@ def check_reset():
 
 
 def bench(args):
+    if args[:1] == ["frames-report"]:
+        return subprocess.call([sys.executable, "-B", ROOT / "tools/nx_frame_report.py", *args[1:]])
     if args[:1] == ["frames-check"]:
         return subprocess.call([sys.executable, "-B", ROOT / "tools/nx_frame_run.py", *args[1:]])
     if args == ["build-reset"]:

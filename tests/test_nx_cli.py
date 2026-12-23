@@ -1,5 +1,8 @@
 """NX checks use local fixtures, never the developer's packages or console."""
+import csv
+import io
 import json
+from contextlib import redirect_stderr
 import os
 from pathlib import Path
 import subprocess
@@ -16,6 +19,8 @@ sys.path.insert(0, str(ROOT / "tools"))
 try:
     import nx
     import nx_build
+    import nx_frame_report
+    from nx_frame_fixtures import FrameFixture
     import test_ryujinx
     import test_atlas_bench
     import test_atlas_farm
@@ -34,6 +39,13 @@ class NxTools(unittest.TestCase):
                    HORIZON_NX_BUILD=str(self.root / "build"), HORIZON_NX_CACHE=str(self.root / "cache"))
         return subprocess.run([sys.executable, ROOT / "tools/nx.py", *args], env=env, cwd=self.root,
                               text=True, capture_output=True)
+
+    def test_frame_report_routes_to_dedicated_parser(self):
+        help_text = self.cli("bench", "frames-report", "--help")
+        self.assertEqual(help_text.returncode, 0, help_text.stderr)
+        self.assertIn("--template", help_text.stdout)
+        self.assertIn("--out", help_text.stdout)
+        self.assertEqual(self.cli("bench", "frames-report").returncode, 2)
 
     def test_missing_checkout_never_uses_parent_repository(self):
         result = self.cli("status", "--json")
@@ -193,6 +205,87 @@ printf '%s\\n' "$@" > "$ARGS"
         self.assertEqual(first, nx_build.digest(self.root / "right"))
         (self.root / "left/.input").write_text("updated")
         self.assertNotEqual(first, nx_build.digest(self.root / "left"))
+
+
+class FrameReportCLI(FrameFixture, unittest.TestCase):
+    def report(self, result, template, out):
+        with redirect_stderr(io.StringIO()):
+            return nx_frame_report.main([str(result), "--template", str(template), "--out", str(out)])
+
+    def test_run_bundle(self):
+        from test_nx_frame_html import Payload
+
+        result, template, record = self.detailed()
+        host = result / "logs/frame-host-v1.jsonl"
+        host.write_text(json.dumps(record) + "\n")
+        out = self.root / "report"
+        self.assertEqual(self.report(result, template, out), 0)
+        self.assertEqual({p.name for p in out.iterdir()}, {"index.html", "summary.json", "frames.csv"})
+        summary = json.loads((out / "summary.json").read_bytes())
+        with (out / "frames.csv").open() as stream:
+            row, = csv.DictReader(stream)
+        self.assertEqual((row["run_id"], summary["capture"]), (result.name, result.name))
+        page = Payload()
+        page.feed((out / "index.html").read_text(encoding="utf-8"))
+        page.close()
+        data, = page.records
+        item, = data["rows"]
+        self.assertEqual(item["frame_id"], row["frame_id"])
+        self.assertEqual(data["summary"]["capture"], result.name)
+        self.assertEqual(item["gpu_status"], row["gpu_status"])
+        self.assertEqual(item["wall_us"], int(row["wall_us"]))
+        self.assertEqual(int(row["wall_us"]), summary["p95_us"])
+        self.assertEqual((row["gpu_status"], row["valid"]), ("unsupported", "True"))
+        record.update(failure={"stage": "setup", "code": "input"}, input=None)
+        host.write_text(json.dumps(record) + "\n")
+        (result / "frames-v1.csv").unlink()
+        failure = self.root / "failure"
+        self.assertEqual(self.report(result, template, failure), 1)
+        diagnosis = json.loads((failure / "summary.json").read_bytes())
+        self.assertEqual(diagnosis["failure"], record["failure"])
+        self.assertNotIn("fps", diagnosis)
+        self.assertEqual(len((failure / "frames.csv").read_text().splitlines()), 1)
+        (result / "bench.json").unlink()
+        partial = self.root / "partial"
+        self.assertEqual(self.report(result, template, partial), 1)
+        self.assertEqual(json.loads((partial / "summary.json").read_bytes())["expected_mode"], "diagnostics")
+
+    def test_report_refuses_overwrite(self):
+        result, template, record = self.capture("A", smoke=True)
+        (result / "logs/frame-host-v1.jsonl").write_text(json.dumps(record) + "\n")
+        existing = self.root / "existing"
+        existing.mkdir()
+        link = self.root / "link"
+        link.symlink_to(existing)
+        for out in (existing, link, link / "sub", result / "out", template.parent / "out"):
+            with self.subTest(out=out):
+                self.assertEqual(self.report(result, template, out), 2)
+        self.assertFalse(any(existing.iterdir()))
+        # Ubuntu resolves //tmp and /tmp to the same directory, pathlib keeps different anchors.
+        for parent in (result, template.parent):
+            alias = Path("/" + str(parent)) / "alias-out"
+            self.assertEqual(self.report(result, template, alias), 2)
+            self.assertFalse(alias.exists())
+        self.assertEqual(self.report(Path("/" + str(result)), template, result / "other"), 2)
+        self.assertFalse((result / "other").exists())
+        dest = self.root / "new"
+        with mock.patch.object(nx_frame_report, "write_data", side_effect=OSError("interrupted")):
+            self.assertEqual(self.report(result, template, dest), 2)
+        self.assertFalse(dest.exists())
+        with nx_frame_report.publish_directory(dest) as scratch:
+            scratch.mkdir()
+            (scratch / "own").touch()
+        self.assertTrue((dest / "own").is_file())
+        raced = self.root / "raced"
+        with self.assertRaises(FileExistsError):
+            with nx_frame_report.publish_directory(raced) as scratch:
+                scratch.mkdir()
+                (scratch / "own").touch()
+                raced.mkdir()
+        self.assertFalse(any(raced.iterdir()))
+        (result / "alias").symlink_to(template)
+        self.assertEqual(self.report(result, template, self.root / "unsafe"), 2)
+        self.assertFalse((self.root / "unsafe").exists())
 
 
 def load_tests(loader, suite, pattern):

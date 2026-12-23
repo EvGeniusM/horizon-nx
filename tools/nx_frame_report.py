@@ -1,15 +1,24 @@
 """Project a single inspected nx-frame-v1 run into JSON, CSV and viewer data."""
 
+import argparse
 from collections import Counter, defaultdict
+from contextlib import contextmanager
+import ctypes
 import csv
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import re
+import sys
+import tempfile
+
+import nx_profiles
 
 from atlas_bench import launch_files
 from nx_frame_evidence import COUNT_FIELDS, MOD_CALL, external_attempts, u64
-from nx_frame_run import Inspection, summarize
+from nx_frame_html import render_run
+from nx_frame_run import Inspection, inspect_run, summarize
 from nx_frame_timing import FrameTiming
 from nx_frames import MEASURED, SAMPLE_ERRORS, WRAPPERS, Trace
 
@@ -298,6 +307,7 @@ def metadata(run, trace, clocks):
     summary.update(version=1, format="nx-frame-v1", run_id=summary.get("capture"),
                    units={"_us": "microseconds", "_hz": "Hz", "_fraction": "ratio", "fps": "frames/s"},
                    columns=COLUMNS, clocks=clock_fields(clocks), mode=meta.get("mode"),
+                   expected_mode=template.get("mode"),
                    expected=composition(template.get("frame_requirements")),
                    expected_input_sha256=input_hashes(template),
                    expected_world_sha256=fields(template, "world_sha256").get("world_sha256"),
@@ -358,3 +368,63 @@ def write_data(report: Report, out: Path) -> None:
         writer = csv.DictWriter(stream, fieldnames=COLUMNS, lineterminator="\n")
         writer.writeheader()
         writer.writerows(report.rows)
+
+
+@contextmanager
+def publish_directory(out: Path, *, inputs=()):
+    """Build privately beside the destination, then publish once on Linux."""
+    out = out.absolute()
+    if not out.name or ".." in out.parts:
+        raise ValueError("expected a new directory outside the inputs")
+    with nx_profiles.directory(out.parent) as parent:
+        # Compare actual directories. Alternate anchors (//tmp), case-insensitive
+        # mounts and bind mounts can give the same directory different spellings.
+        roots = [p.stat(follow_symlinks=False) for p in inputs]
+        for ancestor in out.parents:
+            info = ancestor.stat(follow_symlinks=False)
+            if any(os.path.samestat(info, root) for root in roots):
+                raise ValueError("output must be outside the inputs")
+        # Keep the checked directory open through staging and publication.
+        # Ordinary rename can replace an empty directory created by another writer.
+        base = Path("/proc/self/fd") / str(parent)
+        if os.path.lexists(base / out.name):
+            raise FileExistsError(out)
+        with tempfile.TemporaryDirectory(prefix=".frames-", dir=base) as tmp:
+            stage = Path(tmp) / "bundle"
+            yield stage
+            rename_noreplace = 1  # Linux RENAME_NOREPLACE
+            libc = ctypes.CDLL(None, use_errno=True)
+            if libc.renameat2(parent, os.fsencode(stage.relative_to(base)),
+                              parent, os.fsencode(out.name), rename_noreplace):
+                code = ctypes.get_errno()
+                raise OSError(code, os.strerror(code), out)
+
+
+def write_bundle(report: Report, out: Path) -> None:
+    write_data(report, out)
+    (out / "index.html").write_text(render_run(report), encoding="utf-8")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Build a local report for one Switch frame capture.")
+    parser.add_argument("result", type=Path)
+    parser.add_argument("--template", required=True, type=Path)
+    parser.add_argument("--out", required=True, type=Path)
+    args = parser.parse_args(argv)
+    try:
+        if any(".." in path.parts for path in (args.result, args.template)):
+            raise ValueError("expected direct input paths")
+        inputs = (args.result, args.template.parent)
+        with publish_directory(args.out, inputs=inputs) as stage:
+            run = inspect_run(args.result, args.template)
+            if run.template is None or any(e.startswith("result:") for e in run.check["errors"]):
+                raise ValueError("unsafe or unreadable result directory or invalid template")
+            write_bundle(build_report(run), stage)
+        return int(not run.check["valid"])
+    except (OSError, ValueError) as error:
+        print(f"frames-report: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

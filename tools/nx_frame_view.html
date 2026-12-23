@@ -1,0 +1,541 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Horizon NX · Анализ кадров</title>
+<style>
+* { box-sizing:border-box }
+:root {
+  color-scheme:dark;
+  --bg:#10161e; --panel:#19232f; --line:#364557; --muted:#b3c2d4;
+  --mint:#68e0c3; --amber:#ffc065; --blue:#85bdff;
+}
+body {
+  max-width:1600px; margin:auto; padding:16px clamp(12px,3vw,48px) 56px;
+  background:var(--bg); color:#f1f5fb; font:14px/1.45 system-ui,sans-serif;
+  font-variant-numeric:tabular-nums; overflow-wrap:anywhere;
+}
+h1,h2,h3,p { margin:0 }
+h1,h2 { font-size:19px; letter-spacing:-.02em }
+h3 { font-size:15px; margin:14px 0 6px }
+header,nav,.flex,.stats,.axis,form { display:flex; flex-wrap:wrap; align-items:center; gap:6px 16px }
+header { padding-bottom:7px; border-bottom:1px solid var(--line); margin-bottom:8px }
+#run { color:var(--muted); font-family:monospace }
+#status { font-weight:700; color:var(--mint) }
+.warn,#status.warn { color:var(--amber) }
+.muted,.axis,.info,small { color:var(--muted); font-size:13px }
+button,input,select {
+  color:inherit; font:inherit; background:var(--panel); border:1px solid #61768c;
+  border-radius:4px; padding:4px 9px; min-height:32px; max-width:100%;
+}
+button,summary,select { cursor:pointer }
+button:hover:not(:disabled),button[aria-pressed=true] { border-color:var(--mint); color:var(--mint) }
+button:disabled { opacity:.45 }
+:focus-visible { outline:3px solid var(--amber); outline-offset:2px }
+summary,.link { color:var(--blue) }
+.link { background:none; border:0; padding:2px; min-height:24px; text-decoration:underline }
+details { margin:6px 0 }
+summary { width:fit-content }
+.stats { gap:8px 26px; padding:10px 0 }
+.stats strong { display:block; font-size:19px; line-height:1.2; font-weight:600 }
+.stats b { color:var(--mint) }
+#quality { margin-bottom:10px }
+nav,form { gap:6px }
+nav { margin:8px 0 }
+#frame-id { width:8ch }
+#long { width:21ch }
+#count { margin-left:auto }
+#overview { width:100%; height:84px; background:var(--panel); cursor:crosshair; display:block }
+.axis { justify-content:space-between }
+#inspection { border-top:1px solid var(--line); padding-top:10px; margin:10px 0 }
+#selected { display:flex; align-items:center; gap:6px 22px; flex-wrap:wrap }
+#selected strong { margin-left:6px; font-size:20px }
+#selected h2 { color:var(--mint) }
+.split { display:grid; grid-template-columns:minmax(0, 3fr) minmax(0, 2fr); gap:0 28px }
+#ranking { max-height:190px; overflow:auto }
+.rank { display:grid; grid-template-columns:minmax(8em,1fr) 2fr 7ch; gap:8px; align-items:center; padding:3px 0 }
+.rank i { background:var(--mint); height:7px }
+.rank b { text-align:right }
+#cpu,#gpu,#waits { margin-top:8px }
+.track { height:23px; position:relative; background:var(--panel); overflow:hidden; margin:3px 0 }
+.track i { position:absolute; height:100%; min-width:1px; border-right:1px solid var(--bg); background:#43bba7 }
+.track .server { background:var(--blue) }
+.track .gap { background:repeating-linear-gradient(120deg,#ad691f 0 3px,var(--amber) 3px 5px) }
+.track .wait { background:#d6abff }
+.scroll { overflow:auto; max-height:425px }
+table { border-collapse:collapse; width:100%; text-align:right }
+th,td { padding:5px 9px; border-bottom:1px solid var(--line) }
+th { position:sticky; top:0; background:var(--panel); color:var(--muted); z-index:1; white-space:nowrap }
+td:first-child,th:first-child,.info { text-align:left }
+td:first-child { min-width:160px }
+.info { min-width:190px }
+tr:target,tr:focus,tr:hover { background:#20364a }
+tr:focus { outline:2px solid var(--mint); outline-offset:-2px }
+td button { min-height:24px; padding:1px 5px }
+.meta { margin:6px 0; color:var(--muted) }
+.meta td { text-align:left; color:#edf4fc }
+.meta td:first-child { width:32%; min-width:90px; color:var(--muted) }
+#snapshots button { display:block; text-align:left }
+[hidden] { display:none !important }
+@media(max-width:820px) {
+  .split { display:block }
+  .stats { gap:8px 16px }
+  #count { margin:0 }
+  #selected { gap:4px 12px }
+}
+</style>
+<header><h1>Horizon NX · Анализ кадров</h1><span id="status"></span><span id="run"></span></header>
+<div id="diagnosis" role="status"></div>
+<div id="conditions"></div>
+<details><summary>Состав, настройки и проверка запуска</summary><div id="metadata"></div></details>
+<main hidden>
+  <div id="metrics" class="stats"></div>
+  <div id="quality" class="muted"></div>
+  <div class="flex">
+    <strong>Всё окно</strong><span style="color:var(--mint)">▮ Длительность</span>
+    <span class="warn">▮ wall ≥ p95</span><span>│ Выбор</span>
+    <span id="residual" class="muted">Внизу — доля пробелов в кадре · <span class="warn">выше 5%</span></span>
+    <span id="hover" class="muted"></span>
+  </div>
+  <canvas id="overview" aria-label="Длительность кадров по времени окна. Для выбора доступны поле ID и стрелки."></canvas>
+  <div id="window-axis" class="axis"></div>
+  <nav aria-label="Выбор кадра">
+    <form><label for="frame-id">ID</label><input id="frame-id" inputmode="numeric" autocomplete="off">
+      <button>Перейти</button></form>
+    <button id="prev" aria-label="Предыдущий кадр">←</button><button id="next" aria-label="Следующий кадр">→</button>
+    <label for="ticks">Тики</label>
+    <select id="ticks"><option value="all">Все</option><option>0</option><option>1</option><option value="2">≥2</option></select>
+    <label for="long">wall ≥ p95</label><select id="long"></select>
+    <span id="count"></span>
+  </nav>
+  <div id="notice" class="warn" role="status"></div>
+  <div id="snapshots"></div>
+  <section id="inspection">
+    <div id="selected" aria-live="polite"></div>
+    <div id="bounds" class="muted"></div>
+    <div class="split">
+      <div id="costs"><h3>Собственное время по фазам · мкс</h3><div id="ranking"></div></div>
+      <div><div id="cpu"></div><div id="gpu"></div><div id="waits"></div></div>
+    </div>
+    <div id="operations">
+      <h3>Время от начала кадра · мкс</h3>
+      <div id="scale" class="axis"></div>
+      <div>Главный поток · <span style="color:#d6abff">ожидания</span> · <span class="warn">пробелы</span></div>
+      <div class="track" id="main-track"></div>
+      <div id="server"></div><div class="track" id="server-track"></div>
+      <p class="muted">Совпадение по времени не устанавливает зависимость. Причина неизвестна.</p>
+      <h3>Операции · мкс</h3>
+      <p class="muted">Время группы включает детей. Остаток внутри обёрток относится к пробелам.
+        Границы исходной операции указаны по часам записи.</p>
+      <div id="tree" class="scroll"></div>
+      <h3>Пробелы главного потока · мкс</h3>
+      <div id="gaps" class="scroll"></div>
+    </div>
+  </section>
+</main>
+<script type="application/json" id="frame-data"><!--FRAME_DATA--></script>
+<script>
+"use strict";
+const {summary:s, rows, detail:d} = JSON.parse(document.getElementById("frame-data").textContent);
+const el = id => document.getElementById(id);
+const show = x => x ?? "—";
+const dec = n => n == null ? "—" : n.toFixed(2).replace(".", ",");
+const pct = n => n == null ? "—" : dec(n * 100) + "%";
+const us = n => n == null ? "нет результата" : n + " мкс";
+const states = {
+  partial:"частичный", unknown:"неизвестен", unobserved:"не наблюдалось",
+  disabled:"отключено", unsupported:"нет поддержки", unavailable:"недоступно",
+  measured:"измерено", complete:"полный", out_of_range:"за пределами допуска",
+  clamped_jitter:"скорректировано в пределах допуска", ok:"получено"
+};
+const state = code => states[code] ? (states[code] + " (" + code + ")") : (code ?? "нет результата");
+function add(parent, tag, value, cls) {
+  const node = document.createElement(tag);
+  if (value != null) node.textContent = value;
+  if (cls) node.className = cls;
+  parent.append(node);
+  return node;
+}
+function link(parent, text, action) {
+  add(parent,"button",text,"link").onclick = action;
+}
+function axis(id, values) {
+  el(id).replaceChildren();
+  for (const v of values) add(el(id),"span",v);
+}
+
+function describe(title,value) {
+  const box = add(el("metadata"),"details",null,"meta");
+  add(box,"summary",title);
+  if (!value) return box.append("нет данных");
+  const table = add(box,"table");
+  function items(obj,path) {
+    for (const [k,v] of Object.entries(obj)) {
+      const field = path + (Array.isArray(obj) ? Number(k)+1 : k);
+      if (v && typeof v === "object") items(v,field + " / ");
+      else {
+        const row = table.insertRow();
+        row.insertCell().textContent = field;
+        row.insertCell().textContent = typeof v === "boolean" ? (v ? "да" : "нет") : show(v);
+      }
+    }
+  }
+  items(value,"");
+}
+function summary() {
+  const status = el("status");
+  status.textContent = s.eligible ? "Проверки запуска пройдены" : s.valid ? "Вне сравнения" : "Запуск отклонён";
+  if (!s.eligible) status.className = "warn";
+  el("run").textContent = `Вариант ${show(s.variant)} · ${show(s.mode ?? s.expected_mode)} · ID ${show(s.run_id)}`;
+  if (s.failure) add(el("diagnosis"),"b",`Сбой · этап ${s.failure.stage} · код ${s.failure.code}`,"warn");
+  for (const msg of [...(s.errors || []), ...(s.warnings || [])]) add(el("diagnosis"),"div",msg,"warn");
+  const o = s.observed, clock = s.clocks;
+  const components = o?.components?.map(c => c.id).join(", ");
+  const frequency = clock?.mhz ? clock.mhz.join(" / ") + " МГц" : "нет данных";
+  el("conditions").textContent = [
+    s.smoke && "Короткий прогон", s.calibration?.kind === "pilot" && "Пилот",
+    components || "Состав не установлен", o?.render_path, o?.backend,
+    "Пробы " + show(s.probes), "Частоты CPU / GPU / память " + frequency,
+    "Источник " + show(clock?.source), "Охват GPU " + state(s.gpu_scheme === "disabled" ? "disabled" : o?.gpu_coverage)
+  ].filter(Boolean).join(" · ");
+  describe("Проверки", {завершён:s.complete, корректен:s.valid, подтверждён:s.evidence_verified,
+    ввод:s.input, режим_эталона:s.expected_mode, режим:s.mode});
+  describe("Ожидаемый состав",s.expected);
+  describe("Фактический состав",o && {components:o.components, render_path:o.render_path,
+    backend:o.backend, runtime_sha256:o.runtime_sha256, atlas:o.atlas, hooks:o.hooks});
+  describe("Эталонные настройки",s.expected_settings);
+  describe("Настройки",s.settings);
+  describe("Сборка",s.build);
+  describe("Частоты",clock);
+  describe("Потери",s.losses);
+  describe("Пиковое заполнение",s.peaks);
+  if (!rows.length) {
+    add(el("diagnosis"),"p","Нет доступных кадров. Метрики окна недоступны.");
+    return;
+  }
+  document.querySelector("main").hidden = false;
+  if (!s.all_frames) {
+    add(el("diagnosis"),"p","Неполная запись. Показаны доступные интервалы без сводных метрик.","warn");
+    return;
+  }
+  for (const [label,value] of [
+    ["Окно, с",dec(s.duration_us/1e6)], ["Кадры",s.frames], ["Отрисовано",s.drawn],
+    ["FPS",dec(s.fps)], ["p50, мкс",s.p50_us], ["p95, мкс",s.p95_us],
+    ["p99, мкс",s.p99_us], ["Макс., мкс",s.max_us], [">16,67 мс",pct(s.above_16670_fraction)],
+    [">33,33 мс",pct(s.above_33330_fraction)]
+  ]) {
+    const stat = add(el("metrics"),"div");
+    add(stat,"small",label);
+    add(stat,"strong",value,label.startsWith("p95") ? "warn" : "");
+  }
+  el("residual").hidden = s.mode === "performance";
+  if (s.mode === "performance") return;
+  for (const [label,g] of [["Окно",s.all_frames],["wall ≥ p95",s.long]]) {
+    const line = add(el("quality"),"div");
+    line.textContent = `${label} (${g.count}) · Без CPU ${pct(g.missing_cpu_fraction)} · Без GPU ${pct(g.missing_gpu_fraction)} · Пробелы ${pct(g.unattributed_fraction)} · Покрытие без Events ${pct(g.coverage_without_events)} · clamped_jitter ${show(g.clamped_jitter)} `;
+    if (g.longest_gap) link(line,"Пробел " + us(g.longest_gap.duration_us),() => select(g.longest_gap.frame_id));
+  }
+}
+const byId = new Map(rows.map(r => [r.frame_id,r]));
+const longest = (a,b) => b.wall_us - a.wall_us || offset(a.frame_id,b.frame_id);
+const isLong = r => s.p95_us != null && r.wall_us >= s.p95_us;
+const offset = (a,b) => Number(BigInt(a)-BigInt(b));
+const start = s.start_us ?? rows[0]?.start_us;
+const duration = rows.length ? Math.max(1, ...rows.map(r => offset(r.end_us,start)), s.duration_us || 0) : 1;
+let chosen, sample = rows, included = new Set(rows);
+const canvas = el("overview");
+function overview() {
+  const w = canvas.width = canvas.clientWidth * devicePixelRatio;
+  const h = canvas.height = canvas.clientHeight * devicePixelRatio;
+  const ctx = canvas.getContext("2d");
+  const x = t => w * offset(t,start) / duration;
+  const top = Math.max(1,...rows.map(r => r.wall_us));
+  const lane = s.mode === "performance" ? 0 : 14 * devicePixelRatio;
+  for (const r of rows) {
+    ctx.fillStyle = !included.has(r) ? "#506073" : isLong(r) ? "#ffc065" : "#68e0c3";
+    const height = Math.max(1,(h-lane-2)*r.wall_us/top);
+    const width = Math.max(1,w*r.wall_us/duration-1);
+    ctx.fillRect(x(r.start_us),h-lane-height,width,height);
+    if (r.unattributed_us > 0) {
+      const share = r.unattributed_us / r.wall_us;
+      ctx.fillStyle = r.coverage_warning ? "#ffc065" : "#899db4";
+      ctx.fillRect(x(r.start_us),h,width,-(lane-2)*share);
+    }
+  }
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(x(chosen.start_us),0,2*devicePixelRatio,h);
+  axis("window-axis",[0,1,2,3,4].map(i => dec(i*duration/4e6) + " с"));
+}
+function underPointer(event) {
+  const pos = event.offsetX / canvas.clientWidth * duration;
+  return rows.find(r => offset(r.start_us,start) <= pos && offset(r.end_us,start) > pos);
+}
+canvas.onclick = e => { const r = underPointer(e); if (r) select(r.frame_id); };
+canvas.onmousemove = e => {
+  const r = underPointer(e);
+  const residual = r?.unattributed_us != null ? " · Пробелы " + us(r.unattributed_us) : "";
+  el("hover").textContent = r ? `#${r.frame_id} · ${us(r.wall_us)}${residual}` : "";
+};
+canvas.onmouseleave = () => el("hover").textContent = "";
+function filter() {
+  const value = el("ticks").value;
+  sample = rows.filter(r => value === "all" || Math.min(2,r.ticks) === Number(value));
+  included = new Set(sample);
+  el("count").textContent = `Выборка ${sample.length} из ${rows.length}`;
+  const list = el("long");
+  const tail = sample.filter(isLong).sort(longest);
+  list.replaceChildren(new Option(`Длинные (${tail.length})`,""));
+  for (const r of tail) list.add(new Option(`#${r.frame_id} · ${us(r.wall_us)}`, r.frame_id));
+  list.disabled = !tail.length;
+}
+function select(id, target, updateHash = true) {
+  const r = byId.get(id);
+  if (!r) {
+    el("notice").textContent = "Кадр с таким ID отсутствует";
+    return;
+  }
+  if (!included.has(r)) {
+    el("ticks").value = "all";
+    filter();
+  }
+  chosen = r;
+  const i = sample.indexOf(r);
+  el("notice").textContent = "";
+  el("inspection").hidden = false;
+  el("frame-id").value = id;
+  el("frame-id").style.width = Math.max(8,id.length+4) + "ch";
+  el("prev").disabled = i === 0;
+  el("next").disabled = i === sample.length - 1;
+  el("long").value = isLong(r) ? id : "";
+  if (updateHash && location.hash !== "#frame=" + id) location.hash = "frame=" + id;
+  overview();
+  inspect(r,d.frames[id]);
+  if (target) reveal(target);
+}
+function move(step) {
+  const r = sample[sample.indexOf(chosen) + step];
+  if (r) select(r.frame_id);
+}
+function fromHash() {
+  const id = location.hash.match(/^#frame=([0-9]+)$/)?.[1];
+  if (!location.hash) {
+    select([...rows].sort(longest)[0].frame_id, null, false);
+  } else if (!byId.has(id)) {
+    // Preserve the bad address until the user chooses a valid frame.
+    if (!chosen) select([...rows].sort(longest)[0].frame_id, null, false);
+    const reason = id ? `Кадр #${id} отсутствует в записи.` : "Недействительная ссылка на кадр.";
+    el("notice").textContent = reason + (el("inspection").hidden ? "" : ` Показан кадр #${chosen.frame_id}.`);
+  } else if (chosen?.frame_id !== id || el("notice").textContent) {
+    select(id);
+  }
+}
+function setup() {
+  filter();
+  fromHash();
+  window.onhashchange = fromHash;
+  window.onresize = overview;
+  el("prev").onclick = () => move(-1);
+  el("next").onclick = () => move(1);
+  document.querySelector("form").onsubmit = e => {
+    e.preventDefault();
+    select(el("frame-id").value.trim());
+  };
+  el("long").onchange = e => { if (e.target.value) select(e.target.value); };
+  el("ticks").onchange = () => {
+    filter();
+    if (sample.length) select(included.has(chosen) ? chosen.frame_id : [...sample].sort(longest)[0].frame_id);
+    else {
+      el("notice").textContent = "Нет кадров с таким числом тиков";
+      el("inspection").hidden = el("prev").disabled = el("next").disabled = true;
+      overview();
+    }
+  };
+  document.onkeydown = e => {
+    if (e.target.matches("input,select,textarea") || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.preventDefault();
+      move(e.key === "ArrowLeft" ? -1 : 1);
+    }
+  };
+  for (const snap of s.snapshots || []) {
+    const span = d.spans[snap.span_id];
+    let label = `Снимок ${snap.ordinal} · ${snap.status} · ${snap.at_us}–${show(snap.end_us)} мкс`;
+    if (span && s.complete) {
+      label += " · " + us(offset(span.end_us,span.start_us));
+      let wait = 0;
+      for (const op of Object.values(d.spans)) {
+        if (phase(op.phase) !== "ServerWait") continue;
+        let parent = d.spans[op.parent_id];
+        while (parent && parent !== span && phase(parent.phase) !== "ServerWait")
+          parent = d.spans[parent.parent_id];
+        if (parent === span) wait += offset(op.end_us,op.start_us);
+      }
+      if (wait) label += " · ServerWait " + us(wait);
+    }
+    const frame = span && firstFrame(span);
+    if (frame) link(el("snapshots"),label + " · #" + frame.frame_id,() => select(frame.frame_id,span.id));
+    else add(el("snapshots"),"span",label);
+  }
+}
+
+const phase = p => d.phases[p] ?? "граница";
+const waiting = p => phase(p).endsWith("Wait");
+const firstFrame = span => byId.get(span.start_frame_id) ??
+  rows.find(r => offset(span.start_us,r.start_us)>=0 && offset(r.end_us,span.start_us)>0);
+function inspect(r,f) {
+  const box = el("selected");
+  box.replaceChildren();
+  add(box,"h2","Кадр #" + r.frame_id);
+  for (const [label,value] of [["wall",r.wall_us],["CPU",r.thread_cpu_us],["Вне CPU",r.off_cpu_us]]) {
+    if (s.mode === "performance" && label !== "wall") continue;
+    add(add(box,"span",label),"strong",us(value));
+  }
+  add(box,"span",`Тики ${r.ticks} · ${r.draw} · Флаги ${r.flags}`);
+  el("bounds").textContent = `Границы ${r.start_us}–${r.end_us} мкс`;
+  if (r.coverage_warning) add(el("bounds"),"b"," · Пробелы превышают 5% кадра","warn");
+  el("costs").hidden = el("operations").hidden = !f.parts;
+  el("cpu").hidden = el("gpu").hidden = el("waits").hidden = s.mode === "performance";
+  if (s.mode === "performance") return;
+  const cpu = el("cpu");
+  cpu.textContent = `CPU · ${show(s.cpu)} · ${state(r.cpu_status)}`;
+  add(cpu,"div",`Исходная дельта ${us(r.thread_cpu_raw_us)} · Тики ${show(r.delta_ticks)} · Допуск ${us(s.epsilon_us)}`,"muted");
+  if (r.cpu_status === "clamped_jitter") add(cpu,"div","Превышение в пределах допуска. Время CPU ограничено длительностью кадра.","warn");
+  const gpu = el("gpu");
+  gpu.textContent = `GPU · кадр #${r.frame_id} · ${us(r.gpu_us)} · ${state(r.gpu_status)}`;
+  add(gpu,"div",`Submit ${show(f.gpu?.submit_id)} · Получено в кадре ${show(f.gpu?.received_in)} · Охват ${state(s.observed?.gpu_coverage)}`,"muted");
+  el("waits").replaceChildren();
+  if (!f.parts) {
+    el("waits").textContent = "Нет проверенных данных об операциях. Причина неизвестна.";
+    return;
+  }
+  const parts = f.parts.map(p => ({...p, span:d.spans[p.span_id]}))
+    .sort((a,b) => offset(a.start_us,b.start_us) || b.total_us-a.total_us);
+  const own = new Map();
+  for (const p of parts) {
+    const code = p.span.phase;
+    if (p.span.lane === "main" && code >= 10) own.set(code,(own.get(code)||0)+p.self_us);
+  }
+  const rank = el("ranking");
+  rank.replaceChildren();
+  rank.scrollTop = el("tree").scrollTop = el("gaps").scrollTop = 0;
+  for (const [code,t] of [...own,[null,r.unattributed_us]].sort((a,b) => b[1]-a[1])) {
+    const line = add(rank,"div",null,"rank");
+    add(line,"span",code ? phase(code) : "Пробелы",code ? "" : "warn");
+    const bar = add(line,"i");
+    bar.style.width = 100*t/(r.wall_us || 1) + "%";
+    if (!code) bar.style.background = "var(--amber)";
+    add(line,"b",t);
+  }
+  const waits = el("waits");
+  add(waits,"b","Ожидания");
+  const sources = s.observed?.wait_sources;
+  add(waits,"div",`События · ${state(sources?.events?.status)} / Сервер · ${state(sources?.server?.status)} (окно)`,"muted");
+  const measured = parts.filter(p => waiting(p.span.phase));
+  if (!measured.length) add(waits,"div","В кадре ожидания не зарегистрированы");
+  for (const p of measured) link(waits,phase(p.span.phase)+" · "+us(p.total_us),() => reveal(p.span_id));
+  axis("scale",[0,1,2,3,4].map(i => Math.round(i*r.wall_us/4)));
+  el("server").textContent = `Сервер · пересечение ${us(r.server_us)} · Начато тиков ${r.server_starts}`;
+  el("main-track").replaceChildren();
+  el("server-track").replaceChildren();
+  function bar(lane,p,cls,label) {
+    const item = add(el(lane+"-track"),"i",null,cls);
+    const a = offset(p.start_us,r.start_us), b = offset(p.end_us,r.start_us);
+    item.style.left = 100*a/r.wall_us + "%";
+    item.style.width = 100*(b-a)/r.wall_us + "%";
+    item.title = `${label} · ${a}–${b} мкс`;
+    if (p.span_id) item.onclick = () => reveal(p.span_id);
+  }
+  for (const p of parts) {
+    if (p.span.lane === "server" && phase(p.span.phase) === "ServerTick") {
+      const times = `${offset(p.start_us,r.start_us)}–${offset(p.end_us,r.start_us)}`;
+      link(el("server"),`Тик ${show(p.span.tick_id)} · ${times}${p.continues ? " →" : ""}`, () => reveal(p.span_id));
+    }
+  }
+  const table = newTable("tree",["Фаза · ID","Начало","Конец","Всего","Своё","Исходная операция · Связи"]);
+  const children = new Map();
+  for (const p of parts) {
+    const key = p.span.parent_id;
+    if (!children.has(key)) children.set(key,[]);
+    children.get(key).push(p);
+  }
+  function draw(p,depth) {
+    const op = p.span, kids = children.get(op.id) || [];
+    const label = phase(op.phase) + " #" + op.id;
+    if (op.phase >= 10) bar(op.lane,p,waiting(op.phase) ? "wait" : op.lane,label);
+    const row = table.insertRow();
+    row.id = "op-" + op.id;
+    row.tabIndex = -1;
+    const name = row.insertCell();
+    name.style.paddingLeft = 8 + depth*16 + "px";
+    let toggle;
+    if (kids.length) {
+      toggle = add(name,"button",label);
+      toggle.setAttribute("aria-expanded","true");
+    } else add(name,"span",label);
+    for (const v of [offset(p.start_us,r.start_us),offset(p.end_us,r.start_us),p.total_us,p.self_us])
+      row.insertCell().textContent = v;
+    const info = row.insertCell();
+    info.className = "info";
+    info.textContent = `${op.start_us}–${op.end_us}`;
+    if (op.mod_id) info.append(` · Компонент ${op.mod_id} ${s.observed?.components?.[op.mod_id-1]?.id ?? ""}`);
+    if (op.hook_id) info.append(` · Хук ${op.hook_id} ${s.observed?.hook_names?.[op.hook_id] ?? ""}`);
+    if (op.request_id) info.append(" · Запрос " + op.request_id);
+    if (op.tick_id) info.append(" · Тик " + op.tick_id);
+    if (op.clipped_start) info.append(" · Начало до окна");
+    if (op.clipped_end) info.append(" · Конец за окном");
+    const origin = p.continued && firstFrame(op);
+    if (p.continued && origin && origin !== r)
+      link(info,"Начало записи #" + origin.frame_id,() => select(origin.frame_id,op.id));
+    if (p.continues && offset(op.end_us,r.end_us)>0) {
+      const next = rows.find(candidate => offset(candidate.end_us,r.end_us)>0);
+      if (next) link(info,"Продолжение #" + next.frame_id,() => select(next.frame_id,op.id));
+    }
+    const branches = kids.map(child => draw(child,depth+1));
+    let expanded = true;
+    function visible(on) {
+      row.hidden = !on;
+      for (const child of branches) child(on && expanded);
+    }
+    if (toggle) {
+      toggle.textContent = "− " + label;
+      toggle.onclick = () => {
+        expanded = !expanded;
+        toggle.setAttribute("aria-expanded",String(expanded));
+        toggle.textContent = (expanded ? "− " : "+ ") + label;
+        visible(true);
+      };
+    }
+    return visible;
+  }
+  for (const p of children.get(null) || []) draw(p,0);
+  const gaps = newTable("gaps",["После","Начало","Конец","Длина","Перед"]);
+  for (const g of f.gaps) {
+    bar("main",g,"gap","Пробел");
+    const row = gaps.insertRow();
+    for (const v of [phase(g.before),offset(g.start_us,r.start_us),offset(g.end_us,r.start_us),
+                     g.duration_us,phase(g.after)]) row.insertCell().textContent = v;
+  }
+  if (!f.gaps.length) el("gaps").textContent = "Пробелов нет";
+}
+function reveal(id) {
+  const row = el("op-" + id);
+  if (!row) return;
+  if (row.hidden) {
+    for (const button of el("tree").querySelectorAll('[aria-expanded="false"]')) button.click();
+  }
+  row.focus();
+  row.scrollIntoView({block:"center"});
+}
+function newTable(id,headers) {
+  const box = el(id);
+  box.replaceChildren();
+  const table = add(box,"table");
+  const head = table.createTHead().insertRow();
+  for (const title of headers) add(head,"th",title);
+  return table.createTBody();
+}
+summary();
+if (rows.length) setup();
+</script>
+</html>
