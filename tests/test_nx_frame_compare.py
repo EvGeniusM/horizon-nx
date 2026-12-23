@@ -215,6 +215,33 @@ class Comparison(SeriesFixture, unittest.TestCase):
         self.assertTrue(f["errors"])
         self.assertTrue(a["valid"], a["errors"])
 
+    def test_rejected_new_ids_cannot_count_in_another_series(self):
+        atlas = self.trial("atlas")
+        frames = self.trial("frames", 0)
+        slots = series.load_series(atlas)
+        for index, failure in ((1, "interrupted"), (2, "conditions"), (5, "observation")):
+            slot = slots[index]
+            series.reserve(frames, self.root / slot.record["before_path"])
+            if failure == "interrupted":
+                after = write(self.root / "after.json", dict(ids=slot.record["after"]))
+                series.reject(frames, failure, after)
+            else:
+                observation = self.root / slot.record["observation_path"]
+                changes = dict(throttled=True) if failure == "conditions" else dict(evidence_sha256="bad")
+                bad = write(observation.with_name("bad.json"), series.read_object(observation) | changes)
+                refused = series.bind(frames, slot.result, bad)
+                self.assertEqual((refused["status"], refused["stage"]), ("rejected", failure))
+        for label in self.orders["frames"]:
+            before, result, observation = self.launch(label)
+            series.reserve(frames, before)
+            self.assertEqual(series.bind(frames, result, observation)["status"], "accepted")
+        a, f = compare.compare_all([atlas, frames])["series"]
+        self.assertTrue(f["valid"], f["errors"])
+        self.assertTrue(a["complete"])
+        self.assertIsNone(a["summary"])
+        self.assertEqual(a["errors"], ["position 2: repeated or pilot capture",
+                                       "position 3: repeated or pilot capture"])
+
     def test_superseded_launch_cannot_count_in_another_series(self):
         atlas = self.trial("atlas", 1)
         frames = self.trial("frames", 1)

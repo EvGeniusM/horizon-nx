@@ -57,13 +57,13 @@ mod replace;
 #[cfg(any(test, target_os = "horizon"))]
 mod shutdown;
 
-pub use frame_heap::{HeapPeak, frame_heap_peak};
 pub use compat::{
     ThreadCorePolicy, set_thread_core_policy, set_thread_logging, thread_core_policy,
     thread_logging, threads_created,
 };
 #[cfg(target_os = "horizon")]
 pub use boost::{horizon_nx_entered_world, loading_world, title_ready, world_entered};
+pub use frame_heap::{HeapPeak, frame_heap_peak};
 #[cfg(target_os = "horizon")]
 pub use keyboard::software_keyboard;
 #[cfg(target_os = "horizon")]

@@ -167,10 +167,29 @@ def shared(plan):
                 qualification=pilots)
 
 
+def rejected_ids(root, slot):
+    record = slot.record
+    if record["stage"] == "observation":
+        # A failed observation can point at an unrelated, already accepted run.
+        return set()
+    new = journal.ids(record["after"]) - journal.ids(record["before"])
+    if record["stage"] == "reject":
+        return new  # replay_close already checked both ID lists.
+    # Replay only checks the file hash for rejected binds. Verify the link
+    # again, even if opening the result directory failed during binding.
+    journal.require(record["stage"] in ("result", "conditions") and len(new) == 1, "invalid rejected bind")
+    result = slot.result or Path(next(iter(new)))
+    fields = {}
+    source = journal.local(root, record["observation_path"])
+    journal.observation_data(root, record, source, result, fields, set())
+    journal.require(all(record[k] == v for k, v in fields.items()), "observation mismatch")
+    return new
+
+
 def compare_all(paths, runs=None):
     items, plans = [], []
     pilots, launches = {}, {}
-    superseded = set()
+    retired = set()
     sources, excluded = [], []
     for path in paths:
         path = path.absolute()
@@ -210,9 +229,13 @@ def compare_all(paths, runs=None):
         for slot in slots:
             if slot.status in ("rejected", "superseded"):
                 excluded.append((item, slot.result, slot.template, exclusion(slot), slot.position))
-            # A discarded pair still used its first launch, unlike a rejected link.
-            if slot.status == "superseded":
-                superseded.update((slot.result.name, slot.record["trace_sha256"]))
+            if slot.status == "rejected":
+                try:
+                    retired.update(rejected_ids(root, slot))
+                except journal.INVALID:
+                    item["errors"].append(f"position {slot.position}: invalid rejection evidence")
+            elif slot.status == "superseded":
+                retired.update((slot.result.name, slot.record["trace_sha256"]))
             if slot.status == "accepted":
                 for field, value in (("capture", slot.result.name), ("trace", slot.record.get("trace_sha256"))):
                     if value:
@@ -231,7 +254,7 @@ def compare_all(paths, runs=None):
             if journal.encode(left[field]) != journal.encode(right[field]):
                 for target in (a, b):
                     target["errors"].append("different " + field)
-    unavailable = superseded | {value for key in pilots for value in key}
+    unavailable = retired | {value for key in pilots for value in key}
     for (field, value), entries in launches.items():
         for item, pos in entries:
             if len(entries) > 1 or value in unavailable:
