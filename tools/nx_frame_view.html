@@ -211,6 +211,7 @@ function summary() {
   describe("Частоты",clock);
   describe("Потери",s.losses);
   describe("Пиковое заполнение",s.peaks);
+  describe("Резерв буферов и пик арены · байты",s.memory_budget);
   if (!rows.length) {
     add(el("diagnosis"),"p","Нет доступных кадров. Метрики окна недоступны.");
     return;
@@ -359,20 +360,27 @@ function setup() {
       move(e.key === "ArrowLeft" ? -1 : 1);
     }
   };
+  const budget = s.memory_budget;
+  if (budget) {
+    const heap = budget.heap;
+    const reserve = budget.reserve_ok ? "запас ≥20%" : "недостаточный запас или потери";
+    add(el("snapshots"),"div",`Буферы · ${reserve} · запись ${budget.recording_bytes} Б · выгрузка ${budget.export_bytes} Б`,
+        budget.reserve_ok ? "info" : "warn");
+    const high = budget.heap_verified
+      ? `Пик арены newlib ${heap.arena_peak_bytes} Б из ${heap.heap_limit_bytes} Б`
+      : "Пик арены неизвестен · " + heap.unavailable;
+    add(el("snapshots"),"div",high,budget.heap_verified ? "" : "warn");
+    if (budget.heap_verified) add(el("snapshots"),"div",
+      "Максимум с запуска процесса до записи таблиц хоста. Включает загрузку и временные выделения. Стоимость снимков оценивается отдельно.","info");
+  }
+  if (s.snapshots?.length) add(el("snapshots"),"div","Снимки · memory_value + flatten_report · ServerWait входит в интервал снимка","info");
   for (const snap of s.snapshots || []) {
     const span = d.spans[snap.span_id];
     let label = `Снимок ${snap.ordinal} · ${snap.status} · ${snap.at_us}–${show(snap.end_us)} мкс`;
     if (span && s.complete) {
-      label += " · " + us(offset(span.end_us,span.start_us));
-      let wait = 0;
-      for (const op of Object.values(d.spans)) {
-        if (phase(op.phase) !== "ServerWait") continue;
-        let parent = d.spans[op.parent_id];
-        while (parent && parent !== span && phase(parent.phase) !== "ServerWait")
-          parent = d.spans[parent.parent_id];
-        if (parent === span) wait += offset(op.end_us,op.start_us);
-      }
-      if (wait) label += " · ServerWait " + us(wait);
+      const cost = s.snapshot_costs.find(item => item.span_id === snap.span_id);
+      label += " · " + us(cost?.duration_us);
+      if (cost?.server_wait_us != null) label += " · ServerWait " + us(cost.server_wait_us);
     }
     const frame = span && firstFrame(span);
     if (frame) link(el("snapshots"),label + " · #" + frame.frame_id,() => select(frame.frame_id,span.id));

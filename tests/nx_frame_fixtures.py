@@ -18,6 +18,19 @@ finally:
     sys.path.pop(0)
 
 
+def memory_evidence(record, heap):
+    """Model the collector's string allowance, with synthetic fixed storage."""
+    size = 64 + sum(len(c[key].encode()) for c in record["components"]
+                    for key in ("id", "version", "execution", "sha256"))
+    limit = (1 if record["mode"] == "performance" else 8) << 20
+    recording = limit // 2
+    export = recording + limit // 3
+    capacity = (limit - export) // 24
+    return dict(component_bytes=size, component_limit_bytes=capacity, storage_limit_bytes=limit,
+                recording_bytes=recording + 4 * size, recording_limit_bytes=recording + 4 * capacity,
+                export_bytes=export + 24 * size, export_limit_bytes=export + 24 * capacity, heap=heap)
+
+
 class FrameFixture(ControlFixture):
     def result(self, variant, smoke, evidence=True, mode='performance', epsilon=None):
         folder = self.root / f"{variant}-{smoke}-{evidence}-{mode}"

@@ -384,9 +384,79 @@ def snapshots(trace, meta):
     return expected
 
 
+def storage_headroom(peak, capacity):
+    return 5 * peak <= 4 * capacity
+
+
+def memory_budget(record, trace, *, smoke):
+    """Validate storage separately from the lifetime high water of the process arena."""
+    data = record["memory_budget"]
+    fields = {"component_bytes", "component_limit_bytes", "recording_bytes", "export_bytes",
+              "recording_limit_bytes", "export_limit_bytes", "storage_limit_bytes"}
+    require(isinstance(data, dict) and data.keys() == fields | {"heap"}
+            and all(u64(data[key]) for key in fields), "invalid storage fields")
+    require(trace and trace.run and trace.end, "missing trace limits")
+    limit = (1 if trace.run.mode == "performance" else 8) << 20
+    size, capacity = data["component_bytes"], data["component_limit_bytes"]
+    strings = len(record["runtime_sha256"].encode()) + sum(
+        len(c[key].encode()) for c in record["components"]
+        for key in ("id", "version", "execution", "sha256"))
+    recording = data["recording_bytes"]
+    export = data["export_bytes"]
+    require(data["storage_limit_bytes"] == limit and strings == size <= capacity
+            and 0 < recording - 4 * size < export - 24 * size
+            and recording + 4 * (capacity - size) == data["recording_limit_bytes"]
+            and export + 24 * (capacity - size) == data["export_limit_bytes"]
+            and 0 <= limit - data["export_limit_bytes"] < 24, "invalid storage reserve")
+
+    heap = data["heap"]
+    require(isinstance(heap, dict), "invalid arena peak")
+    if "unavailable" in heap:
+        require(heap.keys() == {"unavailable"} and heap["unavailable"] in
+                ("before_unavailable", "after_unavailable", "inconsistent_samples"),
+                "invalid arena status")
+    else:
+        amounts = {"before_peak_bytes", "arena_peak_bytes", "heap_limit_bytes"}
+        require(heap.keys() == amounts | {"source", "scope"}
+                and heap["source"] == "newlib.__malloc_max_sbrked_mem"
+                and heap["scope"] == "process_start_to_host_sources"
+                and all(u64(heap[key]) for key in amounts)
+                and 0 < heap["before_peak_bytes"] <= heap["arena_peak_bytes"] <= heap["heap_limit_bytes"],
+                "invalid arena peak")
+
+    buffers = {}
+
+    def add(key, peak, cap):
+        require(u64(peak) and peak <= cap, f"invalid {key} peak")
+        buffers[key] = dict(peak=peak, capacity=cap, reserve_ok=storage_headroom(peak, cap))
+
+    caps, peaks = trace.run.capacities, trace.end.peaks
+    for i, key in enumerate(("frames", "main", "server", "gpu")):
+        if caps[i]:
+            add(key, peaks[i], caps[i])
+    if trace.run.mode != "performance":
+        for key, depth in (("main", 64), ("server", 16)):
+            lane = record["lanes"][key]
+            add(key + "_stack", lane["stack_peak"], depth)
+            add(key + "_transition", lane["transition_peak"], 128)
+    expected = 7 if trace.run.mode == "diagnostics" and not smoke else 5
+    require(peaks[4] == caps[4] == len(trace.checks) == expected, "incorrect check count")
+    return dict(data, heap_verified="unavailable" not in heap, buffers=buffers,
+                checks=dict(peak=peaks[4], capacity=caps[4]), losses=list(trace.end.losses),
+                reserve_ok=not any(trace.end.losses) and all(v["reserve_ok"] for v in buffers.values()))
+
+
 def validate_evidence(record: dict, meta: dict, trace: Trace | None, manifest_sha256: str,
                       *, report=None) -> list[str]:
     errors = identity_errors(record, meta, manifest_sha256)
+    if "memory_budget" in record:
+        try:
+            smoke = meta["mode"] == "diagnostics" and meta["smoke"]
+            budget = memory_budget(record, trace, smoke=smoke)
+            if report is not None:
+                report["memory_budget"] = budget
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            errors.append(f"invalid memory budget: {exc}")
     req = meta["frame_requirements"]
     expected = dict(camera="first_person",
                     offline=dict(single_player=True, updates_blocked=True, services_blocked=True))

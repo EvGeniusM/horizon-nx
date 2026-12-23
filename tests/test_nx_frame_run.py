@@ -20,7 +20,9 @@ try:
     import nx_frames
     import nx_profiles
     import nx_frame_run
-    from nx_frame_fixtures import FrameFixture
+    import nx_frame_evidence as evidence_api
+    from nx_frame_report import build_report
+    from nx_frame_fixtures import FrameFixture, memory_evidence
 finally:
     sys.path.pop(0)
 
@@ -52,6 +54,60 @@ class FrameRun(FrameFixture, unittest.TestCase):
                 self.assertIs(run.timing.frames[0].frame, run.trace.frames[0])
                 read.assert_called_once()
                 compute.assert_called_once_with(run.trace)
+
+    def test_frame_memory_evidence(self):
+        measured = dict(source="newlib.__malloc_max_sbrked_mem", scope="process_start_to_host_sources",
+                        before_peak_bytes=100, arena_peak_bytes=180, heap_limit_bytes=256)
+        for (result, template, record), checks in [
+            (self.capture("A"), 5), (self.detailed("frames"), 5), (self.detailed(), 7)
+        ]:
+            with self.subTest(mode=record["mode"]):
+                def inspect():
+                    host = result / "logs/frame-host-v1.jsonl"
+                    host.write_text(json.dumps(record) + "\n")
+                    return nx_frame_run.inspect_run(result, template)
+
+                previous = inspect()
+                self.assertTrue(previous.check["valid"])
+                self.assertNotIn("memory_budget", previous.check)
+                self.assertIsNone(build_report(previous).summary.get("memory_budget"))
+                record["memory_budget"] = budget = memory_evidence(record, measured)
+                run = inspect()
+                self.assertTrue(run.check["valid"], run.check)
+                summary = build_report(run).summary
+                evidence = summary["memory_budget"]
+                costs = summary["snapshot_costs"]
+                self.assertEqual([s["duration_us"] for s in costs], [60, 60] if checks == 7 else [])
+                self.assertTrue(all(s["server_wait_us"] is None for s in costs))
+                self.assertTrue(evidence["reserve_ok"] and evidence["heap_verified"])
+                self.assertEqual(evidence["checks"], {"peak": checks, "capacity": checks})
+                self.assertEqual(evidence["heap"], measured)
+                self.assertTrue(evidence_api.storage_headroom(80, 100))
+                self.assertFalse(evidence_api.storage_headroom(81, 100))
+                if record["mode"] == "performance":
+                    self.assertEqual(set(evidence["buffers"]), {"frames"})
+                else:
+                    lane = record["lanes"]["main"]
+                    lane["transition_peak"] = 102
+                    self.assertTrue(inspect().check["memory_budget"]["reserve_ok"])
+                    lane["transition_peak"] = 103
+                    self.assertFalse(inspect().check["memory_budget"]["reserve_ok"])
+                    lane["transition_peak"] = 0
+
+                budget["heap"] = {"unavailable": "before_unavailable"}
+                missing = inspect()
+                self.assertTrue(missing.check["valid"], missing.check)
+                self.assertFalse(missing.check["memory_budget"]["heap_verified"])
+                for change in (dict(arena_peak_bytes=0), dict(arena_peak_bytes=257),
+                               dict(before_peak_bytes=181), dict(before_peak_bytes=True),
+                               dict(scope="unverified"), dict(source="mallinfo")):
+                    budget["heap"] = measured | change
+                    self.assertFalse(inspect().check["valid"], change)
+                budget["heap"] = measured
+                for key in ("recording_limit_bytes", "component_bytes", "export_bytes", "storage_limit_bytes"):
+                    budget[key] += 1
+                    self.assertFalse(inspect().check["valid"], key)
+                    budget[key] -= 1
 
     def test_setup_failure_without_trace(self):
         result, template, record = self.capture("A")

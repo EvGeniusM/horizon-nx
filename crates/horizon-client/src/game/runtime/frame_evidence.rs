@@ -41,6 +41,67 @@ pub(super) struct Component {
     pub probes: bool,
 }
 
+#[cfg(target_os = "horizon")]
+pub(super) use horizon_nx::{HeapPeak, frame_heap_peak};
+
+#[cfg(not(target_os = "horizon"))]
+#[derive(Clone, Copy)]
+pub(super) struct HeapPeak {
+    pub source: &'static str,
+    pub arena_peak_bytes: usize,
+    pub heap_limit_bytes: usize,
+}
+
+#[cfg(not(target_os = "horizon"))]
+pub(super) fn frame_heap_peak() -> Option<HeapPeak> {
+    None
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum HeapEvidence {
+    Measured {
+        source: &'static str,
+        scope: &'static str,
+        before_peak_bytes: usize,
+        arena_peak_bytes: usize,
+        heap_limit_bytes: usize,
+    },
+    Unavailable {
+        unavailable: &'static str,
+    },
+}
+
+impl HeapEvidence {
+    fn from_samples(before: Option<HeapPeak>, after: Option<HeapPeak>) -> Self {
+        let unavailable = match (before, after) {
+            (None, _) => "before_unavailable",
+            (_, None) => "after_unavailable",
+            (Some(a), Some(b))
+                if a.source == b.source
+                    && a.heap_limit_bytes == b.heap_limit_bytes
+                    && a.arena_peak_bytes <= b.arena_peak_bytes =>
+            {
+                return Self::Measured {
+                    source: b.source,
+                    scope: "process_start_to_host_sources",
+                    before_peak_bytes: a.arena_peak_bytes,
+                    arena_peak_bytes: b.arena_peak_bytes,
+                    heap_limit_bytes: b.heap_limit_bytes,
+                };
+            }
+            _ => "inconsistent_samples",
+        };
+        Self::Unavailable { unavailable }
+    }
+}
+
+fn component_bytes(components: &[Component], runtime: &str) -> usize {
+    components.iter().fold(runtime.len(), |n, c| {
+        n.saturating_add(c.id.len() + c.version.len() + c.execution.len() + c.sha256.len())
+    })
+}
+
 pub(super) struct Evidence {
     pub meta: Metadata,
     byte_limit: usize,
@@ -98,9 +159,7 @@ impl Evidence {
     ) -> Result<(), FailureCode> {
         self.observed = None;
         let mut components = observed?;
-        let bytes = components.iter().fold(self.runtime.len(), |n, c| {
-            n.saturating_add(c.id.len() + c.version.len() + c.execution.len() + c.sha256.len())
-        });
+        let bytes = component_bytes(&components, &self.runtime);
         if bytes > self.byte_limit {
             return Err(FailureCode::Overflow);
         }
@@ -356,6 +415,7 @@ pub(super) fn write_once(
     e: &Evidence,
     mode: Mode,
     detail: Option<Detail<'_>>,
+    memory: Option<(&super::frame_window::FrameWindow, Option<HeapPeak>)>,
 ) -> io::Result<()> {
     let detailed = mode != Mode::Performance;
     let mode = match mode {
@@ -416,6 +476,18 @@ pub(super) fn write_once(
         if let Some(sources) = detail.and_then(|d| d.sources) {
             fields.serialize_entry("hook_names", &Hooks(sources))?;
             fields.serialize_entry("sources", &Sources(sources))?;
+        }
+        if let Some((window, before)) = memory {
+            let expected = component_bytes(&e.expected, &e.runtime);
+            let observed = component_bytes(
+                e.observed.as_deref().unwrap_or_default(),
+                e.runtime_hash.as_deref().unwrap_or_default(),
+            );
+            // CSV verification and source serialization have finished. Stream
+            // this fixed-size tail directly, without building more JSON nodes.
+            let heap = HeapEvidence::from_samples(before, frame_heap_peak());
+            let budget = window.memory_budget(expected.max(observed), heap);
+            fields.serialize_entry("memory_budget", &budget)?;
         }
         SerializeMap::end(fields)?;
         out.write_all(b"\n")

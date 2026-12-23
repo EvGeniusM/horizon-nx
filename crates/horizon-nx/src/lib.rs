@@ -22,6 +22,7 @@ compile_error!(
 );
 
 pub mod compat;
+mod frame_heap;
 pub mod lifecycle;
 pub mod logging;
 
@@ -56,6 +57,7 @@ mod replace;
 #[cfg(any(test, target_os = "horizon"))]
 mod shutdown;
 
+pub use frame_heap::{HeapPeak, frame_heap_peak};
 pub use compat::{
     ThreadCorePolicy, set_thread_core_policy, set_thread_logging, thread_core_policy,
     thread_logging, threads_created,

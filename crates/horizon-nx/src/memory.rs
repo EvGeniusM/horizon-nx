@@ -60,6 +60,29 @@ pub(crate) fn heap_limit() -> usize {
     unsafe { core::ptr::read_volatile(&raw const ffi::fake_heap_end) as usize }
 }
 
+/// devkitA64 newlib 4.6.0 updates the first word of mallinfo and the
+/// lifetime sbrk maximum under the same recursive malloc mutex. Trimming
+/// lowers only the former. Recheck these private symbols on toolchain changes.
+#[cfg(all(feature = "deko3d", feature = "allocator_cache"))]
+pub(crate) fn frame_heap_snapshot() -> (usize, usize, usize, usize) {
+    unsafe extern "C" {
+        fn __malloc_lock(reent: *mut core::ffi::c_void);
+        fn __malloc_unlock(reent: *mut core::ffi::c_void);
+        static mut __malloc_current_mallinfo: ffi::MallInfo;
+        static mut __malloc_max_sbrked_mem: usize;
+    }
+    // SAFETY: libnx's lock and unlock ignore the reentrancy argument.
+    // The heap bounds are fixed on deko3d. Copy both mutable words under
+    // the lock without creating references, allocating or calling malloc.
+    unsafe {
+        __malloc_lock(core::ptr::null_mut());
+        let arena = (&raw const __malloc_current_mallinfo.arena).read();
+        let peak = (&raw const __malloc_max_sbrked_mem).read();
+        __malloc_unlock(core::ptr::null_mut());
+        (ffi::fake_heap_start as usize, heap_limit(), arena, peak)
+    }
+}
+
 /// libnx `svc.h`.
 const CUR_PROCESS_HANDLE: u32 = 0xFFFF_8001;
 const INFO_TYPE_TOTAL_MEMORY_SIZE: u32 = 6;

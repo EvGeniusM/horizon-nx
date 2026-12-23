@@ -42,6 +42,20 @@ const NONE: Limits = Limits {
     transition: 0,
 };
 pub(super) const WRITE_BUFFER_BYTES: usize = 8192;
+const EXPORT_TEXT_FACTOR: usize = 24;
+
+/// Calculated storage reservations, separate from the process arena peak.
+#[derive(serde::Serialize)]
+pub(super) struct MemoryBudget {
+    component_bytes: usize,
+    component_limit_bytes: usize,
+    recording_bytes: usize,
+    recording_limit_bytes: usize,
+    export_bytes: usize,
+    export_limit_bytes: usize,
+    storage_limit_bytes: usize,
+    heap: super::frame_evidence::HeapEvidence,
+}
 // 24 measured offscreen frames plus a reserve for event-loop and probe work.
 // The PC reader checks this capacity before accepting a detailed trace.
 pub(super) const MAIN_SPANS: usize = 176_000;
@@ -169,11 +183,33 @@ impl FrameWindow {
         self.recording_bytes() + WRITE_BUFFER_BYTES + self.index_bytes.max(json) + (16 << 10)
     }
 
+    pub(super) fn memory_budget(
+        &self,
+        component_bytes: usize,
+        heap: super::frame_evidence::HeapEvidence,
+    ) -> MemoryBudget {
+        // Four resident sets: manifest, registry, expected and observed.
+        // Export also reserves temporary copies and escaped text.
+        let component_limit_bytes = self.component_budget();
+        let recording = self.recording_bytes();
+        let export = self.reserved_bytes();
+        MemoryBudget {
+            component_bytes,
+            component_limit_bytes,
+            recording_bytes: recording + 4 * component_bytes,
+            recording_limit_bytes: recording + 4 * component_limit_bytes,
+            export_bytes: export + EXPORT_TEXT_FACTOR * component_bytes,
+            export_limit_bytes: export + EXPORT_TEXT_FACTOR * component_limit_bytes,
+            storage_limit_bytes: self.limit(),
+            heap,
+        }
+    }
+
     pub(super) fn component_budget(&self) -> usize {
         // Manifest, expected, observed, registry and JSON values. Escaping
         // can cost six bytes per byte, Vec can double and readback adds
         // another copy. Round the total up to 24 bytes per input byte.
-        (self.limit() - self.reserved_bytes()) / 24
+        (self.limit() - self.reserved_bytes()) / EXPORT_TEXT_FACTOR
     }
 
     pub(super) fn interrupted_at(&self) -> Option<u64> {

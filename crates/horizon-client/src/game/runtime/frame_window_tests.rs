@@ -300,6 +300,7 @@ fn frame_wait_links_only_a_recorded_request_in_this_run() {
 
 #[test]
 fn frame_window_budget_at_density() {
+    use horizon_mod_runtime::frame_bench::spans::{self, Phase, SpanMeta};
     for (mode, smoke, checks) in [
         (Mode::Frames, false, 5),
         (Mode::Diagnostics, true, 5),
@@ -309,6 +310,14 @@ fn frame_window_budget_at_density() {
         let budget = w.reserved_bytes();
         assert!(budget + 24 * w.component_budget() <= 8 << 20);
         assert!(budget > 176_000 * 36);
+        // Both span lanes can fill before export. The CSV order index,
+        // writer and verification scratch coexist with the capture.
+        assert!(
+            budget - w.recording_bytes()
+                >= (176_000 + 2048) * size_of::<u32>()
+                    + super::frame_window::WRITE_BUFFER_BYTES
+                    + (16 << 10)
+        );
         assert!(!w.needs_sample());
         let cpu = super::frame_cpu::FrameCpu::prepare(mode, None).config();
         w.capture.clock.configure_cpu(cpu).unwrap();
@@ -320,6 +329,25 @@ fn frame_window_budget_at_density() {
         assert!(w.capture.clock.configure_cpu(cpu).is_err());
         w.capture.details.as_mut().unwrap().gpu.seal();
         assert!(csv(&w, Reason::Incomplete).contains(&format!(",4096,176000,2048,4096,{checks},")));
+        let main = &mut w.capture.details.as_mut().unwrap().main;
+        main.begin_transition().unwrap();
+        main.publish(spans::Edge::Open, 16_000_002).unwrap();
+        for (i, phase) in [
+            Phase::AppletMessages,
+            Phase::FlushLogs,
+            Phase::WorldEntry,
+            Phase::ServerPacks,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = i as u64 + 1;
+            let at = 16_000_002 + id * 2;
+            main.enter(at, SpanMeta::new(id, phase)).unwrap();
+            main.leave(id, at + 1).unwrap();
+        }
+        assert_eq!(main.spans().len(), 4);
+        assert_eq!(w.reserved_bytes(), budget);
         println!(
             "{mode:?} smoke={smoke} recording={} peak={budget} text_budget={}",
             w.recording_bytes(),

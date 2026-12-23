@@ -585,6 +585,27 @@ fn complete_window(s: &mut Session) {
     response(false);
 }
 #[test]
+fn frame_window_budget_at_density_host_record() {
+    let dir = tempdir().unwrap();
+    let mut s = synthetic(dir.path());
+    s.finish(Reason::Incomplete).unwrap();
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join("logs/frame-host-v1.jsonl")).unwrap())
+            .unwrap();
+    let budget = &record["memory_budget"];
+    // Runtime hash and three components with 3, 3 and 5 byte IDs.
+    assert_eq!(budget["component_bytes"], 282);
+    assert_eq!(budget["component_limit_bytes"], s.window.component_budget());
+    assert_eq!(
+        budget["recording_bytes"],
+        s.window.recording_bytes() + 4 * 282
+    );
+    assert_eq!(budget["export_bytes"], s.window.reserved_bytes() + 24 * 282);
+    assert_eq!(budget["storage_limit_bytes"], 1 << 20);
+    assert_eq!(budget["heap"]["unavailable"], "before_unavailable");
+}
+
+#[test]
 fn frame_evidence_round_trip() {
     isolated_owner(|| {
         let host = "logs/frame-host-v1.jsonl";

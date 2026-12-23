@@ -17,11 +17,11 @@ import nx_profiles
 import nx_frame_clocks as clocks_api
 
 from atlas_bench import launch_files
-from nx_frame_evidence import COUNT_FIELDS, MOD_CALL, external_attempts, u64
+from nx_frame_evidence import COUNT_FIELDS, MOD_CALL, SERVER_WAIT, external_attempts, u64
 from nx_frame_html import render_run
 from nx_frame_run import Inspection, inspect_run, summarize
 from nx_frame_timing import FrameTiming
-from nx_frames import MEASURED, SAMPLE_ERRORS, WRAPPERS, Trace
+from nx_frames import MEASURED, SAMPLE_ERRORS, SNAPSHOT, WRAPPERS, Trace
 
 # Wire values from frame_bench/spans.rs. The gaps are reserved.
 PHASES = {
@@ -297,6 +297,23 @@ def clock_fields(clocks):
     return data
 
 
+def snapshot_costs(trace):
+    """Count only the outermost ServerWait under each snapshot."""
+    waits = Counter()
+    for span in trace.spans.values():
+        if span.phase != SERVER_WAIT:
+            continue
+        parent = trace.spans.get(span.parent_id)
+        while parent and parent.phase not in (SNAPSHOT, SERVER_WAIT):
+            parent = trace.spans.get(parent.parent_id)
+        if parent and parent.phase == SNAPSHOT:
+            waits[parent.id] += span.end_us - span.start_us
+    return [dict(ordinal=c.ordinal, span_id=c.span_id,
+                 duration_us=trace.spans[c.span_id].end_us - trace.spans[c.span_id].start_us,
+                 server_wait_us=waits.get(c.span_id)) for c in trace.checks
+            if c.stage == "snapshot" and c.span_id in trace.spans]
+
+
 def metadata(run, trace, clocks):
     summary = dict(run.check)
     for key in FLAGS:
@@ -336,6 +353,7 @@ def metadata(run, trace, clocks):
         if header:
             summary["buffer_fill"] = {k: fraction(summary["peaks"][k], cap)
                                       for k, cap in summary["capacities"].items()}
+    summary["snapshot_costs"] = snapshot_costs(trace) if trace.complete else []
     summary["snapshots"] = [
         dict(ordinal=c.ordinal, at_us=c.at_us, status=c.status, span_id=c.span_id,
              end_us=trace.spans[c.span_id].end_us if c.span_id in trace.spans else None)

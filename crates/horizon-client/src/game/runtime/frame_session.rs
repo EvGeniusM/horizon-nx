@@ -84,6 +84,7 @@ pub(super) struct Failure {
 
 pub(super) struct Session {
     pub(super) evidence: Option<Evidence>,
+    heap_before: Option<frame_evidence::HeapPeak>,
     pub(super) input: PadObservation,
     pub(super) failure: Option<Failure>,
     result: PathBuf,
@@ -162,7 +163,7 @@ pub(super) fn record_startup_failure(
         stage: FailureStage::Setup,
         code,
     });
-    frame_evidence::write_once(result, &evidence, mode, None)
+    frame_evidence::write_once(result, &evidence, mode, None, None)
 }
 
 #[cfg(target_os = "horizon")]
@@ -216,6 +217,7 @@ impl Session {
     ) -> Self {
         Self {
             evidence: None,
+            heap_before: frame_evidence::frame_heap_peak(),
             input: PadObservation::Unavailable,
             failure: None,
             result,
@@ -979,8 +981,14 @@ impl Session {
                         gpu_coverage: self.gpu_coverage,
                         snapshots,
                     });
-            frame_evidence::write_once(&self.result, e, self.window.mode, detail)
-                .inspect_err(|err| log::error!("Atlas Bench host record failed: {err}"))?;
+            frame_evidence::write_once(
+                &self.result,
+                e,
+                self.window.mode,
+                detail,
+                Some((&self.window, self.heap_before)),
+            )
+            .inspect_err(|err| log::error!("Atlas Bench host record failed: {err}"))?;
         }
         csv?;
         if self.opened && reason == Reason::Complete && self.failure.is_none() {
