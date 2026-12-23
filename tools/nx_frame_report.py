@@ -14,6 +14,7 @@ import sys
 import tempfile
 
 import nx_profiles
+import nx_frame_clocks as clocks_api
 
 from atlas_bench import launch_files
 from nx_frame_evidence import COUNT_FIELDS, MOD_CALL, external_attempts, u64
@@ -283,11 +284,14 @@ def clock_fields(clocks):
     data = fields(clocks, "capture start_us end_us verified stable throttled evidence_sha256")
     for key in ("source", "device", "console_mode", "cache"):
         value = clocks.get(key)
-        if isinstance(value, str) and re.fullmatch(r"[\w .()+-]+", value):
+        if clocks_api.label(value):
             data[key] = value
+    reference = clocks_api.public_reference(clocks.get("reference"))
+    if reference:
+        data["reference"] = reference
     values = clocks.get("mhz")
     if (isinstance(values, (tuple, list)) and len(values) == 3
-            and all(isinstance(v, str) and re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", v) for v in values)):
+            and all(clocks_api.mhz(v) for v in values)):
         data["mhz"] = list(values)
     return data
 
@@ -410,7 +414,16 @@ def main(argv=None):
     parser.add_argument("result", type=Path)
     parser.add_argument("--template", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--clocks", nargs=3, metavar=("CPU", "GPU", "RAM"), help="observed MHz")
+    parser.add_argument("--clock-source", metavar="NAME", help="source of the observed MHz")
     args = parser.parse_args(argv)
+    clocks = None
+    if args.clocks is not None or args.clock_source is not None:
+        if not args.clocks or not clocks_api.label(args.clock_source):
+            parser.error("supply --clocks CPU GPU RAM with --clock-source NAME (a public label)")
+        if not all(clocks_api.mhz(v) for v in args.clocks):
+            parser.error("expected three positive decimal values in MHz")
+        clocks = dict(mhz=args.clocks, source=args.clock_source, verified=False)
     try:
         if any(".." in path.parts for path in (args.result, args.template)):
             raise ValueError("expected direct input paths")
@@ -419,7 +432,7 @@ def main(argv=None):
             run = inspect_run(args.result, args.template)
             if run.template is None or any(e.startswith("result:") for e in run.check["errors"]):
                 raise ValueError("unsafe or unreadable result directory or invalid template")
-            write_bundle(build_report(run), stage)
+            write_bundle(build_report(run, clocks=clocks), stage)
         return int(not run.check["valid"])
     except (OSError, ValueError) as error:
         print(f"frames-report: {error}", file=sys.stderr)

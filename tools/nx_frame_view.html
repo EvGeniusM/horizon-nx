@@ -197,6 +197,7 @@ function summary() {
     s.smoke && "Короткий прогон", s.calibration?.kind === "pilot" && "Пилот",
     components || "Состав не установлен", o?.render_path, o?.backend,
     "Пробы " + show(s.probes), "Частоты CPU / GPU / память " + frequency,
+    clock?.verified === true ? "частоты подтверждены" : "частоты не подтверждены",
     "Источник " + show(clock?.source), "Охват GPU " + state(s.gpu_scheme === "disabled" ? "disabled" : o?.gpu_coverage)
   ].filter(Boolean).join(" · ");
   describe("Проверки", {завершён:s.complete, корректен:s.valid, подтверждён:s.evidence_verified,
