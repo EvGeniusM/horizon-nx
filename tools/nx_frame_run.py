@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from dataclasses import dataclass
 import json
 import math
 import re
@@ -12,8 +13,8 @@ import nx_profiles
 from nx_frame_evidence import (
     HOST_LOG, external_attempts, identity_errors, object_fields, read_evidence, valid_failure, validate_evidence,
 )
-from nx_frame_timing import breakdown
-from nx_frames import read_trace
+from nx_frame_timing import Breakdown, breakdown
+from nx_frames import Trace, read_trace
 
 
 def read_object(path):
@@ -121,7 +122,19 @@ def summarize(timing, errors):
                 long=group(timing.long, [f for f in timing.frames if f.wall_us >= timing.p95_us]))
 
 
-def check_run(result: Path, template: Path) -> dict:
+@dataclass(frozen=True)
+class Inspection:
+    """One validation pass. Evidence belongs to this capture, even on setup failure."""
+
+    check: dict
+    template: dict | None
+    meta: dict | None = None
+    evidence: dict | None = None
+    trace: Trace | None = None
+    timing: Breakdown | None = None
+
+
+def inspect_run(result: Path, template: Path) -> Inspection:
     result = result.absolute()
     errors = set()
     report = dict(capture=result.name, variant=None, smoke=None, frames=0, duration_us=None,
@@ -143,7 +156,7 @@ def check_run(result: Path, template: Path) -> dict:
     # Reject symlinks and special files before passing paths to ordinary readers.
     inventory = inspect("result", lambda: nx_profiles.inventory(result))
     if inventory is None:
-        return dict(report, valid=False, errors=sorted(errors))
+        return Inspection(dict(report, valid=False, errors=sorted(errors)), expected)
     files = inventory["files"]
     for path in files:
         if path != "frames-v1.csv" and path.lower().endswith((".hzperf", ".csv", "cpu-profile.txt")):
@@ -186,6 +199,7 @@ def check_run(result: Path, template: Path) -> dict:
     digest = inspect("bench.json", lambda: bench.digest(manifest))
     capture = meta["capture"] if meta else result.name
     trace = inspect(csv.name, lambda: read_trace(csv, run_id=capture, manifest_sha256=digest or ""))
+    timing = None
     if trace:
         report.update(frames=len(trace.frames), complete=trace.complete)
         errors.update(f"{csv.name}:{i.line}: {i.code}" for i in trace.issues)
@@ -200,11 +214,12 @@ def check_run(result: Path, template: Path) -> dict:
             if trace.run.mode != "performance":
                 report.update(mode=trace.run.mode, snapshots_ok=0, cpu=trace.run.cpu_source,
                               epsilon_us=trace.run.epsilon_us, freq_hz=trace.run.freq_hz)
-                if trace.complete:
-                    timing = inspect("breakdown", lambda: breakdown(trace))
-                    if timing:
-                        report.update(summarize(timing, errors))
+            if trace.complete:
+                timing = inspect("breakdown", lambda: breakdown(trace))
+                if timing and trace.run.mode != "performance":
+                    report.update(summarize(timing, errors))
 
+    evidence = None
     if expected and "frame_evidence" in expected["build"]:
         if log is not None:
             errors.update(f"latest.log: {issue}" for issue in external_attempts(log, emulator=False))
@@ -216,6 +231,7 @@ def check_run(result: Path, template: Path) -> dict:
             if identity:
                 errors.update(identity)
             elif identity is not None:
+                evidence = record
                 if record.get("input") in ("neutral", "active", "unavailable"):
                     report["input"] = record["input"]
                 if report["input"] == "unavailable":
@@ -235,7 +251,12 @@ def check_run(result: Path, template: Path) -> dict:
                           and report["input"] == "neutral"
                           and (meta["mode"] == "performance"
                                or report["calibration"]["kind"] == "fixed" and report["cpu_complete"]))
-    return dict(report, valid=not errors, errors=sorted(errors))
+    report.update(valid=not errors, errors=sorted(errors))
+    return Inspection(report, expected, meta, evidence, trace, timing)
+
+
+def check_run(result: Path, template: Path) -> dict:
+    return inspect_run(result, template).check
 
 
 def main():
