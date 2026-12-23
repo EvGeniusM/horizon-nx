@@ -1,5 +1,6 @@
 """NX checks use local fixtures, never the developer's packages or console."""
 import csv
+from html.parser import HTMLParser
 import io
 import json
 from contextlib import redirect_stderr
@@ -20,6 +21,7 @@ try:
     import nx
     import nx_build
     import nx_frame_report
+    import nx_frame_html
     from nx_frame_fixtures import FrameFixture
     import test_ryujinx
     import test_atlas_bench
@@ -55,6 +57,53 @@ class NxTools(unittest.TestCase):
                 self.assertEqual(help_text.returncode, 0, help_text.stderr)
                 self.assertIn(option, help_text.stdout)
         self.assertEqual(self.cli("bench", "frames-series", "reserve", "missing").returncode, 2)
+
+    def test_frame_compare_cli(self):
+        help_text = self.cli("bench", "frames-compare", "--help")
+        self.assertEqual(help_text.returncode, 0, help_text.stderr)
+        self.assertIn("--out", help_text.stdout)
+        self.assertEqual(self.cli("bench", "frames-compare", "--out", "summary").returncode, 2)
+        self.assertFalse((self.root / "summary").exists())
+
+    def test_comparison_links_and_unsafe_diagnostics(self):
+        class Page(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                if tag == "a":
+                    links.append(dict(attrs)["href"])
+                tags.add(tag)
+
+            def handle_data(self, data):
+                parts.append(data)
+
+        links, tags, parts = [], set(), []
+        capture = "dense_A_" + "a" * 32
+        unsafe = '<img src="https://invalid.local"><script>alert(1)</script>'
+        run = dict(capture=capture, name="A", p95_us=30000, fps=30, position=1, report=True)
+        pair = dict(pair=1, order="AP", left=run, right=None, delta_us=None, loss_pct=None)
+        excluded = dict(capture="../other", position=2, reason=unsafe, report=True)
+        group = dict(kind="atlas", series_id="test", complete=False, valid=False, errors=[unsafe],
+                     pairs=[pair], summary=None, qualification=None, excluded=[excluded])
+        data = dict(series=[group], missing=["frames", "memory"], delivery_complete=False)
+        Page().feed(nx_frame_html.render_comparison(data))
+        self.assertFalse(tags & {"img", "script", "iframe"})
+        self.assertEqual([link for link in links if link.startswith("runs/")],
+                         [f"runs/{capture}/index.html"])
+        self.assertIn(unsafe, "".join(parts))
+        self.assertIn(capture, "".join(parts))
+
+    def test_comparison_distinguishes_invalid_and_interrupted_series(self):
+        group = dict(kind="atlas", series_id="", complete=None, valid=False, pairs=[], excluded=[],
+                     errors=["position 3: changed inventory_sha256"], qualification=None)
+        data = dict(series=[group], missing=["frames", "memory"], delivery_complete=False)
+        failed = nx_frame_html.render_comparison(data)
+        self.assertIn("Не удалось проверить серию", failed)
+        self.assertNotIn("Серия не завершена", failed)
+        self.assertNotIn("Требуется проверка", failed)
+        group.update(complete=False, errors=["incomplete at position 1"],
+                     qualification=dict(capture_ready=True, cpu_calibrated=True, memory_verified=False))
+        interrupted = nx_frame_html.render_comparison(data)
+        self.assertIn("Серия не завершена", interrupted)
+        self.assertIn("пик и запас памяти", interrupted)
 
     def test_missing_checkout_never_uses_parent_repository(self):
         result = self.cli("status", "--json")

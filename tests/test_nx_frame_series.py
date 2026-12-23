@@ -305,6 +305,15 @@ class FrameSeries(SeriesFixture, unittest.TestCase):
                 self.assertFalse((folder / "extra").exists())
                 self.assertFalse(series.status(dest)["open"])
 
+    def test_status_checks_order_even_before_first_launch(self):
+        folder = self.trial("atlas", 0)
+        plan = folder / "plan.json"
+        write(plan, json.loads(plan.read_bytes()) | {"order": []})
+        (folder / "plan.sha256").write_text(bench.digest(plan))
+        with self.assertRaisesRegex(ValueError, "order"):
+            series.status(folder)
+        self.assertEqual(list((folder / "journal").iterdir()), [])
+
     def test_raw_hashes(self):
         dest = self.trial("atlas", 2)
         before, _, _ = self.launch("P")

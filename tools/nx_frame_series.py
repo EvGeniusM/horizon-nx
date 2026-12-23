@@ -267,6 +267,7 @@ def load_plan(series: Path) -> dict:
         sha = digest(path)
         require(stream.read() == sha.encode(), "plan.json SHA-256 mismatch")
     plan = read_object(path)
+    require(plan.get("order") == ORDER, "invalid order or sides")
     root = Path(plan["root"])
     require(root in series.parents and ".." not in series.parts, "series outside frozen root")
     for name, checksum in plan["files"].items():
