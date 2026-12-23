@@ -290,6 +290,15 @@ def clock_fields(clocks):
     reference = clocks_api.public_reference(clocks.get("reference"))
     if reference:
         data["reference"] = reference
+    samples = clocks.get("hoc")
+    if isinstance(samples, dict):
+        details = {key: samples[key] for key in ("samples", "max_gap_ms", "soc_max_millic", "min_avg_mw")
+                   if type(samples.get(key)) is int}
+        for key in ("real_min_hz", "real_max_hz", "real_sum_hz"):
+            values = samples.get(key)
+            if isinstance(values, list) and len(values) == 3 and all(type(v) is int for v in values):
+                details[key] = values
+        data["hoc"] = details
     values = clocks.get("mhz")
     if (isinstance(values, (tuple, list)) and len(values) == 3
             and all(clocks_api.mhz(v) for v in values)):

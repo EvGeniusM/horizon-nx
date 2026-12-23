@@ -193,10 +193,19 @@ function summary() {
   const o = s.observed, clock = s.clocks;
   const components = o?.components?.map(c => c.id).join(", ");
   const frequency = clock?.mhz ? clock.mhz.join(" / ") + " МГц" : "нет данных";
+  const hoc = clock?.hoc;
+  const mhz = hz => (hz / 1e6).toFixed(6).replace(/\.?0+$/, "").replace(".", ",");
+  const ranges = hoc?.real_min_hz?.map((lo, i) => {
+    const hi = hoc.real_max_hz[i];
+    return lo === hi ? mhz(lo) : mhz(lo) + "–" + mhz(hi);
+  });
   el("conditions").textContent = [
     s.smoke && "Короткий прогон", s.calibration?.kind === "pilot" && "Пилот",
     components || "Состав не установлен", o?.render_path, o?.backend,
-    "Пробы " + show(s.probes), "Частоты CPU / GPU / память " + frequency,
+    "Пробы " + show(s.probes), (hoc ? "Системные частоты" : "Частоты") + " CPU / GPU / память " + frequency,
+    ranges && "Датчики HOC " + ranges.join(" / ") + " МГц",
+    hoc && hoc.samples + " отсчётов, наибольший интервал " + hoc.max_gap_ms + " мс",
+    hoc && "Показания могут повторяться. В CSV нет флага троттлинга",
     clock?.verified === true ? "частоты подтверждены" : "частоты не подтверждены",
     "Источник " + show(clock?.source), "Охват GPU " + state(s.gpu_scheme === "disabled" ? "disabled" : o?.gpu_coverage)
   ].filter(Boolean).join(" · ");

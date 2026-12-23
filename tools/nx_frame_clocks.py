@@ -3,6 +3,7 @@
 from decimal import Decimal, localcontext
 import re
 
+import nx_frame_hoc as hoc
 from nx_frame_evidence import check_pilot
 from nx_frame_run import Inspection
 
@@ -50,7 +51,7 @@ def public_reference(reference):
     return result
 
 
-def clock_check(reference: dict, observation: dict, run: Inspection) -> dict:
+def clock_check(reference: dict, observation: dict, run: Inspection, *, samples=None) -> dict:
     """Compare one observation to the frozen reference. The series checks the evidence file."""
     errors = []
     if not isinstance(reference, dict) or not isinstance(observation, dict):
@@ -109,6 +110,11 @@ def clock_check(reference: dict, observation: dict, run: Inspection) -> dict:
     public = {key: observation.get(key) for key in (
         "capture", "start_us", "end_us", "device", "console_mode", "cache", "source",
         "mhz", "stable", "throttled", "evidence_sha256")}
+    if reference.get("method") == hoc.METHOD:
+        if not samples or any(key not in observation for key in ("profile", "method")):
+            errors.append(reason("missing_hoc_evidence", "hoc", None))
+        else:
+            public["hoc"] = samples
     return dict(public, verified=not errors, errors=errors, reference=public_reference(reference))
 
 

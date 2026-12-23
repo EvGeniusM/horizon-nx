@@ -13,6 +13,7 @@ import tempfile
 import atlas_bench as bench
 import atlas_farm
 import nx_frame_clocks as clocks
+import nx_frame_hoc as hoc
 from nx_frame_evidence import HOST_LOG
 from nx_frame_report import build_report, publish_directory
 from nx_frame_run import Inspection, immutable, inspect_run, read_object, verified_template
@@ -187,7 +188,7 @@ def pilot_summary(root, paths, side, conditions, previous_ids):
     reference = conditions["clocks"]
     if side["name"] == "F" and observation.get("cache") == "cold":
         reference = dict(reference, cache="cold")
-    verify_conditions(run, result, observation, reference, conditions["graphics"])
+    readings = verify_conditions(root, pending | entry, run, result, observation, reference, conditions["graphics"])
 
     host = run.evidence
     budget = check.get("memory_budget")
@@ -205,6 +206,8 @@ def pilot_summary(root, paths, side, conditions, previous_ids):
                    start_us=host["start_us"], end_us=host["end_us"], memory_budget=budget,
                    cpu=host["cpu"], gpu=host["gpu"], gpu_coverage=host["gpu_coverage"],
                    issues=issues, **result_hashes(result))
+    if "hoc" in readings:
+        summary["hoc"] = readings["hoc"]
     if side["name"] != "P":
         # The reader reconciles rows and zero-duration calls with the lane totals.
         phases = {5, 44, 45, 46, 47}
@@ -241,6 +244,9 @@ def qualification_inputs(root, cfg, conditions):
         require(common is None or encode(common) == encode(data), "different pilot inputs")
         common = data
         pilot, sample, previous_ids = pilot_summary(root, paths, side, conditions, previous_ids)
+        if "hoc" in pilot:
+            require(not any(hoc.overlaps(p["hoc"]["window_ms"], pilot["hoc"]["window_ms"]) for p in pilots),
+                    "HOC: reused pilot window")
         pilots.append(pilot)
         if name != "P":
             detailed.append(sample)
@@ -289,6 +295,8 @@ def validate_conditions(conditions):
                                        or (method == "nearest" and clocks.mhz(step)))
                     for v, method, step in zip(ref["mhz"], ref["rounding"], ref["step_mhz"])),
             "invalid clocks reference")
+    if ref["method"].startswith("hoc-csv") or "title_id" in ref or "utc_offset_minutes" in ref:
+        hoc.validate(ref)
 
 
 def make_plan(config):
@@ -426,10 +434,12 @@ def ids(values):
     return set(values)
 
 
-def reservation(root, current, path):
+def reservation(root, current, path, reference=None):
     name = relative(root, path)
     data = read_object(path)
     ids(data["ids"])
+    if reference and reference["method"] == hoc.METHOD:
+        hoc.preflight(reference, data.get("hoc"))
     require(data["profile_sha256"] == current["profile_sha256"], "before profile_sha256 mismatch")
     return dict(current, status="reserved", before=data["ids"], before_path=name, before_sha256=digest(path))
 
@@ -471,12 +481,32 @@ def remember_result(root, series, result, entry):
     entry.update(result_hashes(result))
 
 
-def verify_conditions(run, result, observation, reference, graphics):
-    readings = clocks.clock_check(reference, observation, run)
+def checked_clocks(root, entry, run, result, observation, reference):
+    samples = None
+    if reference["method"] == hoc.METHOD:
+        before = local(root, entry["before_path"])
+        require(digest(before) == entry["before_sha256"], "HOC: changed preflight")
+        folder = local(root, entry["observation_path"]).parent
+        after = read_object(folder / "after.json")
+        require(after["ids"] == observation["after"] and after.get("throttled") is observation.get("throttled"),
+                "HOC: inconsistent post-run review")
+        source = local(folder, observation["evidence"])
+        with profiles.local_file(source) as stream:
+            raw = stream.read()
+        require(hashlib.sha256(raw).hexdigest() == observation["evidence_sha256"], "HOC: changed CSV")
+        require(run.trace is not None, "HOC: missing trace")
+        samples = hoc.measure(reference, read_object(before).get("hoc"), raw,
+                              bench.read_log(result / "logs/latest.log"), run.trace.run)
+    return clocks.clock_check(reference, observation, run, samples=samples)
+
+
+def verify_conditions(root, entry, run, result, observation, reference, graphics):
+    readings = checked_clocks(root, entry, run, result, observation, reference)
     require(readings["verified"], f"clock errors: {readings['errors']}")
     settings = clocks.world_settings(bench.read_log(result / "logs/latest.log"))
     require(settings["verified"] and encode(settings["settings"]) == encode(graphics),
             "graphics mismatch")
+    return readings
 
 
 def binding(series, plan, pending, result, path, used):
@@ -497,7 +527,11 @@ def binding(series, plan, pending, result, path, used):
                     "calibration mismatch")
         entry.update(stage="conditions")
         conditions = plan["conditions"]
-        verify_conditions(run, result, observation, conditions["clocks"], conditions["graphics"])
+        readings = verify_conditions(root, entry, run, result, observation, conditions["clocks"], conditions["graphics"])
+        if "hoc" in readings:
+            window = readings["hoc"]["window_ms"]
+            hoc.check_window(window, used)
+            entry["hoc_window_ms"] = window
         entry.update(status="accepted", stage="verified", capture=result.name)
     except INVALID as exc:
         entry.update(reason=str(exc))
@@ -540,6 +574,9 @@ def replay(series):
     root = Path(plan["root"])
     used = {value for pilot in plan["qualification"]["pilots"]
             for value in (pilot["capture"], pilot["trace_sha256"])}
+    reference = plan["conditions"]["clocks"]
+    if reference["method"] == hoc.METHOD:
+        used.update(tuple(p["hoc"]["window_ms"]) for p in plan["qualification"]["pilots"])
     position = attempt = 1
     pending = None
     slots = []
@@ -556,13 +593,17 @@ def replay(series):
         template = local(root, plan[expected["side"]]["template"])
         result = observation = None
         if pending is None:
-            pending = reservation(root, expected, local(root, data["before_path"]))
+            pending = reservation(root, expected, local(root, data["before_path"]), reference)
             require(encode(data) == encode(pending), f"invalid reservation at position {position}")
         else:
             result, observation = replay_close(root, pending, data, used)
             if data["status"] == "accepted":
                 require(observation and data["stage"] == "verified" and data["capture"] == result.name
                         and data["trace_sha256"] and data["trace_sha256"] not in used, "invalid accepted launch")
+                if reference["method"] == hoc.METHOD:
+                    window = data["hoc_window_ms"]
+                    hoc.check_window(window, used)
+                    used.add(tuple(window))
                 if position % 2 == 0:
                     attempt = 1
                 position += 1
@@ -620,7 +661,8 @@ def reserve(series: Path, before: Path) -> dict:
     side = plan[current["side"]]
     template = local(Path(plan["root"]), side["template"])
     require(encode(verified_template(template)) == encode(side["meta"]), "changed RUN")
-    return append(series, count, reservation(Path(plan["root"]), current, before.absolute()))
+    entry = reservation(Path(plan["root"]), current, before.absolute(), plan["conditions"]["clocks"])
+    return append(series, count, entry)
 
 
 def reject(series: Path, reason: str, after: Path) -> dict:
@@ -637,9 +679,44 @@ def bind(series: Path, result: Path, observation: Path) -> dict:
     return append(series, count, binding(series, plan, pending, result.absolute(), observation.absolute(), used))
 
 
+def observe_hoc(result, template, conditions, attempt, write):
+    """Preview a new observation. Publication also requires separate throttle review."""
+    attempt = attempt.absolute()
+    conditions = read_object(conditions.absolute())
+    validate_conditions(conditions)
+    ref = conditions["clocks"]
+    hoc.validate(ref)
+    before, after = read_object(attempt / "before.json"), read_object(attempt / "after.json")
+    if before["hoc"]["clocks"].get("cache") == "cold":
+        ref = dict(ref, cache="cold")
+    previous, present = ids(before["ids"]), ids(after["ids"])
+    require(previous <= present and present - previous == {result.name}, "expected one matching new ID")
+    run = inspect_run(result.absolute(), template.absolute())
+    require(run.trace and run.check["valid"] and run.check["complete"], "invalid capture")
+    profile = before["profile_sha256"]
+    require(re.fullmatch("[a-f0-9]{64}", profile), "invalid profile hash")
+    evidence = "hoc-context.csv"
+    observation = dict(ref, capture=result.name, start_us=run.trace.run.start_us, end_us=run.trace.run.end_us,
+                       after=after["ids"], profile_sha256=profile, stable=True, throttled=after.get("throttled"),
+                       evidence=evidence, evidence_sha256=digest(attempt / evidence))
+    entry = dict(before_path="before.json", before_sha256=digest(attempt / "before.json"),
+                 observation_path="observation.json")
+    readings = checked_clocks(attempt, entry, run, result.absolute(), observation, ref)
+    if write:
+        require(readings["verified"], f"clock errors: {readings['errors']}")
+        profiles.write(attempt / "observation.json", encode(observation))
+    return readings
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
+    cmd = commands.add_parser("hoc", help="check the new samples in a Lite HOC log")
+    cmd.add_argument("result", type=Path, metavar="RESULT")
+    cmd.add_argument("--template", type=Path, required=True)
+    cmd.add_argument("--conditions", type=Path, required=True)
+    cmd.add_argument("--attempt", type=Path, required=True)
+    cmd.add_argument("--write", action="store_true", help="create observation.json after throttle review")
     for name in ("qualify", "freeze"):
         cmd = commands.add_parser(name)
         cmd.add_argument("config", type=Path, metavar="CONFIG")
@@ -658,7 +735,8 @@ def main(argv=None):
     args = vars(parser.parse_args(argv))
     action = args.pop("action")
     try:
-        fn = dict(qualify=qualify, freeze=freeze, reserve=reserve, bind=bind, reject=reject, status=status)[action]
+        fn = dict(hoc=observe_hoc, qualify=qualify, freeze=freeze, reserve=reserve,
+                  bind=bind, reject=reject, status=status)[action]
         response = fn(**args)
         print(encode(response).decode())
         if action == "qualify":

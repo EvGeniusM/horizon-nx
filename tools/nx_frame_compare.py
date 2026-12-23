@@ -86,7 +86,10 @@ def facts(path, template, runs, *, plan=None, slot=None):
     issues = []
     if slot is not None:
         conditions = plan["conditions"]
-        readings = journal.clocks.clock_check(conditions["clocks"], slot.observation, run)
+        readings = journal.checked_clocks(Path(plan["root"]), slot.record, run, path,
+                                          slot.observation, conditions["clocks"])
+        if "hoc" in readings and readings["hoc"]["window_ms"] != slot.record.get("hoc_window_ms"):
+            issues.append("HOC window mismatch")
         if not readings["verified"]:
             issues.extend("clocks " + e["field"] for e in readings["errors"])
         settings = journal.clocks.world_settings(journal.bench.read_log(path / "logs/latest.log"))
@@ -190,7 +193,7 @@ def compare_all(paths, runs=None):
     items, plans = [], []
     pilots, launches = {}, {}
     retired = set()
-    sources, excluded = [], []
+    sources, excluded, windows = [], [], []
     for path in paths:
         path = path.absolute()
         item = dict(kind="unknown", series_id="", complete=None, valid=False, errors=[], pairs=[],
@@ -227,6 +230,8 @@ def compare_all(paths, runs=None):
                 item["errors"].append("different pilot inventory")
         collect(item, plan, slots, runs)
         for slot in slots:
+            if slot.status in ("accepted", "superseded") and plan["conditions"]["clocks"]["method"] == journal.hoc.METHOD:
+                windows.append((item, slot.position, slot.record["hoc_window_ms"]))
             if slot.status in ("rejected", "superseded"):
                 excluded.append((item, slot.result, slot.template, exclusion(slot), slot.position))
             if slot.status == "rejected":
@@ -254,6 +259,10 @@ def compare_all(paths, runs=None):
             if journal.encode(left[field]) != journal.encode(right[field]):
                 for target in (a, b):
                     target["errors"].append("different " + field)
+    for (a, pos_a, first), (b, pos_b, second) in combinations(windows, 2):
+        if journal.hoc.overlaps(first, second):
+            for target, pos in ((a, pos_a), (b, pos_b)):
+                target["errors"].append(f"position {pos}: repeated HOC window")
     unavailable = retired | {value for key in pilots for value in key}
     for (field, value), entries in launches.items():
         for item, pos in entries:
