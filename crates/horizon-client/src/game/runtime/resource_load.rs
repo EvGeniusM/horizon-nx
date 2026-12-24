@@ -811,7 +811,10 @@ pub(super) fn load_resources(
     let rest_loader = if menu {
         let resources = resources.clone();
         let resource_root = resolved.clone();
-        let vanilla_root = vanilla_root.to_owned();
+        let cache_target = crate::entry::runtime_environment::prepared_cache_target(
+            vanilla_root,
+            horizon_hooks::native::installed().is_some(),
+        );
         let entity_models = entity_models.clone();
         let rest_progress = progress.clone();
         let progress = progress.clone();
@@ -843,7 +846,9 @@ pub(super) fn load_resources(
                     started.elapsed().as_millis()
                 );
                 progress.check().map_err(|error| error.to_string())?;
-                write_prepared_files(vanilla_root);
+                if let Some(target) = cache_target {
+                    write_prepared_files(target);
+                }
                 Ok(())
             })?;
         Some(WorldRestLoader {

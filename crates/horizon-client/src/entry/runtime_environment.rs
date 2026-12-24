@@ -123,19 +123,41 @@ fn native_profile(
     Ok(root)
 }
 
+const SHARED_RESOURCES: &str = "sdmc:/switch/Horizon/resources";
+
+#[cfg(any(test, target_os = "horizon"))]
+fn native_launch(root: &std::path::Path) -> crate::Result<LaunchArguments> {
+    // Share only the prepared game resources. Never inherit a launcher home,
+    // a game directory, a session file or any other arguments from the main install.
+    let shared = ["--resources", SHARED_RESOURCES];
+    let args = match std::fs::read_to_string(root.join("args.txt")) {
+        Ok(text) if text.split_whitespace().eq(shared) => Some(shared),
+        Ok(_) => return Err("unsupported native profile args.txt".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    Ok(LaunchArguments::parse(
+        args.into_iter().flatten().map(str::to_owned),
+        root,
+        std::path::Path::new("."),
+        None,
+    )?)
+}
+
+/// A native profile can read an existing index but must never rebuild the main installation's.
+pub(crate) fn prepared_cache_target(
+    root: &std::path::Path,
+    native: bool,
+) -> Option<std::path::PathBuf> {
+    (!native || root != std::path::Path::new(SHARED_RESOURCES)).then(|| root.to_owned())
+}
+
 #[cfg(target_os = "horizon")]
 pub(super) fn switch_launch_arguments() -> crate::Result<LaunchArguments> {
     if let Some(registry) = horizon_hooks::native::installed() {
         let dir = horizon_nx::nro_dir();
         let root = native_profile(dir.as_deref(), registry.resources())?;
-        // Never inherit a launcher home, fallback cwd or game-dir override.
-        // The pilot owns only the directory with its explicit profile marker.
-        return Ok(LaunchArguments::parse(
-            std::iter::empty(),
-            root,
-            std::path::Path::new("."),
-            None,
-        )?);
+        return native_launch(root);
     }
     let dir = executable_dir()?;
     let mut file_args = Vec::new();
@@ -384,4 +406,35 @@ fn native_profile_requires_marker() {
         dir.path()
     );
     assert!(native_profile(root, ["../"].into_iter()).is_err());
+}
+
+#[test]
+fn native_profile_shares_only_resources() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let args = root.join("args.txt");
+    assert!(native_launch(root).unwrap().rest.is_empty());
+    let resources = "sdmc:/switch/Horizon/resources";
+    std::fs::write(&args, format!("--resources {resources}\n")).unwrap();
+    let launch = native_launch(root).unwrap();
+    assert_eq!(launch.context.game_dir, root);
+    assert_eq!(launch.context.home, root);
+    assert!(launch.context.dev_mods.is_empty());
+    assert_eq!(
+        launch.rest,
+        [Argument::Value("--resources".into(), resources.into())]
+    );
+    let shared = std::path::Path::new(resources);
+    assert_eq!(prepared_cache_target(shared, true), None);
+    assert_eq!(
+        prepared_cache_target(shared, false).as_deref(),
+        Some(shared)
+    );
+    assert_eq!(prepared_cache_target(root, true).as_deref(), Some(root));
+    for extra in ["--game-dir ../Horizon", "--home ..", "--session-file token"] {
+        std::fs::write(&args, format!("--resources {resources} {extra}")).unwrap();
+        assert!(native_launch(root).is_err());
+    }
+    std::fs::write(&args, "--resources ../Horizon/saves").unwrap();
+    assert!(native_launch(root).is_err());
 }
