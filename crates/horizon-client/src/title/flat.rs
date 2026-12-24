@@ -10,7 +10,7 @@ use crate::{
     ui,
 };
 use horizon_assets::item_model::{DisplayContext, ItemEnv};
-use horizon_core::nbt::Tag;
+use horizon_core::{nbt::Tag, staged_root};
 use serde_json::Value;
 use std::{collections::BTreeSet, path::Path};
 
@@ -339,7 +339,7 @@ fn load(root: &Path) -> (Vec<Preset>, BTreeSet<String>, BTreeSet<String>) {
     let mut presets = Vec::new();
     let tag_path =
         root.join("data/minecraft/tags/worldgen/flat_level_generator_preset/visible.json");
-    if let Ok(text) = std::fs::read_to_string(tag_path)
+    if let Ok(text) = staged_root::read_to_string(tag_path)
         && let Ok(tag) = serde_json::from_str::<Value>(&text)
     {
         fn members(root: &Path, tag: &Value, active: &mut BTreeSet<String>) -> Vec<String> {
@@ -351,7 +351,7 @@ fn load(root: &Path) -> (Vec<Preset>, BTreeSet<String>, BTreeSet<String>) {
                 let file = root.join(format!(
                     "data/{namespace}/tags/worldgen/flat_level_generator_preset/{path}.json"
                 ));
-                let out = std::fs::read(file)
+                let out = staged_root::read(file)
                     .ok()
                     .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                     .map(|v| members(root, &v, active))
@@ -367,7 +367,7 @@ fn load(root: &Path) -> (Vec<Preset>, BTreeSet<String>, BTreeSet<String>) {
             let path = root.join(format!(
                 "data/{namespace}/worldgen/flat_level_generator_preset/{path}.json"
             ));
-            let Ok(text) = std::fs::read_to_string(path) else {
+            let Ok(text) = staged_root::read_to_string(path) else {
                 continue;
             };
             let Ok(value) = serde_json::from_str::<Value>(&text) else {
@@ -435,7 +435,7 @@ fn preset_settings(value: &Value) -> Option<FlatSettings> {
 }
 /// The ids of a registry in the prepared `registries.json`.
 fn registry_ids(root: &Path, registry: &str) -> BTreeSet<String> {
-    let Ok(text) = std::fs::read_to_string(root.join("registries.json")) else {
+    let Ok(text) = staged_root::read_to_string(root.join("registries.json")) else {
         return BTreeSet::new();
     };
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
@@ -449,7 +449,7 @@ fn registry_ids(root: &Path, registry: &str) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 fn json_keys(path: &Path) -> BTreeSet<String> {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = staged_root::read_to_string(path) else {
         return BTreeSet::new();
     };
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
@@ -1100,6 +1100,42 @@ mod tests {
     };
     use crate::item_render::ItemRenderer;
     use std::path::Path;
+
+    #[test]
+    fn sparse_world_creation_lists_base_biomes_and_flat_presets() {
+        let base = tempfile::tempdir().unwrap();
+        let staged = tempfile::tempdir().unwrap();
+        let write = |path: &str, data: &str| {
+            let path = base.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, data).unwrap();
+        };
+        write("worldgen/biomes.json", r#"{"minecraft:plains":{}}"#);
+        write(
+            "registries.json",
+            r#"{"minecraft:block":{"entries":{"minecraft:stone":{}}}}"#,
+        );
+        write(
+            "data/minecraft/tags/worldgen/flat_level_generator_preset/visible.json",
+            r##"{"values":["#minecraft:group"]}"##,
+        );
+        write(
+            "data/minecraft/tags/worldgen/flat_level_generator_preset/group.json",
+            r#"{"values":["minecraft:stone"]}"#,
+        );
+        write(
+            "data/minecraft/worldgen/flat_level_generator_preset/stone.json",
+            r#"{"settings":{"layers":[{"block":"minecraft:stone","height":2}]}}"#,
+        );
+        horizon_core::staged_root::register(staged.path(), base.path());
+        let buffet = crate::title::buffet::State::new(staged.path(), "minecraft:plains");
+        assert_eq!(buffet.selected(), Some(0));
+        let flat = State::new(staged.path(), None);
+        assert!(flat.biomes.contains("minecraft:plains"));
+        assert!(flat.blocks.contains("minecraft:stone"));
+        assert_eq!(flat.presets[0].id, "minecraft:stone");
+        assert_eq!(flat.presets[0].settings.layers[0].height, 2);
+    }
 
     /// Vanilla keeps the deleted row's position selected: the layer that slid
     /// into it, or the new last row when the last one was deleted, and nothing

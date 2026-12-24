@@ -206,7 +206,7 @@ fn sources_digest(root: &Path) -> io::Result<[u8; 32]> {
     // listing returns paths in whichever root holds each file (#12774).
     let mut fluids: Vec<PathBuf> =
         horizon_core::staged_root::read_dir(root.join("data/minecraft/tags/fluid"))?;
-    fluids.sort();
+    fluids.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
     paths.extend(fluids);
     paths_digest(root, &paths)
 }
@@ -246,9 +246,14 @@ fn hash_str(hasher: &mut Sha256, text: &str) {
 }
 
 fn hash_file(hasher: &mut Sha256, root: &Path, path: &Path) -> io::Result<()> {
-    let relative = path
-        .strip_prefix(root)
-        .map_err(|e| invalid(e.to_string()))?;
+    // Keep physical paths for metadata and reads, but hash the logical
+    // names so moving a fluid tag between layers leaves its key unchanged.
+    let relative = match path.strip_prefix(root) {
+        Ok(relative) => relative,
+        Err(error) => horizon_core::staged_root::base(root)
+            .and_then(|base| path.strip_prefix(base).ok())
+            .ok_or_else(|| invalid(error.to_string()))?,
+    };
     hash_str(hasher, &relative.to_string_lossy());
     let bytes = fs::read(path)?;
     hasher.update((bytes.len() as u64).to_le_bytes());
@@ -1018,6 +1023,27 @@ mod tests {
         fs::write(&tags, bytes).unwrap();
         assert_ne!(sources_digest(&root.0).unwrap(), first);
         assert_eq!(entries(), 2);
+    }
+
+    #[test]
+    fn sparse_fluid_tags_allow_a_snapshot_hit() {
+        let Some(root) = fixture() else {
+            return;
+        };
+        let dir = root.0.join("cache");
+        let base = root.0.with_extension("base");
+        let base = FixtureDir(base);
+        let fluid = "data/minecraft/tags/fluid";
+        std::fs::create_dir_all(base.0.join(fluid)).unwrap();
+        let registry = super::super::load_registry(&root.0).unwrap();
+        let built = super::super::load_uncached(&registry, &root.0).unwrap();
+        write(&dir, &registry, &root.0, &built).unwrap();
+        let water = "data/minecraft/tags/fluid/water.json";
+        fs::rename(root.0.join(water), base.0.join(water)).unwrap();
+        horizon_core::staged_root::register(&root.0, &base.0);
+        load_from(&dir, &registry, &root.0).expect("same logical sources in both roots");
+        fs::write(root.0.join(water), b"{}").unwrap();
+        assert!(load_from(&dir, &registry, &root.0).is_none());
     }
 
     #[test]

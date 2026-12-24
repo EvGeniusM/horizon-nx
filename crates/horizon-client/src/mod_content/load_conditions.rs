@@ -648,9 +648,23 @@ pub fn resource_root_with_conditions(
         }
     } else {
         // Code-only packages still own an inventory generation, but need no
-        // registry-table rewrite or content scan. Existing tables stay linked.
+        // registry-table rewrite or content scan. Full overlays link the tables.
         let base = super::overlay_base(base)?;
         let overlay = Overlay::new(&base, &out)?;
+        if overlay.sparse {
+            // The registry, collision, animation and worldgen loaders open
+            // these tables directly. Keep the same files as a content build
+            // without decoding or rewriting any of their rows.
+            for name in JSON_TABLES.iter().chain(&NBT_TABLES).chain(&TAG_BUNDLES) {
+                let source = base.join(name);
+                if source.try_exists()? {
+                    if let Some(parent) = Path::new(name).parent() {
+                        overlay.dir(parent)?;
+                    }
+                    fs::copy(source, out.join(name))?;
+                }
+            }
+        }
         overlay.write(
             horizon_mod_package::enabled::MARKER,
             &serde_json::to_vec(inventory)?,

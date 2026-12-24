@@ -7760,3 +7760,30 @@ fn sparse_roots_keep_base_resources_for_code_and_mixed_inventories() {
     }
     fs::remove_dir_all(scratch).unwrap();
 }
+
+#[test]
+#[ignore = "daily"]
+fn sparse_code_only_inventory_loads_client_and_world_tables() {
+    use horizon_mod_package::{enabled::EnabledMods, manifest::Side};
+
+    let Some(base) = prepared() else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let mods = [ContentMod {
+        id: "plain".into(),
+        content: Content::declared("plain"),
+        jars: Vec::new(),
+    }];
+    let inventory = EnabledMods::new([("plain".to_owned(), Side::Both)]);
+    let conditions = horizon_world::conditions::LoadConditions::new(inventory.server_ids());
+    assert!(!load_conditions::can_share_switch_tables(
+        &mods,
+        &inventory,
+        &conditions
+    ));
+    let root = resource_root(&base, scratch.path(), &mods, scratch.path(), &inventory).unwrap();
+    assert_eq!(EnabledMods::read(&root).unwrap(), inventory);
+    let assets = Assets::load(&root).unwrap();
+    horizon_world::level::Behaviours::load(assets.registry, &root).unwrap();
+}
