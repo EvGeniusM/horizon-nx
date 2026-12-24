@@ -11,6 +11,7 @@ use super::{
 
 pub struct CommandBuffer {
     raw: NonNull<c_void>,
+    pub(super) hud: Option<super::hud::Recording>,
 }
 
 // The native command list has one owner. Recording requires exclusive access;
@@ -76,8 +77,8 @@ struct State {
 }
 
 pub struct Encoder {
-    ctx: Context,
-    recording: Option<CommandBuffer>,
+    pub(super) ctx: Context,
+    pub(super) recording: Option<CommandBuffer>,
     state: State,
 }
 
@@ -311,7 +312,7 @@ impl hal::CommandEncoder for Encoder {
     unsafe fn begin_encoding(&mut self, _label: hal::Label) -> Result<(), hal::DeviceError> {
         assert!(self.recording.is_none());
         let raw = NonNull::new(unsafe { ffi::dkp_cmd(self.ctx.ptr()) }).ok_or(hal::DeviceError::OutOfMemory)?;
-        self.recording = Some(CommandBuffer { raw });
+        self.recording = Some(CommandBuffer { raw, hud: None });
         self.state = State::default();
         Ok(())
     }

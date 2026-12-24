@@ -975,6 +975,7 @@ impl Game<'_> {
     /// A chunk packet's column was adopted, with its block entities in the
     /// level: the client chunk seam (milestone 8) tells `client_chunk_load`.
     pub(in crate::game) fn client_chunk_load(&mut self, x: i32, z: i32) {
+        self.native_map.changed(x, z, true);
         if !mod_api::__private::listened(mod_api::HookId::ClientChunkLoad) {
             return;
         }
@@ -988,6 +989,7 @@ impl Game<'_> {
     /// when the level stays (`level_stays`), `on_chunk_unloaded`: a level that
     /// goes takes its block entities with it. Its passages go with it.
     pub(in crate::game) fn client_chunk_unload(&mut self, x: i32, z: i32, level_stays: bool) {
+        self.native_map.changed(x, z, true);
         self.forget_chunk_passages(x, z);
         if mod_api::__private::listened(mod_api::HookId::ClientChunkUnload)
             && let Some(dimension) = self.client_chunk_dimension()

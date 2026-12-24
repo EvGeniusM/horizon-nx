@@ -69,11 +69,12 @@ def budget_gib():
     return int(text)
 
 
-def usage():
+def usage(*, native=False):
     # Count nested paths and hard links once.
     limit = budget_gib()
-    candidates = [*ROOT.parent.glob("horizon-*"), *HOME.glob("horizon-*"), ROOT, MODS, CACHE,
-                  BENCH, BUILD, DEKO, HOME / ".cargo", HOME / ".rustup"]
+    candidates = [ROOT, CACHE, BUILD, DEKO, HOME / ".cargo", HOME / ".rustup"]
+    if not native:
+        candidates.extend([*ROOT.parent.glob("horizon-*"), *HOME.glob("horizon-*"), MODS, BENCH])
     paths = {p.resolve() for p in candidates if p.exists()}
     roots = sorted(p for p in paths if not paths.intersection(p.parents))
     sizes = {}
@@ -191,14 +192,14 @@ def show(report):
 
 
 @contextmanager
-def locked():
+def locked(*, native=False):
     CACHE.mkdir(parents=True, exist_ok=True)
     with (CACHE / "lock").open("a") as stream:
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("Another Horizon build is active") from None
-        disk = usage()
+        disk = usage(native=native)
         if errors := disk_errors(disk):
             raise ValueError(", ".join(errors))
         if disk["used_gib"] >= disk["warning_gib"]:
@@ -374,7 +375,12 @@ def main():
         commands.add_parser(name).add_argument("--json", action="store_true")
     for name in ("prepare", "build"):
         cmd = commands.add_parser(name)
-        cmd.add_argument("--rev", default="HEAD")
+        cmd.add_argument("--rev")
+        cmd.add_argument("--native", action="store_true", help="generate an isolated native BASE entry")
+        cmd.add_argument("--port", type=Path, action="append", help="external port descriptor")
+        cmd.add_argument("--port-rev", action="append", help="full source commit of the selected port")
+        if name == "prepare":
+            cmd.add_argument("--check-staged", action="store_true", help="link indexed sources without packaging")
         cmd.add_argument("--variant", choices=("M", "BASE"), default="M")
     for name in ("check", "verify"):
         cmd = commands.add_parser(name)
@@ -396,9 +402,27 @@ def main():
         return int(bool(report.get("errors")))
     if action == "bench":
         return bench(args.args)
+    if action in ("prepare", "build"):
+        staged = getattr(args, "check_staged", False)
+        if args.native:
+            if args.variant != "BASE":
+                parser.error("--native requires --variant BASE")
+            if len(args.port or []) > 1 or len(args.port_rev or []) > 1:
+                parser.error("only one --port and --port-rev supported")
+            if staged and (args.rev is not None or args.port_rev):
+                parser.error("--check-staged excludes --rev and --port-rev")
+            if not staged and bool(args.port) != bool(args.port_rev):
+                parser.error("use --port with --port-rev")
+            with locked(native=True):
+                nx_build.native_package(ROOT, BUILD, CACHE, DEKO, IMAGE, args.rev or "HEAD",
+                                        action == "build", args.port[0] if args.port else None,
+                                        args.port_rev[0] if args.port_rev else None, staged)
+            return 0
+        if staged or args.port or args.port_rev:
+            parser.error("external ports and --check-staged require --native")
     with locked():
         if action in ("prepare", "build"):
-            nx_build.package(ROOT, BUILD, CACHE, DEKO, IMAGE, args.rev, args.variant, action == "build", local_mod_inputs())
+            nx_build.package(ROOT, BUILD, CACHE, DEKO, IMAGE, args.rev or "HEAD", args.variant, action == "build", local_mod_inputs())
             return 0
         if action in CRATES or action == "host":
             return cargo(action, args.args)

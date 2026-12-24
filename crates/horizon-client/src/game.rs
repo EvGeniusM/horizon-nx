@@ -1222,6 +1222,7 @@ struct Game<'a> {
     debug_renderers_version: Option<u64>,
     /// Next undrawn mod layer in HUD `gui_layers::order`; `None` while hidden or outside its pass.
     hud_layer_next: Option<usize>,
+    native_map: native_map::State,
     /// The mod block entities' view distances, asked of the parts once (`native_block_entity_draw`).
     mod_view_distances: std::cell::OnceCell<native_block_entity_draw::ViewDistances>,
     /// `item_level` for one frame, game time, day time and dimension.
@@ -5063,6 +5064,9 @@ impl Game<'_> {
             let tw = HudBatch::text_width(atlas, text);
             batch.text(atlas, text, (w - tw) / 2.0, h - 59.0, u32::MAX, true);
         }
+        if show_hud && let Some(packet) = self.native_map_packet(size, batch.scale) {
+            batch.native_hud(packet);
+        }
         // The chat screen draws the focused chat itself; F1 hides the rest.
         if self.screen == Screen::Chat {
             // The mod layers under the chat stay under the focused chat.
@@ -5080,7 +5084,7 @@ impl Game<'_> {
         self.hud_layer_next = None;
         // Screen.extractBlurredBackground blurs the world and HUD, while the
         // screen's background, widgets, toasts and debug overlay stay sharp.
-        batch.blur_at = batch.vertices.len() as u32;
+        batch.mark_blur();
         // PackConfirmScreen takes the open screen's place (it comes back once
         // the prompt is answered): the screen under the prompt isn't drawn.
         let screen = if self.server_packs.prompt.is_some() || self.book.is_some() {
@@ -10817,6 +10821,7 @@ impl<'a> Game<'a> {
             debug_renderers: Vec::new(),
             debug_renderers_version: None,
             hud_layer_next: None,
+            native_map: Default::default(),
             mod_view_distances: Default::default(),
             item_level_cache: Default::default(),
             world_frames: 0,

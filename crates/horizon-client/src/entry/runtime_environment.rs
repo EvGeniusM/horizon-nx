@@ -92,8 +92,51 @@ fn frame_session_smoke_arguments() {
     assert!(smoke(root, one, one, bench, Some(OsStr::new("--headless"))).is_err());
 }
 
+#[cfg(any(test, target_os = "horizon"))]
+fn native_profile(
+    dir: Option<&std::path::Path>,
+    assets: impl Iterator<Item = &'static str>,
+) -> crate::Result<&std::path::Path> {
+    use std::path::Component;
+    let root = dir.ok_or("native profile requires an NRO directory")?;
+    if !(root.is_absolute() || root.starts_with("sdmc:/"))
+        || matches!(root.to_str(), Some("/" | "sdmc:" | "sdmc:/"))
+        || root.components().any(|c| matches!(c, Component::ParentDir))
+        || std::fs::read_to_string(root.join(".native-profile"))
+            .as_deref()
+            .ok()
+            != Some("horizon-nx-native-v1\n")
+    {
+        return Err("invalid or missing isolated native profile marker".into());
+    }
+    for path in assets {
+        if path.is_empty()
+            || path.contains([':', '\\'])
+            || !std::path::Path::new(path)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+            || !root.join(path).is_dir()
+        {
+            return Err(format!("invalid native resource directory {path}").into());
+        }
+    }
+    Ok(root)
+}
+
 #[cfg(target_os = "horizon")]
 pub(super) fn switch_launch_arguments() -> crate::Result<LaunchArguments> {
+    if let Some(registry) = horizon_hooks::native::installed() {
+        let dir = horizon_nx::nro_dir();
+        let root = native_profile(dir.as_deref(), registry.resources())?;
+        // Never inherit a launcher home, fallback cwd or game-dir override.
+        // The pilot owns only the directory with its explicit profile marker.
+        return Ok(LaunchArguments::parse(
+            std::iter::empty(),
+            root,
+            std::path::Path::new("."),
+            None,
+        )?);
+    }
     let dir = executable_dir()?;
     let mut file_args = Vec::new();
     if let Ok(text) = std::fs::read_to_string(dir.join("args.txt")) {
@@ -322,4 +365,23 @@ mod argument_tests {
         .unwrap();
         assert!(!snapshot(&launch, None).game_tests_enabled());
     }
+}
+
+#[test]
+fn native_profile_requires_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let marker = ".native-profile";
+    std::fs::write(cwd.path().join(marker), "horizon-nx-native-v1\n").unwrap();
+    assert!(native_profile(None, [].into_iter()).is_err());
+    let root = Some(dir.path());
+    assert!(native_profile(root, [].into_iter()).is_err());
+    std::fs::write(dir.path().join(marker), "horizon-nx-native-v1\n").unwrap();
+    assert!(native_profile(root, ["assets"].into_iter()).is_err());
+    std::fs::create_dir(dir.path().join("assets")).unwrap();
+    assert_eq!(
+        native_profile(root, ["assets"].into_iter()).unwrap(),
+        dir.path()
+    );
+    assert!(native_profile(root, ["../"].into_iter()).is_err());
 }

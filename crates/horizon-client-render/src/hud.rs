@@ -21,6 +21,7 @@ mod clip_corner;
 mod gui_sprite;
 mod menu_pictures;
 mod model_reducing;
+mod native;
 mod pack_text;
 pub mod pictures;
 pub(crate) mod sprite_modifiers;
@@ -1853,6 +1854,7 @@ pub struct GuiScale {
 
 /// One frame of overlay geometry in GUI pixels.
 pub struct HudBatch {
+    native: native::Markers,
     pub pictures: Vec<Arc<pictures::Picture>>,
     pub vertices: Vec<HudVertex>,
     pub scale: f32,
@@ -1938,6 +1940,7 @@ impl HudBatch {
             glint_colour: 0,
             game_time: 0.0,
             blur_at: 0,
+            native: Default::default(),
             inline_profiles: Vec::new(),
         }
     }
@@ -2730,6 +2733,7 @@ impl HudUniform {
 use crate::gfx::hud_coverage::{self, Pipeline};
 
 pub struct HudRenderer {
+    native: native::Native,
     pictures: HashMap<u64, (Arc<pictures::Picture>, wgpu::BindGroup)>,
     pub sprite_animations: Vec<(Rect, crate::sprites::SpriteAnimation, (usize, usize, u32))>,
     /// The shared atlas texture, for run-time glyph uploads.
@@ -3020,6 +3024,7 @@ impl HudRenderer {
         });
         Ok(Self {
             pictures: HashMap::new(),
+            native: Default::default(),
             atlas_texture: None,
             sprite_animations: Vec::new(),
             pipeline,
@@ -5712,6 +5717,7 @@ texture=wide",
                 glint_colour: 0,
                 game_time: 0.0,
                 blur_at: 0,
+                native: Default::default(),
                 inline_profiles: Vec::new(),
             };
             for (image_width, image_height) in [(195, 136), (176, 166), (176, 222)] {

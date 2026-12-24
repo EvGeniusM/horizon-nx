@@ -14,6 +14,7 @@ impl Game<'_> {
         state: BlockStateId,
         predicted: bool,
     ) {
+        self.native_map.changed(pos[0] >> 4, pos[2] >> 4, false);
         let at = BlockPos::new(pos[0], pos[1], pos[2]);
         // LevelChunk.setBlockState removes the block entity of a block
         // that changes: the moving piston the client's moveBlocks made

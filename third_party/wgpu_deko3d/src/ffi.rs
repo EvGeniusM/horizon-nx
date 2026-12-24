@@ -158,6 +158,31 @@ unsafe extern "C" {
     pub fn dkp_compute_pipeline(ctx: *mut c_void, dksh: *const u8, size: usize) -> *mut c_void;
     pub fn dkp_compute_pipeline_free(pipeline: *mut c_void);
 
+    pub fn dkp_hud_image(
+        ctx: *mut c_void,
+        vert: *const u8,
+        vs: usize,
+        frag: *const u8,
+        fs: usize,
+        coverage: bool,
+        w: u32,
+        h: u32,
+        pitch: u32,
+        rgba: *const u8,
+        len: usize,
+    ) -> *mut c_void;
+    pub fn dkp_hud_free(image: *mut c_void);
+    pub fn dkp_hud_record(
+        cmd: *mut c_void,
+        image: *mut c_void,
+        color: *mut c_void,
+        mask: *mut c_void,
+        w: u32,
+        h: u32,
+        rect: *const f32,
+        upload: bool,
+    ) -> bool;
+
     pub fn dkp_cmd(ctx: *mut c_void) -> *mut c_void;
     pub fn dkp_cmd_free(cmd: *mut c_void);
 

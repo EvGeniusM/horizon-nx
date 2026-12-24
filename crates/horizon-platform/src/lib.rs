@@ -130,3 +130,6 @@ pub mod mod_links {
 pub use horizon_guest_stack::prepare_main as prepare_main_stack;
 /// Run an executable's whole `main` on a main thread stack the guest fits on.
 pub use horizon_guest_stack::run_main;
+
+/// Statically linked client extensions.
+pub use horizon_hooks::native;

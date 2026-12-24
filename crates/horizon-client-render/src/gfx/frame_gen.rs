@@ -536,6 +536,7 @@ impl super::Renderer {
     /// world again, so screenshots, drawn from HDR's targets, show the made frame too.
     pub(super) fn draw_generated(
         &mut self,
+        parts: &mut Vec<wgpu::CommandBuffer>,
         encoder: &mut wgpu::CommandEncoder,
         frame: &super::Frame,
         camera: &Camera,
@@ -584,7 +585,7 @@ impl super::Renderer {
         let made = outcome == Some(true);
         // With HDR output, a reset's world too under the debug view, which shows `generated`.
         if made || peak.is_some() && generated_only() {
-            self.draw_overlay(encoder, frame, made_onto.0, made_onto.1, overlay);
+            self.draw_overlay(parts, encoder, frame, made_onto.0, made_onto.1, overlay);
             if let Some(hdr) = &self.hdr {
                 hdr.present_staged(&mut self.uploads, encoder, generated, None);
             }

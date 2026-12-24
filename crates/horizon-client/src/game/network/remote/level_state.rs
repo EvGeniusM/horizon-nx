@@ -4,6 +4,7 @@ use super::*;
 
 impl Game<'_> {
     pub(super) fn set_registries_body(&mut self, registries: Arc<Dynamic>) {
+        self.native_map.reload();
         let entries: Vec<(&str, serde_json::Value)> = registries
             .registries
             .get("minecraft:enchantment")
@@ -138,6 +139,7 @@ impl Game<'_> {
             .as_ref()
             .map(|d| (d.dimension.clone(), d.pos));
         if !same {
+            self.native_map.reset();
             // A new ClientLevel: Minecraft.setLevel stops every sound.
             self.stop_sounds_for_new_level();
             let mut streaming = Streaming::new(

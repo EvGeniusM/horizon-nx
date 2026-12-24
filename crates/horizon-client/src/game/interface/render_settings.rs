@@ -178,6 +178,9 @@ impl Game<'_> {
                 st.opaque_ice,
                 st.leaf_culling,
             );
+        if st.biome_blend != s.biome_blend {
+            self.native_map.reload();
+        }
         self.streaming.biome_blend = self.settings.biome_blend;
         self.streaming.smooth_lighting = self.settings.smooth_lighting;
         self.streaming.cutout_leaves = self.settings.cutout_leaves;

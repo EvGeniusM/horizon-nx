@@ -276,7 +276,12 @@ impl Options {
             fullscreen: false,
             game_dir: Some(context.game_dir),
             quick_play: None,
-            session_file: std::env::var("HORIZON_SESSION_FILE").ok(),
+            // The one-shot account file is consumed and removed on read.
+            session_file: if horizon_hooks::native::installed().is_some() {
+                None
+            } else {
+                std::env::var("HORIZON_SESSION_FILE").ok()
+            },
             session_stdin: false,
         };
         for argument in rest {

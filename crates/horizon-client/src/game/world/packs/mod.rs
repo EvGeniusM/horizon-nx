@@ -589,6 +589,7 @@ impl Game<'_> {
         }
         self.options.resources = root.clone();
         self.falling_vertices.get_mut().clear();
+        self.native_map.reload();
         self.pack = pack;
         if let Some(server) = server {
             self.server_packs.active_paths = server.paths;

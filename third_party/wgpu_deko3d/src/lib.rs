@@ -26,6 +26,7 @@ mod commands;
 mod conv;
 mod dk;
 mod ffi;
+pub mod hud;
 mod shader;
 mod shader_cache;
 mod surface;
@@ -124,6 +125,7 @@ struct NativeContext {
     handle: Handle,
     lost: AtomicBool,
     shaders: shader::Cache,
+    hud_trace: hud::Trace,
 }
 
 impl Drop for NativeContext {
@@ -153,7 +155,14 @@ impl Context {
             unsafe { ffi::dkp_set_chunk_pool(limit) };
         }
         let handle = Handle::new(unsafe { ffi::dkp_open() }).ok_or(hal::DeviceError::Lost)?;
-        Ok(Self { raw: Arc::new(NativeContext { handle, lost: AtomicBool::new(false), shaders: Default::default() }) })
+        Ok(Self {
+            raw: Arc::new(NativeContext {
+                handle,
+                lost: AtomicBool::new(false),
+                shaders: Default::default(),
+                hud_trace: Default::default(),
+            }),
+        })
     }
 
     pub(crate) fn ptr(&self) -> *mut c_void {
@@ -563,11 +572,18 @@ impl hal::Queue for Context {
         if !unsafe { ffi::dkp_submit(self.ptr(), raw.as_ptr(), raw.len(), fence.0.ptr(), value) } {
             return Err(self.lose());
         }
+        for cmd in commands {
+            if let Some(record) = &cmd.hud {
+                record.submitted(value);
+            }
+        }
         Ok(())
     }
 
     unsafe fn present(&self, surface: &Surface, texture: SurfaceTexture) -> Result<(), hal::SurfaceError> {
-        surface.present(texture)
+        surface.present(texture)?;
+        self.raw.hud_trace.presented();
+        Ok(())
     }
 
     unsafe fn get_timestamp_period(&self) -> f32 {

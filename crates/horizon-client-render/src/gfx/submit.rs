@@ -37,6 +37,7 @@ pub struct Job {
 /// What goes to the submit thread: the frame, what is submitted ahead of it, and the device
 /// whose scope catches the frame running out of video memory as it is finished.
 struct Sent {
+    parts: Vec<wgpu::CommandBuffer>,
     job: Job,
     first: Option<wgpu::CommandBuffer>,
     device: Option<wgpu::Device>,
@@ -96,7 +97,13 @@ impl Queue {
         let spawned = std::thread::Builder::new()
             .name("Render submit".into())
             .spawn(move || {
-                for Sent { job, first, device } in job_rx {
+                for Sent {
+                    job,
+                    first,
+                    device,
+                    parts,
+                } in job_rx
+                {
                     let device = device.as_ref();
                     // What goes ahead of the frame is submitted on its own, so the frame running
                     // out of video memory does not take it along.
@@ -110,7 +117,11 @@ impl Queue {
                     // commands may hold what failed: its readbacks (`after`) still start, as one
                     // never started would hold its slot for good, its image is presented as wgpu
                     // clears an image nothing drew to, and the renderer is told (`take_lost`).
-                    let commands = lost.is_none().then_some(commands);
+                    let commands = lost
+                        .is_none()
+                        .then_some(parts.into_iter().chain([commands]))
+                        .into_iter()
+                        .flatten();
                     let (submission, failed) = out_of_memory(device, || queue.submit(commands));
                     if ahead.is_some() {
                         lost_copies.store(true, Ordering::Release);
@@ -180,11 +191,24 @@ impl Queue {
         first: Option<wgpu::CommandBuffer>,
         device: Option<&wgpu::Device>,
     ) -> Result<(), (Box<Job>, Option<wgpu::CommandBuffer>)> {
+        self.submit_parts(job, first, device, &mut Vec::new())
+    }
+
+    /// The split HUD and its neighbours are a single submission, including
+    /// on the deferred path. Return every part on fallback to inline submit.
+    pub(super) fn submit_parts(
+        &self,
+        job: Job,
+        first: Option<wgpu::CommandBuffer>,
+        device: Option<&wgpu::Device>,
+        parts: &mut Vec<wgpu::CommandBuffer>,
+    ) -> Result<(), (Box<Job>, Option<wgpu::CommandBuffer>)> {
         let Some(jobs) = self.thread.as_ref().and_then(|t| t.jobs.as_ref()) else {
             return Err((Box::new(job), first));
         };
         self.wait();
         let sent = Sent {
+            parts: std::mem::take(parts),
             job,
             first,
             device: device.cloned(),
@@ -199,7 +223,10 @@ impl Queue {
                 self.pending.store(true, Ordering::Release);
                 Ok(())
             }
-            Err(mpsc::SendError(sent)) => Err((Box::new(sent.job), sent.first)),
+            Err(mpsc::SendError(sent)) => {
+                *parts = sent.parts;
+                Err((Box::new(sent.job), sent.first))
+            }
         }
     }
     /// Whether the submit thread gave a frame up since the last call (#13624): what it uploaded
@@ -333,6 +360,43 @@ mod tests {
             .map_async(wgpu::MapMode::Read, |r| r.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         assert_eq!(*read.slice(..).get_mapped_range().unwrap(), [5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn native_hud_deferred_parts_execute_in_order_before_tail() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let queue = Queue::new(queue, true);
+        use wgpu::BufferUsages as U;
+        let staging = || buffer(&device, U::COPY_SRC | U::COPY_DST);
+        let (source, left, native) = (staging(), staging(), staging());
+        let read = buffer(&device, U::MAP_READ | U::COPY_DST);
+        queue.write_buffer(&source, 0, &[9, 8, 7, 6]);
+        let copy = |from: &wgpu::Buffer, to: &wgpu::Buffer| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_buffer_to_buffer(from, 0, to, 0, 4);
+            encoder
+        };
+        let mut parts = vec![copy(&source, &left).finish(), copy(&left, &native).finish()];
+        let job = Job {
+            encoder: copy(&native, &read),
+            surface: None,
+            after: None,
+        };
+        assert!(
+            queue
+                .submit_parts(job, None, Some(&device), &mut parts)
+                .is_ok()
+        );
+        assert!(parts.is_empty());
+        assert!(queue.landed().is_some());
+        assert!(!queue.take_lost());
+        read.slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert_eq!(*read.slice(..).get_mapped_range().unwrap(), [9, 8, 7, 6]);
     }
 
     #[test]

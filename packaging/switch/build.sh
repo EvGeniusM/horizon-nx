@@ -115,10 +115,19 @@ if [ ! -f "$lib/$need" ]; then
     exit 1
 fi
 
-set --
+set -- -v "$root:/src/horizon"
+if [ -n "${HX_ENTRY_DIR:-}" ]; then
+    : "${HX_TARGET_DIR:?}" "${HX_ENTRY_PACKAGE:?}" "${HX_ENTRY_BIN:?}"
+    set -- -v "$root:/src/horizon:ro" \
+        -v "$HX_ENTRY_DIR/Cargo.toml:/src/entry/Cargo.toml:ro" \
+        -v "$HX_ENTRY_DIR/src:/src/entry/src:ro"
+    if [ -n "${HX_PORT_DIR:-}" ]; then
+        set -- "$@" -v "$HX_PORT_DIR:/src/port:ro"
+    fi
+fi
 if [ -n "${HX_TARGET_DIR:-}" ]; then
     mkdir -p "$HX_TARGET_DIR"
-    set -- -v "$HX_TARGET_DIR:/src/horizon/target"
+    set -- "$@" -v "$HX_TARGET_DIR:/src/horizon/target"
 fi
 if [ -z "${HORIZON_GAME_BUILD_ID:-}" ]; then
     HORIZON_GAME_BUILD_ID=$(git -C "$root" rev-parse HEAD)
@@ -141,7 +150,7 @@ switch_downloads=$(release_origin SWITCH_DOWNLOADS)
 
 echo "renderer: $renderer; features: $features; profile: release; revision: $HORIZON_GAME_BUILD_ID; output: $out_dir/$out_name"
 docker run --rm --ulimit core=0 \
-    -v "$root:/src/horizon" \
+    -e HX_ENTRY_PACKAGE -e HX_ENTRY_BIN -e HX_CHECK_STAGED \
     "$@" \
     -v "$bevy_horizon:/src/bevy-horizon:ro" \
     -v "$mount" \
@@ -173,10 +182,36 @@ docker run --rm --ulimit core=0 \
             echo "error: std would build against crates.io libc, not patches/libc" >&2
             exit 1
         fi
-        cargo build --locked --release -j "$JOBS" \
-            -Z build-std=core,alloc,std,panic_abort -Z json-target-spec \
-            --target /src/bevy-horizon/aarch64-nintendo-horizon.json \
+        set -- --target /src/bevy-horizon/aarch64-nintendo-horizon.json -Z json-target-spec \
             $cfg --config "patch.crates-io.if-addrs.path=\"/src/horizon/packaging/switch/stubs/if-addrs\"" \
-            -p horizon-game --bin horizon-client --no-default-features --features "$FEATURES"
-        sh packaging/switch/pack.sh target/aarch64-nintendo-horizon/release/horizon-client "/out/$OUT_NAME"'
-ls -l "$out"
+            --no-default-features --features "$FEATURES"
+        bin=horizon-client
+        if [ -n "${HX_ENTRY_PACKAGE:-}" ]; then
+            bin=$HX_ENTRY_BIN
+            set -- "$@" --manifest-path /src/entry/Cargo.toml -p "$HX_ENTRY_PACKAGE"
+            cp packaging/switch/Cargo.switch.lock /src/entry/Cargo.lock
+            cargo tree "$@" -e normal,build --prefix none --format "{p}|{f}" > /out/target-graph.txt
+            if grep -E "^wasmi([_-]| )|[|,]switch-mods(,|$)" /out/target-graph.txt; then
+                echo "error: unexpected Wasm runtime or feature in native build" >&2
+                exit 1
+            fi
+            # Cargo may create the lock with mode 0600 as the container user.
+            cat /src/entry/Cargo.lock > /out/Cargo.lock
+            sh packaging/switch/check-native-lock.sh packaging/switch/Cargo.switch.lock /out/Cargo.lock
+            cargo --version > /out/toolchain.txt
+            rustc -Vv >> /out/toolchain.txt
+        else
+            set -- "$@" -p horizon-game
+        fi
+        cargo build --locked --release -j "$JOBS" --target-dir /src/horizon/target \
+            -Z build-std=core,alloc,std,panic_abort "$@" --bin "$bin"
+        elf=target/aarch64-nintendo-horizon/release/$bin
+        test -s "$elf"
+        if [ "${HX_CHECK_STAGED:-0}" = 1 ]; then
+            sha256sum "$elf"
+        else
+            sh packaging/switch/pack.sh "$elf" "/out/$OUT_NAME"
+        fi'
+if [ "${HX_CHECK_STAGED:-0}" != 1 ]; then
+    ls -l "$out"
+fi

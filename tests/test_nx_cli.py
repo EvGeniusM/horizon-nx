@@ -42,6 +42,24 @@ class NxTools(unittest.TestCase):
         return subprocess.run([sys.executable, ROOT / "tools/nx.py", *args], env=env, cwd=self.root,
                               text=True, capture_output=True)
 
+    def test_native_cli_rejects_mixed_inputs(self):
+        for command in (["build", "--check-staged"], ["prepare", "--check-staged", "--rev", "HEAD"],
+                        ["build", "--port", "x", "--port", "y"], ["build", "--port-rev", "a" * 40]):
+            result = self.cli(*command, "--variant", "BASE", "--native")
+            self.assertEqual(result.returncode, 2, result.stderr)
+
+    def test_empty_native_never_searches_forks(self):
+        with mock.patch.object(os, "umask"), mock.patch.object(nx, "CACHE", self.root), \
+                mock.patch.object(nx, "local_mod_inputs",
+                side_effect=AssertionError), mock.patch.object(Path, "glob", side_effect=AssertionError), \
+                mock.patch.object(nx_build, "native_package") as build, \
+                mock.patch.object(sys, "argv", ["nx", "build", "--variant", "BASE", "--native"]), \
+                mock.patch.object(nx, "ROOT", self.root), mock.patch.object(nx, "HOME", self.root), \
+                mock.patch.object(nx, "BUILD", self.root), mock.patch.object(nx, "DEKO", self.root), \
+                mock.patch.object(nx.shutil, "disk_usage", return_value=mock.Mock(free=100 * nx.GIB)):
+            self.assertEqual(nx.main(), 0)
+            build.assert_called_once()
+
     def test_frame_report_routes_to_dedicated_parser(self):
         help_text = self.cli("bench", "frames-report", "--help")
         self.assertEqual(help_text.returncode, 0, help_text.stderr)
@@ -193,6 +211,30 @@ printf '%s\\n' "$@" > "$ARGS"
         self.assertIn(f"{target}:/src/horizon/target", args)
         self.assertIn("HORIZON_SWITCH_API=https://api.github.com", args)
         self.assertIn("HORIZON_SWITCH_DOWNLOADS=https://github.com", args)
+
+    def test_native_mounts_only_selected_sources_and_skips_staged_nro(self):
+        docker = self.root / "docker"
+        docker.write_text("""#!/bin/sh
+printf '%s\\n' "$@"
+""")
+        docker.chmod(0o700)
+        (self.root / "libuam.a").touch()
+        env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", HX_ENTRY_DIR=str(self.root),
+                   HX_DEKO3D_LIB=str(self.root), HX_TARGET_DIR=str(self.root / "target"),
+                   HX_CHECK_STAGED="1", HX_ENTRY_PACKAGE="nx-entry", HX_ENTRY_BIN="nx-entry",
+                   HORIZON_GAME_BUILD_ID="staged", HORIZON_SWITCH_VERSION="0.3.8")
+        env.pop("HX_PORT_DIR", None)
+        for port in (False, True):
+            if port:
+                env["HX_PORT_DIR"] = str(self.root / "selected")
+            output = self.root / "never.nro"
+            args = subprocess.check_output(["sh", ROOT / "packaging/switch/build.sh", "deko3d", output],
+                                           env=env, text=True).splitlines()
+            self.assertIn(f"{ROOT}:/src/horizon:ro", args)
+            self.assertIn(f"{self.root}/src:/src/entry/src:ro", args)
+            self.assertEqual([arg for arg in args if ":/src/port" in arg],
+                             [f"{self.root}/selected:/src/port:ro"] if port else [])
+            self.assertFalse(output.exists())
 
     def test_temporary_verification_discards_only_its_own_target_on_failure(self):
         existing = self.root / "host"

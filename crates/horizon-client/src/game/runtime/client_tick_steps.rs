@@ -47,6 +47,7 @@ impl Game<'_> {
             drop(work);
             // ClientTickEvent.Post, the tick's work done.
             self.native_client_tick_post();
+            self.tick_native_map();
             drop(tick);
             #[cfg(any(test, target_os = "horizon"))]
             if let Some(s) = &mut self.frame_session {

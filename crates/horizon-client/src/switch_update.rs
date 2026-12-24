@@ -188,20 +188,31 @@ pub fn download_size() -> Option<u64> {
 /// screen is made.
 pub fn start_check() {
     #[cfg(target_os = "horizon")]
-    check_if_enabled(crate::frame_offline::policy(), || {
-        static STARTED: std::sync::Once = std::sync::Once::new();
-        STARTED.call_once(|| spawn("update check", check));
-    });
+    check_if_enabled(
+        crate::frame_offline::policy(),
+        horizon_hooks::native::installed().is_some(),
+        || {
+            static STARTED: std::sync::Once = std::sync::Once::new();
+            STARTED.call_once(|| spawn("update check", check));
+        },
+    );
 }
 
-fn check_if_enabled(frame: Option<&crate::frame_offline::Policy>, start: impl FnOnce()) {
-    if frame.is_none() {
+fn check_if_enabled(
+    frame: Option<&crate::frame_offline::Policy>,
+    native_profile: bool,
+    start: impl FnOnce(),
+) {
+    if !native_profile && frame.is_none() {
         start();
     }
 }
 
 /// Starts the download of the available release (again, after a failure).
 pub fn start_download() {
+    if horizon_hooks::native::installed().is_some() {
+        return;
+    }
     let mut state = state();
     let (Status::Available { version } | Status::Failed { version }) = state.status else {
         return;
@@ -702,7 +713,7 @@ mod tests {
         let policy = crate::frame_offline::Policy::default();
         for (frame, expected) in [(Some(&policy), 0), (None, 1)] {
             let mut calls = 0;
-            check_if_enabled(frame, || calls += 1);
+            check_if_enabled(frame, false, || calls += 1);
             assert_eq!(calls, expected);
             assert!(policy.snapshot().updates_blocked);
         }
@@ -976,5 +987,14 @@ mod tests {
         );
         assert!(!marker.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn native_profile_is_isolated() {
+    for active in [Some(&[][..]), Some(&["test"][..]), None] {
+        let mut checks = 0;
+        check_if_enabled(None, active.is_some(), || checks += 1);
+        assert_eq!(checks, usize::from(active.is_none()));
     }
 }

@@ -2215,3 +2215,96 @@ bool dkp_present(void *ptr, int slot) {
     mutexUnlock(&ctx->queue_lock);
     return ok;
 }
+
+// A single immutable HUD image. The recording holds both the descriptor and
+// the upload until its fence retires. Replays never write the image again.
+typedef struct {
+    Texture *texture;
+    View *view;
+    Buffer *upload;
+    Pipeline *pipeline;
+    uint32_t width, height, pitch;
+} HudImage;
+
+void dkp_hud_free(void *ptr) {
+    HudImage *img = ptr;
+    if (!img) return;
+    dkp_pipeline_free(img->pipeline);
+    dkp_buffer_free(img->upload);
+    dkp_view_free(img->view);
+    dkp_texture_free(img->texture);
+    free(img);
+}
+
+void *dkp_hud_image(void *ptr, const uint8_t *vert, size_t vs, const uint8_t *frag, size_t fs,
+                    bool coverage, uint32_t w, uint32_t h, uint32_t pitch, const uint8_t *rgba, size_t len) {
+    Context *ctx = ptr;
+    if (!ctx || !rgba || !w || !h || w > 4096 || h > 4096 || pitch < 4*w ||
+        (uint64_t)(h-1)*pitch + 4*w > len) return NULL;
+    HudImage *img = calloc(1, sizeof(*img));
+    if (!img) return NULL;
+    img->width = w;
+    img->height = h;
+    // Block-linear image, copy from a padded uncached staging buffer.
+    img->pitch = (4*w + DK_IMAGE_LINEAR_STRIDE_ALIGNMENT - 1) & ~(DK_IMAGE_LINEAR_STRIDE_ALIGNMENT - 1);
+    DkpTextureDesc tex = {DkImageType_2D, DkImageFormat_RGBA8_Unorm, DkImageFlags_BlockLinear, w, h, 1, 1, 1};
+    DkpViewDesc view = {
+        .type = DkImageType_2D, .layer_count = 1, .mip_count = 1, .descriptor = 1,
+        .swizzle = {DkImageSwizzle_Red, DkImageSwizzle_Green, DkImageSwizzle_Blue, DkImageSwizzle_Alpha},
+    };
+    const DkpBlend over = {DkBlendOp_Add, DkBlendFactor_SrcAlpha, DkBlendFactor_InvSrcAlpha,
+                           DkBlendOp_Add, DkBlendFactor_One, DkBlendFactor_InvSrcAlpha};
+    const DkpBlend mask = {DkBlendOp_Add, DkBlendFactor_One, DkBlendFactor_InvSrcColor,
+                           DkBlendOp_Add, DkBlendFactor_One, DkBlendFactor_InvSrcAlpha};
+    DkpPipelineDesc pipe = {
+        .vert = vert, .vert_size = vs, .frag = frag, .frag_size = fs,
+        .primitive = DkPrimitive_TriangleStrip, .front_face = DkFrontFace_CCW, .polygon_mode = DkPolygonMode_Fill,
+        .depth_compare = DkCompareOp_Always,
+        .stencil_front = {DkStencilOp_Keep, DkStencilOp_Keep, DkStencilOp_Keep, DkCompareOp_Always},
+        .stencil_back = {DkStencilOp_Keep, DkStencilOp_Keep, DkStencilOp_Keep, DkCompareOp_Always},
+        .samples = 1, .sample_mask = 1, .color_count = coverage ? 2 : 1,
+        .blend_enable_mask = coverage ? 3 : 1, .write_masks = coverage ? 0x1f : 0xf,
+        .blend = {over, mask},
+    };
+    if (!(img->texture = dkp_texture(ctx, &tex)) || !(img->view = dkp_view(img->texture, &view)) ||
+        !(img->upload = dkp_buffer(ctx, h*img->pitch, true)) || !(img->pipeline = dkp_pipeline(ctx, &pipe))) {
+        dkp_hud_free(img);
+        return NULL;
+    }
+    uint8_t *dst = dkp_buffer_data(img->upload);
+    for (uint32_t y = 0; y < h; ++y)
+        memcpy(dst + y*img->pitch, rgba + (size_t)y*pitch, 4*w);
+    return img;
+}
+
+// A fresh list, with no inherited pipeline or binding cache. The upper bound
+// includes begin, copy, full barrier, both targets, bindings, draw and end.
+// finish() seals the list here so a failed allocation cancels only this draw.
+bool dkp_hud_record(void *command, void *image, void *color, void *mask, uint32_t w, uint32_t h,
+                    const float *rect, bool upload) {
+    Command *cmd = command;
+    HudImage *img = image;
+    View *target = color, *coverage = mask;
+    if (!cmd || cmd->started || !target || !img || !w || !h || !rect ||
+        target->texture->ctx != cmd->ctx || img->texture->ctx != cmd->ctx ||
+        (coverage && coverage->texture->ctx != cmd->ctx) ||
+        img->pipeline->color_count != (coverage ? 2 : 1) ||
+        ring_budget < kick_entries + 8 || !reserve(cmd, 2048)) return false;
+    if (upload) {
+        const DkpRegion region = {.width = img->width, .height = img->height, .depth = 1};
+        dkp_copy_buffer_image(cmd, true, dkp_buffer_address(img->upload), img->pitch, img->height*img->pitch,
+                              img->texture, &region);
+        dkp_barrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Shader | DkInvalidateFlags_L2Cache);
+    }
+    DkpPassDesc pass = {.colors = {target, coverage}, .color_count = coverage ? 2 : 1, .width = w, .height = h};
+    dkp_pass(cmd, &pass);
+    dkp_bind(cmd, img->pipeline);
+    dkp_viewport(cmd, rect[0], rect[1], rect[2], rect[3], 0, 1);
+    // texelFetch uses the permanently reserved default sampler.
+    const uint32_t handle = dkMakeTextureHandle(img->view->slot, 0);
+    dkp_textures(cmd, DkStageFlag_Fragment, 0, &handle, 1);
+    dkp_draw(cmd, 4, 1, 0, 0);
+    dkp_end_pass(cmd);
+    return finish(cmd) && cmd->list_count == 1 &&
+           command_list_entries(cmd, 0) + kick_entries <= ring_budget;
+}

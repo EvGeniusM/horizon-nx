@@ -8228,6 +8228,7 @@ impl Renderer {
         // The section copies staged since the last frame, in a command buffer of their own
         // submitted before the frame's: a frame given up (`abandon_frame`) still submits them.
         let mut copies = self.take_section_copies();
+        let mut frame_parts = Vec::new();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -12117,7 +12118,14 @@ impl Renderer {
                 hand_view_proj,
             };
             let onto = (&view_target, &target_texture, generated);
-            fg_made = self.draw_generated(&mut encoder, frame, &camera, &overlay, onto);
+            fg_made = self.draw_generated(
+                &mut frame_parts,
+                &mut encoder,
+                frame,
+                &camera,
+                &overlay,
+                onto,
+            );
         } else if scaled.is_some() {
             self.world_post.finish(
                 &mut self.uploads,
@@ -12200,8 +12208,14 @@ impl Renderer {
             hand_drawn: !pack_draws_hand,
             hand_view_proj,
         };
-        let readback =
-            self.draw_overlay(&mut encoder, frame, &view_target, &target_texture, &overlay);
+        let readback = self.draw_overlay(
+            &mut frame_parts,
+            &mut encoder,
+            frame,
+            &view_target,
+            &target_texture,
+            &overlay,
+        );
         if culling && let Some(cull) = &mut self.cull {
             cull.end(&self.device, &mut encoder);
         }
@@ -12338,7 +12352,7 @@ impl Renderer {
             // The section copies are submitted ahead of the frame on the submit thread.
             match self
                 .queue
-                .submit_frame(job, copies.take(), Some(&self.device))
+                .submit_parts(job, copies.take(), Some(&self.device), &mut frame_parts)
             {
                 Ok(()) => {
                     self.deferred = Some(offscreen);
@@ -12396,7 +12410,9 @@ impl Renderer {
         }
         let (submission, request) = crate::spans::time("submit", || {
             let submit = frame_scope(FramePhase::Submit);
-            let submission = self.queue.submit(copies.into_iter().chain([commands]));
+            let submission = self
+                .queue
+                .submit(copies.into_iter().chain(frame_parts).chain([commands]));
             (submission, submit.finish_submission())
         });
         let results = frame_scope(FramePhase::Results);
@@ -12512,6 +12528,7 @@ impl Renderer {
     /// the HUD. Returns the world icon's readback, taken on the real frame.
     fn draw_overlay(
         &mut self,
+        parts: &mut Vec<wgpu::CommandBuffer>,
         encoder: &mut wgpu::CommandEncoder,
         frame: &Frame,
         view_target: &wgpu::TextureView,
@@ -12745,15 +12762,17 @@ impl Renderer {
                 menu_blur = None;
             }
         }
-        let blur_at = menu_blur.map_or(0, |_| frame.hud.blur_at);
-        self.hud.draw_range(
+        self.hud.draw_layer(
+            &self.device,
+            parts,
             encoder,
             hud_target,
             coverage.as_ref(),
             self.depth.as_ref().expect(WINDOW_DEPTH),
             frame.hud,
             [self.config.width, self.config.height],
-            0..blur_at,
+            menu_blur.is_some(),
+            true,
             timing.as_mut(),
         );
         if let Some(radius) = menu_blur {
@@ -12800,14 +12819,17 @@ impl Renderer {
         {
             blur.release();
         }
-        self.hud.draw_range(
+        self.hud.draw_layer(
+            &self.device,
+            parts,
             encoder,
             hud_target,
             coverage.as_ref(),
             self.depth.as_ref().expect(WINDOW_DEPTH),
             frame.hud,
             [self.config.width, self.config.height],
-            blur_at..frame.hud.vertices.len() as u32,
+            menu_blur.is_some(),
+            false,
             timing.as_mut(),
         );
         if overlay.real {
