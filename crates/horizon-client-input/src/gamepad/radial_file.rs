@@ -102,10 +102,18 @@ impl StickOpeners {
 }
 
 impl PadSettings {
-    /// Whether `button` can be bound to `action`: anything but the radial menu's opener under
-    /// a thumb that selects, or on B (`opener_refused`).
+    /// The opener needs a free thumb. A map command needs a button of its own.
     pub fn can_bind(&self, action: &str, button: Button) -> bool {
-        action != RADIAL || !opener_refused(self.radial_stick, button)
+        if action == RADIAL && opener_refused(self.radial_stick, button) {
+            return false;
+        }
+        let map = super::map_action(action);
+        if map.is_some_and(|a| !self.radial.map_actions.contains(&a)) {
+            return false;
+        }
+        !self
+            .bindings_of(button)
+            .any(|other| other != action && (map.is_some() || super::map_action(other).is_some()))
     }
     /// The stick the radial menu selects with. An opener under the thumb that now selects is
     /// unbound, and its row in the radial page says so. An unbound opener then takes the one this

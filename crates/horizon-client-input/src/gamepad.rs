@@ -11,7 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::actions::Action;
 use crate::mouse::SmoothDouble;
+use horizon_hooks::native::{self, map::MapAction};
 
 pub const FILE: &str = "horizon-controller.txt";
 
@@ -262,6 +264,26 @@ pub const COORDS_TOGGLE: &str = "coords_hud.toggle";
 #[cfg(feature = "switch-mods")]
 pub const COORDS_WHERE: &str = "coords_hud.where";
 
+pub(crate) fn installed_map_actions() -> &'static [MapAction] {
+    native::installed().map_or(&[], native::Registry::map_actions)
+}
+
+pub(crate) const fn map_binding(action: MapAction) -> &'static str {
+    match action {
+        MapAction::Toggle => Action::ToggleMinimap.name(),
+        MapAction::ZoomIn => Action::MinimapZoomIn.name(),
+        MapAction::ZoomOut => Action::MinimapZoomOut.name(),
+        MapAction::Enlarge => Action::EnlargeMinimap.name(),
+    }
+}
+
+fn map_action(name: &str) -> Option<MapAction> {
+    use MapAction::*;
+    [Toggle, ZoomIn, ZoomOut, Enlarge]
+        .into_iter()
+        .find(|&action| map_binding(action) == name)
+}
+
 /// Atlas mappings that act once per press and can therefore also be used from the wheel.
 #[cfg(feature = "switch-mods")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -332,6 +354,10 @@ pub const ACTIONS: &[(&str, Option<Button>)] = &[
     ("key.pickItem", Some(Button::DPadLeft)),
     ("key.chat", Some(Button::DPadUp)),
     (RADIAL, Some(Button::DPadRight)),
+    (map_binding(MapAction::Toggle), None),
+    (map_binding(MapAction::ZoomIn), None),
+    (map_binding(MapAction::ZoomOut), None),
+    (map_binding(MapAction::Enlarge), None),
     #[cfg(feature = "switch-mods")]
     (ZOOM, None),
     #[cfg(feature = "switch-mods")]
@@ -386,6 +412,7 @@ pub enum Route {
     Fullscreen,
     /// F3's debug screen, shown or hidden as F3 alone does.
     DebugOverlay,
+    NativeMap(MapAction),
     #[cfg(feature = "switch-mods")]
     CoordsCommand(&'static str),
     #[cfg(feature = "switch-mods")]
@@ -399,6 +426,9 @@ pub enum Route {
 
 /// The route of a bindable action; `None` for one the pad can't reach.
 pub fn route(action: &str) -> Option<Route> {
+    if let Some(action) = map_action(action) {
+        return Some(Route::NativeMap(action));
+    }
     #[cfg(feature = "switch-mods")]
     if let Some(action) = AtlasAction::from_action(action) {
         return Some(Route::Atlas(action));
@@ -434,6 +464,9 @@ pub const RADIAL_CAPTION: &str = "horizon.pad.action.radial";
 /// An action's name in the binds list: vanilla's translation key, or
 /// Horizon's own English for the pad-only actions.
 pub fn action_caption(action: &str) -> &str {
+    if let Some(action) = map_action(action) {
+        return action.label();
+    }
     #[cfg(feature = "switch-mods")]
     if let Some(action) = AtlasAction::from_action(action) {
         return action.label();
@@ -852,6 +885,11 @@ pub struct PadSettings {
 }
 impl Default for PadSettings {
     fn default() -> Self {
+        Self::with_pages(crate::radial::Pages::default())
+    }
+}
+impl PadSettings {
+    fn with_pages(radial: crate::radial::Pages) -> Self {
         Self {
             enabled: true,
             vibration: true,
@@ -881,7 +919,7 @@ impl Default for PadSettings {
             repeat_delay: 0.35,
             repeat_interval: 0.09,
             bindings: BTreeMap::new(),
-            radial: Default::default(),
+            radial,
             radial_mode: RadialMode::Hold,
             radial_stick: RadialStick::Right,
             extra: Vec::new(),
@@ -899,7 +937,18 @@ impl PadSettings {
         self.nintendo_letters && family == GlyphStyle::Nintendo
     }
     pub fn parse(text: &str) -> Self {
-        let mut s = Self::default();
+        Self::parse_with_map_actions(text, installed_map_actions())
+    }
+
+    /// Keep unavailable bindings as unknown lines until this profile has a map again.
+    pub fn parse_with_map_actions(text: &str, map_actions: &'static [MapAction]) -> Self {
+        let lines = text
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .map(|(key, value)| (key.trim(), value.trim()));
+        let pages = crate::radial::Pages::parse_with_map_actions(lines, map_actions)
+            .unwrap_or_else(|| crate::radial::Pages::with_map_actions(map_actions));
+        let mut s = Self::with_pages(pages);
         let mut saved_opener = None;
         for line in text.lines() {
             let Some((key, value)) = line.split_once(':') else {
@@ -964,7 +1013,7 @@ impl PadSettings {
                 other => {
                     let known = other
                         .strip_prefix("bind_")
-                        .filter(|action| ACTIONS.iter().any(|a| a.0 == *action));
+                        .filter(|action| s.available_actions().any(|a| a == *action));
                     let button = if value == "none" {
                         Some(None)
                     } else {
@@ -973,7 +1022,7 @@ impl PadSettings {
                     match (known, button) {
                         // The opener once the selecting stick is known.
                         (Some(RADIAL), Some(button)) => saved_opener = Some(button),
-                        (Some(action), Some(button)) => s.bind(action, button),
+                        (Some(action), Some(button)) => s.save_binding(action, button),
                         _ => s.extra.push((other.to_owned(), value.to_owned())),
                     }
                 }
@@ -983,18 +1032,11 @@ impl PadSettings {
         let refused_opener = match saved_opener {
             Some(Some(b)) if opener_refused(s.radial_stick, b) => true,
             Some(button) => {
-                s.bind(RADIAL, button);
+                s.save_binding(RADIAL, button);
                 false
             }
             None => false,
         };
-        if let Some(pages) = crate::radial::Pages::parse(
-            text.lines()
-                .filter_map(|line| line.split_once(':'))
-                .map(|(key, value)| (key.trim(), value.trim())),
-        ) {
-            s.radial = pages;
-        }
         let lines = || text.lines().map(str::trim);
         let saved = |action: &str| {
             let prefix = format!("bind_{action}:");
@@ -1105,11 +1147,18 @@ impl PadSettings {
             }
         }
         // The default pages aren't written: they can improve for a player who never changed them.
-        if self.radial != crate::radial::Pages::default() {
+        if self.radial != self.radial.defaults() {
             text.push_str(&self.radial.serialize());
         }
         text
     }
+    /// The controller menu and the file reader use the same installed capabilities.
+    pub fn available_actions(&self) -> impl Iterator<Item = &'static str> {
+        ACTIONS.iter().map(|a| a.0).filter(|name| {
+            map_action(name).is_none_or(|action| self.radial.map_actions.contains(&action))
+        })
+    }
+
     pub fn default_of(action: &str) -> Option<Button> {
         ACTIONS.iter().find(|a| a.0 == action).and_then(|a| a.1)
     }
@@ -1123,12 +1172,16 @@ impl PadSettings {
     /// Put `action` on `button`, or unbind it. An unknown action, or a button it can't take
     /// (`can_bind`), changes nothing.
     pub fn bind(&mut self, action: &str, button: Option<Button>) {
-        let Some((name, default)) = ACTIONS.iter().find(|a| a.0 == action) else {
-            return;
-        };
         if button.is_some_and(|b| !self.can_bind(action, b)) {
             return;
         }
+        self.save_binding(action, button);
+    }
+    // File order cannot decide which of two saved bindings survives.
+    fn save_binding(&mut self, action: &str, button: Option<Button>) {
+        let Some((name, default)) = ACTIONS.iter().find(|a| a.0 == action) else {
+            return;
+        };
         if button == *default {
             self.bindings.remove(name);
         } else {
@@ -1150,18 +1203,25 @@ impl PadSettings {
     /// Other actions on the same button (marked in the binds list).
     pub fn conflicts(&self, action: &str) -> bool {
         self.binding(action)
-            .is_some_and(|b| self.actions_of(b).iter().any(|a| *a != action))
+            .is_some_and(|b| self.bindings_of(b).any(|a| a != action))
     }
     pub fn is_default(&self, action: &str) -> bool {
         self.binding(action) == Self::default_of(action).filter(|b| self.can_bind(action, *b))
     }
-    /// The actions a button triggers, in `ACTIONS` order.
+    /// The bindings the editor shows, including conflicts from an existing file.
+    pub fn bindings_of(&self, button: Button) -> impl Iterator<Item = &'static str> {
+        ACTIONS.iter().filter_map(move |&(name, default)| {
+            let bound = self.bindings.get(name).copied().unwrap_or(default);
+            (bound == Some(button)).then_some(name)
+        })
+    }
+    /// Never fire a saved map binding alongside an existing gameplay command.
     pub fn actions_of(&self, button: Button) -> Vec<&'static str> {
-        ACTIONS
-            .iter()
-            .map(|a| a.0)
-            .filter(|a| self.binding(a) == Some(button))
-            .collect()
+        let mut actions: Vec<_> = self.bindings_of(button).collect();
+        if actions.len() > 1 {
+            actions.retain(|name| map_action(name).is_none());
+        }
+        actions
     }
 }
 
@@ -2269,6 +2329,57 @@ bind_key.hotbar.2:north
         assert_eq!(
             edges.update(&state, 0.4),
             vec![(Button::RightTrigger, true)]
+        );
+    }
+
+    #[test]
+    fn map_action_round_trip() {
+        use MapAction::*;
+        const ALL: &[MapAction] = &[Toggle, ZoomIn, ZoomOut, Enlarge];
+        for (id, command) in [
+            ("pad.toggleMinimap", Toggle),
+            ("pad.minimapZoomIn", ZoomIn),
+            ("pad.minimapZoomOut", ZoomOut),
+            ("pad.enlargeMinimap", Enlarge),
+        ] {
+            let mut pad = PadSettings::parse_with_map_actions("", ALL);
+            assert_eq!(route(id), Some(Route::NativeMap(command)));
+            assert_eq!(pad.binding(id), None);
+            assert!(pad.available_actions().any(|name| name == id));
+            assert!(!pad.can_bind(id, Button::South));
+            pad.bind(id, Some(Button::South));
+            assert_eq!(pad.actions_of(Button::South), ["key.jump"]);
+            pad.bind(id, Some(Button::East));
+            assert_eq!(pad.actions_of(Button::East), [id]);
+            assert!(!pad.can_bind("key.chat", Button::East));
+            assert_eq!(
+                PadSettings::parse_with_map_actions(&pad.serialize(), ALL),
+                pad
+            );
+        }
+        let profile =
+            "bindLayout:2\nbind_pad.toggleMinimap:east\nbind_pad.zoom:left\nbind_other.mod:rs\n";
+        let empty = PadSettings::parse_with_map_actions(profile, &[]);
+        assert!(empty.actions_of(Button::East).is_empty());
+        assert!(!empty.can_bind("pad.toggleMinimap", Button::East));
+        let saved = empty.serialize();
+        for line in profile.lines() {
+            assert!(saved.lines().any(|entry| entry == line), "{line}");
+        }
+        let pad = PadSettings::parse_with_map_actions(&saved, &[Toggle]);
+        assert_eq!(pad.actions_of(Button::East), ["pad.toggleMinimap"]);
+        assert!(
+            !pad.available_actions()
+                .any(|name| name == "pad.minimapZoomIn")
+        );
+        // A button taken in a profile without the map stays with the player's action.
+        let saved = format!("{saved}bind_key.jump:east\n");
+        let pad = PadSettings::parse_with_map_actions(&saved, &[Toggle]);
+        assert!(pad.conflicts("pad.toggleMinimap"));
+        assert_eq!(pad.actions_of(Button::East), ["key.jump"]);
+        assert_eq!(
+            PadSettings::parse_with_map_actions(&pad.serialize(), &[Toggle]),
+            pad
         );
     }
 

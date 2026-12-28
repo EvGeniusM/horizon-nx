@@ -14,6 +14,10 @@ mod tests;
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
+// Two live sample windows, each with a shading row and a possible
+// off-lattice centre. Keep the table sparse for smaller views.
+const MAX_WATCHED: usize = 2 * (64 * 65 + 1);
+
 #[derive(Default)]
 struct History {
     cursor: (u64, u64),
@@ -38,9 +42,11 @@ impl History {
 
     fn biomes_changed(&mut self, x: i32, z: i32) {
         // Only a biome change or a new column affects neighbouring tint samples.
-        for (&[cx, cz], (stamp, _)) in &mut self.watched {
-            if cx.abs_diff(x) <= 1 && cz.abs_diff(z) <= 1 {
-                stamp.revision += 1;
+        for cz in z.saturating_sub(1)..=z.saturating_add(1) {
+            for cx in x.saturating_sub(1)..=x.saturating_add(1) {
+                if let Some((stamp, _)) = self.watched.get_mut(&[cx, cz]) {
+                    stamp.revision += 1;
+                }
             }
         }
     }
@@ -155,9 +161,9 @@ impl MapRead for Window<'_, '_> {
         let tracked = &mut self.history;
         // Keep both the published and pending windows while the player moves.
         // On a jump, evict only stamps not used by either window this tick.
-        if tracked.watched.len() >= 32 && !tracked.watched.contains_key(&chunk) {
+        if tracked.watched.len() >= MAX_WATCHED && !tracked.watched.contains_key(&chunk) {
             tracked.watched.retain(|_, (_, used)| *used);
-            if tracked.watched.len() >= 32 {
+            if tracked.watched.len() >= MAX_WATCHED {
                 return ReadResult {
                     status: ReadStatus::Error,
                     ..Default::default()
@@ -241,10 +247,12 @@ pub(super) struct State {
     owners: Option<ClientSet>,
     history: History,
     stats: Stats,
+    pending_save: Option<&'static str>,
 }
 
 impl State {
     pub(super) fn reset(&mut self) {
+        self.flush_preferences();
         self.owners = None;
         self.generation += 1;
         self.history = History::default();
@@ -266,15 +274,52 @@ impl State {
         self.history.biomes_changed(x, z);
     }
 
+    pub(in crate::game) fn supports(&self, action: MapAction) -> bool {
+        self.owners
+            .as_ref()
+            .is_some_and(|owners| owners.supports(action))
+    }
+
+    pub(in crate::game) fn action(&mut self, action: MapAction, down: bool) {
+        if self.supports(action)
+            && let Some(map) = self.owners.as_mut().and_then(ClientSet::map)
+            && let Some(file) = map.action(action, down)
+        {
+            self.pending_save = Some(file);
+        }
+    }
+
+    fn flush_preferences(&mut self) {
+        if let Some(file) = self.pending_save.take()
+            && let Some(dir) = Game::options_path().parent()
+        {
+            horizon_hooks::settings::engine::save_named(dir, file);
+        }
+    }
+
     fn frame(&mut self, view: View) -> Option<HudPacket> {
-        if self.history.load_lost {
+        let map = self.owners.as_mut()?.map()?;
+        if !map.visible(view) {
             return None;
         }
-        self.owners
-            .as_mut()?
-            .map()?
-            .frame(view)
-            .filter(|p| p.key.session == self.session && p.key.device == view.device)
+        if self.history.load_lost
+            && map.revalidate(&|old| {
+                self.history
+                    .watched
+                    .get(&old.chunk)
+                    .is_some_and(|(stamp, _)| stamp.load == old.load)
+            })
+        {
+            self.history.load_lost = false;
+        }
+        let packet = if self.history.load_lost {
+            None
+        } else {
+            map.frame(view)
+                .filter(|p| p.key.session == self.session && p.key.device == view.device)
+        };
+        self.stats.frame(packet.as_ref(), self.history.load_lost);
+        packet
     }
 }
 
@@ -283,6 +328,7 @@ impl Game<'_> {
         let Some(registry) = native::installed() else {
             return;
         };
+        self.native_map.flush_preferences();
         if !self.options.execution_role.is_client()
             || !self.remote.as_ref().is_some_and(|r| r.logged_in)
         {
@@ -352,9 +398,20 @@ impl Game<'_> {
         if self.native_map.owners.is_none() || !self.remote.as_ref().is_some_and(|r| r.logged_in) {
             return None;
         }
+        let partial = self.clock.camera_fraction();
         let position = self
             .previous_position
-            .lerp(self.player.as_ref()?.position, self.clock.camera_fraction());
+            .lerp(self.player.as_ref()?.position, partial);
+        let [x, y, z] = self
+            .remote_minecart_rider_position(partial as f32)
+            .unwrap_or([position.x, position.y, position.z]);
+        // The eye angle already includes the interpolated passenger turn,
+        // before a mirrored third-person view rotates the camera.
+        let yaw = if self.riding.is_some() && !self.studio.flying() {
+            self.view.eye_rotation[0]
+        } else {
+            self.yaw
+        };
         let renderer = self.renderer.as_mut()?;
         let device = renderer.hud.native_device();
         while let Some(ack) = renderer.hud.native_ack() {
@@ -366,18 +423,23 @@ impl Game<'_> {
         let mut history = std::mem::take(&mut self.native_map.history);
         history.synchronize(self);
         self.native_map.history = history;
-        let packet = self.native_map.frame(View {
+        use horizon_client::extras::Corner::*;
+        let obscured = [TopLeft, TopRight, BottomLeft, BottomRight]
+            .map(|corner| !self.native_corner_shown(corner));
+        self.native_map.frame(View {
             width,
             height,
             scale,
             visible: true,
             device,
-            position: [position.x, position.z],
-        });
-        self.native_map
-            .stats
-            .frame(packet.as_ref(), self.native_map.history.load_lost);
-        packet
+            position: [x, z],
+            elevation: y,
+            yaw,
+            screen: self.screen != super::Screen::Playing
+                || self.screen_over_playing()
+                || self.pause,
+            obscured,
+        })
     }
 }
 

@@ -200,9 +200,13 @@ const BIND_TEXT: &str = "Press this row, then the button that should do it.";
 /// Every page's settings, in named groups of related rows. Settings another controller feature
 /// brings get a group here, or a new `Page` when they are a subject of their own.
 pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
-    let binds: Vec<Setting> = gamepad::ACTIONS
-        .iter()
-        .map(|(action, _)| Setting {
+    rows_for(&PadSettings::default())
+}
+
+fn rows_for(pad: &PadSettings) -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
+    let binds: Vec<Setting> = pad
+        .available_actions()
+        .map(|action| Setting {
             item: Item::Bind(action),
             text: BIND_TEXT,
         })
@@ -499,8 +503,7 @@ impl Context {
 fn binding(action: &'static str, pad: &PadSettings, glyphs: Glyphs) -> Binding {
     let shared = match pad.binding(action) {
         Some(button) if pad.conflicts(action) => pad
-            .actions_of(button)
-            .into_iter()
+            .bindings_of(button)
             .filter(|other| *other != action)
             .map(|other| lang::get(gamepad::action_caption(other)))
             .collect(),
@@ -602,7 +605,7 @@ impl Screen for ControllerScreen {
             listed: true,
             heading: None,
         };
-        rows().into_iter().map(sheet).collect()
+        rows_for(&s.controller).into_iter().map(sheet).collect()
     }
     /// A tick box or a value steps; Reset All puts every action back. The shell starts a
     /// binding's wait and slides a slider; a line to read does nothing.
@@ -769,6 +772,32 @@ mod tests {
     }
 
     #[test]
+    fn map_action_round_trip() {
+        use horizon_hooks::native::map::MapAction::{Enlarge, Toggle};
+        let mut s = Settings::default();
+        let screen = ControllerScreen::default();
+        let map_rows = |s: &Settings| {
+            screen
+                .sheets(s)
+                .into_iter()
+                .flat_map(|sheet| sheet.groups)
+                .flat_map(|group| group.rows)
+                .filter_map(|row| match row.id {
+                    Item::Bind(id)
+                        if matches!(gamepad::route(id), Some(gamepad::Route::NativeMap(_))) =>
+                    {
+                        Some(id)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(map_rows(&s).is_empty());
+        s.controller = PadSettings::parse_with_map_actions("", &[Toggle, Enlarge]);
+        assert_eq!(map_rows(&s), ["pad.toggleMinimap", "pad.enlargeMinimap"]);
+    }
+
+    #[test]
     fn every_bindable_action_has_a_row_and_no_option_is_listed_twice() {
         let items: Vec<Item> = rows()
             .into_iter()
@@ -776,7 +805,7 @@ mod tests {
             .flat_map(|(_, rows)| rows)
             .map(|r| r.item)
             .collect();
-        for (action, _) in gamepad::ACTIONS {
+        for action in PadSettings::default().available_actions() {
             assert!(items.contains(&Item::Bind(action)), "{action}");
         }
         for (i, item) in items.iter().enumerate() {

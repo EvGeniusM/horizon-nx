@@ -10,24 +10,29 @@ use std::sync::{
 };
 
 const VERTEX: &str = r#"#version 450
-layout(std140, binding=0) uniform Window { vec4 source; };
-layout(location=0) out vec2 texel;
+layout(std140, binding=0) uniform Window { vec4 corners[4]; };
+layout(location=0) out vec4 samplePoint;
 void main() {
     vec2 corner = vec2(gl_VertexID & 1, (gl_VertexID >> 1) & 1);
-    texel = source.xy + corner * source.zw;
+    samplePoint = corners[gl_VertexID];
     gl_Position = vec4(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);
 }
 "#;
 const FRAGMENT: &str = r#"#version 450
 layout(binding=0) uniform sampler2D pixels;
-layout(location=0) in vec2 texel;
+layout(location=0) in vec4 samplePoint;
 layout(location=0) out vec4 color;
 #ifdef COVERAGE
 layout(location=1) out float mask;
 #endif
 void main() {
-    ivec2 size = textureSize(pixels, 0);
-    color = texelFetch(pixels, clamp(ivec2(texel), ivec2(0), size - 1), 0);
+    vec2 texel = samplePoint.xy;
+    vec2 size = vec2(textureSize(pixels, 0));
+    if (dot(samplePoint.zw, samplePoint.zw) > 1.0 ||
+        !all(greaterThanEqual(texel, vec2(0.0))) || !all(lessThan(texel, size))) {
+        discard;
+    }
+    color = texelFetch(pixels, ivec2(texel), 0);
 #ifdef COVERAGE
     mask = color.a;
 #endif
@@ -220,6 +225,7 @@ impl Cache {
         signal: Arc<AtomicU64>,
     ) -> Result<wgpu::CommandBuffer, HudError> {
         let (rect, source) = draw.window(size).ok_or(HudError::Target)?;
+        let corners = draw.corners(source);
         let color = attachment(color, wgpu::TextureFormat::Rgba8Unorm, size)?;
         let mask = mask
             .map(|v| attachment(v, wgpu::TextureFormat::R8Unorm, size))
@@ -242,7 +248,7 @@ impl Cache {
                     size[0],
                     size[1],
                     rect.as_ptr(),
-                    source.as_ptr(),
+                    &corners,
                     upload,
                 ) {
                     return Err(HudError::Capacity);

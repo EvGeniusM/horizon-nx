@@ -2277,22 +2277,25 @@ void *dkp_hud_image(void *ptr, const uint8_t *vert, size_t vs, const uint8_t *fr
     return img;
 }
 
+// Matches hud_window::Corners and the vertex uniform block (four std140 vec4s).
+typedef float DkpHudCorners[4][4];
+
 // A fresh list, with no inherited pipeline or binding cache. The upper bound
 // includes begin, copy, full barrier, both targets, bindings, draw and end.
 // finish() seals the list here so a failed allocation cancels only this draw.
 bool dkp_hud_record(void *command, void *image, void *color, void *mask, uint32_t w, uint32_t h,
-                    const float *rect, const float *source, bool upload) {
+                    const float *rect, const DkpHudCorners *corners, bool upload) {
     Command *cmd = command;
     HudImage *img = image;
     View *target = color, *coverage = mask;
-    if (!cmd || cmd->started || !target || !img || !w || !h || !rect || !source ||
+    if (!cmd || cmd->started || !target || !img || !w || !h || !rect || !corners ||
         target->texture->ctx != cmd->ctx || img->texture->ctx != cmd->ctx ||
         (coverage && coverage->texture->ctx != cmd->ctx) ||
         img->pipeline->color_count != (coverage ? 2 : 1) ||
         ring_budget < kick_entries + 8 || !reserve(cmd, 2048)) return false;
     // Per-draw texel window. The command arena retires with this list and
     // remains independent of the immutable image shared by successive frames.
-    const DkGpuAddr window = dkp_upload(cmd, source, 4 * sizeof(float));
+    const DkGpuAddr window = dkp_upload(cmd, corners, sizeof(*corners));
     if (window == DK_GPU_ADDR_INVALID) return false;
     if (upload) {
         const DkpRegion region = {.width = img->width, .height = img->height, .depth = 1};
@@ -2303,7 +2306,7 @@ bool dkp_hud_record(void *command, void *image, void *color, void *mask, uint32_
     DkpPassDesc pass = {.colors = {target, coverage}, .color_count = coverage ? 2 : 1, .width = w, .height = h};
     dkp_pass(cmd, &pass);
     dkp_bind(cmd, img->pipeline);
-    dkp_uniform_buffer(cmd, DkStageFlag_Vertex, 0, window, 4 * sizeof(float));
+    dkp_uniform_buffer(cmd, DkStageFlag_Vertex, 0, window, sizeof(*corners));
     dkp_viewport(cmd, rect[0], rect[1], rect[2], rect[3], 0, 1);
     // texelFetch uses the permanently reserved default sampler.
     const uint32_t handle = dkMakeTextureHandle(img->view->slot, 0);

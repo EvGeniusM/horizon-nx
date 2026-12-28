@@ -14,7 +14,7 @@ macro_rules! actions {
             /// In `Options.keyMappings` order, then Horizon's own mappings, the pad-only actions last.
             pub const ALL: &[Action] = &[$($(#[$attr])* Action::$variant,)*];
             /// The saved name: vanilla's for a mapping, `pad.*` for Horizon's own.
-            pub fn name(self) -> &'static str {
+            pub const fn name(self) -> &'static str {
                 match self {
                     $($(#[$attr])* Action::$variant => $name,)*
                 }
@@ -99,6 +99,10 @@ actions! {
     HotbarPrevious, "pad.hotbarPrevious", None;
     HotbarNext, "pad.hotbarNext", None;
     Radial, "pad.radial", None;
+    ToggleMinimap, "pad.toggleMinimap", None;
+    MinimapZoomIn, "pad.minimapZoomIn", None;
+    MinimapZoomOut, "pad.minimapZoomOut", None;
+    EnlargeMinimap, "pad.enlargeMinimap", None;
     #[cfg(feature = "switch-mods")]
     Zoom, "pad.zoom", None;
     #[cfg(feature = "switch-mods")]

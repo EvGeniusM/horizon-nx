@@ -19,6 +19,8 @@ pub trait Store: Sync {
     fn file(&self) -> &'static str;
     /// Whether a line's key is this store's.
     fn owns(&self, key: &str) -> bool;
+    /// Called once per profile, including when its file is missing.
+    fn begin_load(&self) {}
     /// One of its lines (key and value trimmed), as the game loads the settings. A value it can't
     /// read keeps the setting as it was.
     fn load(&self, key: &str, value: &str);
@@ -56,6 +58,12 @@ pub mod engine {
         append_lines(all(), file, text)
     }
 
+    /// Persist only the registered stores sharing a provider's own file.
+    pub fn save_named(dir: &Path, file: &str) {
+        let stores: Vec<_> = all().iter().copied().filter(|s| s.file() == file).collect();
+        save_files(&stores, dir, &[]);
+    }
+
     /// Writes the stores' own files in `dir`: every file of a store but `engine_files`, the ones
     /// the engine writes with [`append`]. A line of the file that no store owns is kept.
     pub fn save_own(dir: &Path, engine_files: &[&str]) {
@@ -83,6 +91,9 @@ fn lines(text: &str) -> impl Iterator<Item = (&str, &str, &str)> {
 }
 
 fn load_into(stores: &[&dyn Store], read: &mut dyn FnMut(&str) -> Option<String>) {
+    for store in stores {
+        store.begin_load();
+    }
     for file in files(stores) {
         let Some(text) = read(file) else {
             continue;
@@ -170,6 +181,9 @@ mod tests {
         fn owns(&self, key: &str) -> bool {
             key == self.key
         }
+        fn begin_load(&self) {
+            self.set(false);
+        }
         fn load(&self, _key: &str, value: &str) {
             match value {
                 "true" => self.set(true),
@@ -190,6 +204,14 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn changing_profiles_clears_a_missing_preference() {
+        let toggle = Switch::new("probe.txt", "toggle");
+        toggle.set(true);
+        load_into(&[&toggle], &mut |_| None);
+        assert!(!toggle.on());
     }
 
     #[test]

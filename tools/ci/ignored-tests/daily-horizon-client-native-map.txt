@@ -1,1 +1,4 @@
+horizon-client game::native_map::tests::loaded_history_covers_both_sample_windows lib daily resources
 horizon-client game::native_map::tests::loaded_window_follows_client_generation lib daily resources
+horizon-client game::pad::parity_tests::enlarge_releases_on_focus_loss lib daily resources
+horizon-client game::pad::parity_tests::minimap_radial_once lib daily resources

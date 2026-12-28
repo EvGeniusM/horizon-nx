@@ -44,9 +44,9 @@ fn slot_label(slot: &Slot) -> String {
 
 /// What the slot after `slot` (before, `back`) holds: Empty between the last action and the first.
 /// A missing action steps as Empty does.
-fn step(slot: &Slot, back: bool) -> Slot {
+fn step(pages: &Pages, slot: &Slot, back: bool) -> Slot {
     let order: Vec<_> = std::iter::once(None)
-        .chain(RadialAction::ALL.map(Some))
+        .chain(pages.available_actions().map(Some))
         .collect();
     let at = order
         .iter()
@@ -222,7 +222,7 @@ impl Screen for RadialScreen {
         let pages = &mut s.controller.radial;
         match row {
             RadialRow::Slot(page, slot) => {
-                let next = step(pages.page(page).slot(slot), back);
+                let next = step(pages, pages.page(page).slot(slot), back);
                 pages.set_slot(page, slot, next);
             }
             RadialRow::Rename(page) => {
@@ -235,7 +235,7 @@ impl Screen for RadialScreen {
                 self.show = Some(pages.clamp(page));
             }
             RadialRow::Reset => {
-                *pages = Pages::default();
+                *pages = pages.defaults();
                 self.show = Some(0);
             }
             // The shell starts its wait (`gamepad::opener_refused` refused, Start cancels).
@@ -332,7 +332,7 @@ impl Screen for PickScreen {
         let about = lang::get("horizon.radial.pick.about");
         let mut rows =
             vec![Row::new(PickRow::Slot, named.clone(), Value::Note).about(about.clone())];
-        for action in std::iter::once(None).chain(RadialAction::ALL.map(Some)) {
+        for action in std::iter::once(None).chain(pages.available_actions().map(Some)) {
             let id = PickRow::Pick(action);
             let value = if current == Some(id) {
                 Value::Choice(lang::get("horizon.radial.pick.current"))
@@ -546,19 +546,18 @@ mod tests {
 
     #[test]
     fn a_slot_steps_through_empty_and_every_action_both_ways() {
+        let pages = Pages::default();
+        let step = |slot: &Slot, back| step(&pages, slot, back);
         let mut seen = vec![Slot::Empty];
         let mut slot = Slot::Empty;
-        for _ in RadialAction::ALL {
+        for _ in pages.available_actions() {
             slot = step(&slot, false);
             seen.push(slot.clone());
         }
         assert_eq!(step(&slot, false), Slot::Empty, "the last wraps to Empty");
         let actions: Vec<_> = seen.iter().filter_map(Slot::action).collect();
-        assert_eq!(actions, RadialAction::ALL.to_vec());
-        assert_eq!(
-            step(&Slot::Empty, true).action(),
-            RadialAction::ALL.last().copied()
-        );
+        assert_eq!(actions, pages.available_actions().collect::<Vec<_>>());
+        assert_eq!(step(&Slot::Empty, true).action(), actions.last().copied());
         let chat = Slot::Action(RadialAction::Chat);
         assert_eq!(step(&step(&chat, true), false), chat);
         // A missing action steps on as Empty would.
@@ -581,7 +580,7 @@ mod tests {
         // Right on the focused row steps it.
         shell.set_focus(Some(shell::Target::Row(RadialRow::Slot(0, 2))));
         shell.key(&mut s, K::ArrowRight, None, false, SIZE);
-        let stepped = step(before.page(0).slot(2), false);
+        let stepped = step(&before, before.page(0).slot(2), false);
         assert_eq!(*s.controller.radial.page(0).slot(2), stepped);
     }
 
@@ -602,8 +601,9 @@ mod tests {
         assert_eq!(rows[0].value, Value::Note);
         // Empty, then every action, each once; only the slot's own marked.
         let picks: Vec<_> = rows[1..].iter().map(|row| row.id).collect();
+        let pages = &s.controller.radial;
         let every: Vec<_> = std::iter::once(None)
-            .chain(RadialAction::ALL.map(Some))
+            .chain(pages.available_actions().map(Some))
             .map(PickRow::Pick)
             .collect();
         assert_eq!(picks, every);
@@ -626,6 +626,34 @@ mod tests {
     }
 
     #[test]
+    fn map_action_round_trip() {
+        use horizon_hooks::native::map::MapAction::{Enlarge, Toggle};
+        let mut s = Settings {
+            controller: gamepad::PadSettings::parse_with_map_actions("", &[Toggle, Enlarge]),
+            ..Settings::default()
+        };
+        let mut picker = PickScreen::default();
+        picker.open_on((0, 1), &s.controller.radial);
+        let maps: Vec<_> = picker
+            .sheets(&s)
+            .into_iter()
+            .flat_map(|sheet| sheet.groups)
+            .flat_map(|group| group.rows)
+            .filter_map(|row| match row.id {
+                PickRow::Pick(Some(RadialAction::NativeMap(action))) => Some(action),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(maps, [Toggle]);
+        let pick = PickRow::Pick(Some(RadialAction::NativeMap(Toggle)));
+        picker.press(&mut s, pick, false);
+        assert_eq!(picker.open_on((0, 1), &s.controller.radial), pick);
+        let mut screen = RadialScreen::default();
+        screen.press(&mut s, RadialRow::Slot(0, 1), false);
+        assert!(s.controller.radial.page(0).slot(1).is_empty());
+    }
+
+    #[test]
     fn a_missing_action_says_which_it_is() {
         let mut s = Settings::default();
         s.controller
@@ -645,7 +673,10 @@ mod tests {
         let outputs = shell.key(&mut s, K::ArrowRight, None, false, SIZE);
         assert!(outputs.contains(&Output::Event(Event::Changed)));
         let after = s.controller.radial.page(0);
-        assert_eq!(*after.slot(0), step(before.slot(0), false));
+        assert_eq!(
+            *after.slot(0),
+            step(&s.controller.radial, before.slot(0), false)
+        );
         assert_eq!(after.slots()[1..], before.slots()[1..]);
         assert!(shell.changed());
         undo(&mut shell, &mut s);

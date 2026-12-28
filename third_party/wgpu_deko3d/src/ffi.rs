@@ -180,7 +180,7 @@ unsafe extern "C" {
         w: u32,
         h: u32,
         rect: *const f32,
-        source: *const f32,
+        corners: *const super::hud_window::Corners,
         upload: bool,
     ) -> bool;
 

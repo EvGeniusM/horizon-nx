@@ -7,7 +7,8 @@
 //! Every tuning value of how the menu behaves and feels is here, at the top: tilts, timings and
 //! the haptic pulses. How it looks (sizes, colours, motion) is `radial_overlay`'s, in its own
 //! block of constants.
-use crate::gamepad::Pulse;
+use crate::gamepad::{self, Pulse};
+use horizon_hooks::native::map::MapAction;
 use std::time::{Duration, Instant};
 
 /// The tick as the stick reaches a slot: the light motor alone, briefly, felt rather than heard,
@@ -128,6 +129,7 @@ pub enum RadialAction {
     QuickActions,
     /// F3's debug screen.
     DebugOverlay,
+    NativeMap(MapAction),
     #[cfg(feature = "switch-mods")]
     CoordsToggle,
     #[cfg(feature = "switch-mods")]
@@ -149,7 +151,7 @@ const ALIASES: [(&str, RadialAction); 3] = [
 ];
 impl RadialAction {
     /// Every action a slot can hold.
-    pub const ALL: [Self; 18 + 6 * cfg!(feature = "switch-mods") as usize] = [
+    pub const ALL: [Self; 21 + 6 * cfg!(feature = "switch-mods") as usize] = [
         Self::Inventory,
         Self::Chat,
         Self::Command,
@@ -180,7 +182,18 @@ impl RadialAction {
         Self::Atlas(crate::gamepad::AtlasAction::Visibility),
         #[cfg(feature = "switch-mods")]
         Self::Atlas(crate::gamepad::AtlasAction::List),
+        Self::NativeMap(MapAction::Toggle),
+        Self::NativeMap(MapAction::ZoomIn),
+        Self::NativeMap(MapAction::ZoomOut),
     ];
+    fn supported(self, map_actions: &[MapAction]) -> bool {
+        match self {
+            Self::NativeMap(action) => {
+                action != MapAction::Enlarge && map_actions.contains(&action)
+            }
+            _ => true,
+        }
+    }
     /// Its id in the settings file: a vanilla key mapping's name (`key.chat`), or one of
     /// Horizon's own in its namespace (`horizon:emote`).
     pub fn id(self) -> &'static str {
@@ -188,12 +201,16 @@ impl RadialAction {
             Self::Emote => "horizon:emote",
             Self::HotbarPrevious => "horizon:hotbar_previous",
             Self::HotbarNext => "horizon:hotbar_next",
+            Self::NativeMap(MapAction::Toggle) => "horizon:toggle_minimap",
+            Self::NativeMap(MapAction::ZoomIn) => "horizon:minimap_zoom_in",
+            Self::NativeMap(MapAction::ZoomOut) => "horizon:minimap_zoom_out",
             other => other.action(),
         }
     }
     /// The bindable action it runs, as the binds list names it (`gamepad::route`).
     pub fn action(self) -> &'static str {
         match self {
+            Self::NativeMap(action) => gamepad::map_binding(action),
             Self::Inventory => "key.inventory",
             Self::Chat => "key.chat",
             Self::Command => "key.command",
@@ -240,6 +257,7 @@ impl RadialAction {
     /// Its short caption for a slot: a slot is narrow, and the binds list's names are long.
     pub fn caption_key(self) -> &'static str {
         match self {
+            Self::NativeMap(action) => action.label(),
             Self::Inventory => "horizon.radial.action.key_inventory",
             Self::Chat => "horizon.radial.action.key_chat",
             Self::Command => "horizon.radial.action.key_command",
@@ -280,12 +298,12 @@ pub enum Slot {
 }
 impl Slot {
     /// The slot a saved id reads as.
-    fn read(id: &str) -> Self {
+    fn read(id: &str, map_actions: &[MapAction]) -> Self {
         match id.trim() {
             "" => Self::Empty,
-            id => {
-                RadialAction::from_id(id).map_or_else(|| Self::Missing(id.to_owned()), Self::Action)
-            }
+            id => RadialAction::from_id(id)
+                .filter(|a| a.supported(map_actions))
+                .map_or_else(|| Self::Missing(id.to_owned()), Self::Action),
         }
     }
     /// What the settings file says for it: nothing for an empty slot.
@@ -347,10 +365,8 @@ impl Preset {
     fn of_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|preset| preset.id() == id)
     }
-    /// The page as Horizon makes it now. Only actions with no default button that always run, so
-    /// the menu adds to the pad rather than repeating it: the screens, then the camera, on the
-    /// straight directions, the easiest to flick. `RadialAction::ALL` has the rest.
-    fn page(self) -> Page {
+    /// Map shortcuts occupy only the spare left sectors of the General preset.
+    fn page(self, map_actions: &[MapAction]) -> Page {
         use RadialAction as A;
         let (name, [up, right, down]) = match self {
             Self::General => (
@@ -365,6 +381,17 @@ impl Preset {
         let mut slots: [Slot; SLOTS] = Default::default();
         for (at, action) in [(0, up), (2, right), (4, down)] {
             slots[at] = Slot::Action(action);
+        }
+        if self == Self::General {
+            for (slot, action) in [
+                (6, MapAction::Toggle),
+                (7, MapAction::ZoomIn),
+                (5, MapAction::ZoomOut),
+            ] {
+                if map_actions.contains(&action) {
+                    slots[slot] = Slot::Action(A::NativeMap(action));
+                }
+            }
         }
         Page {
             name: PageName::Builtin(name),
@@ -444,10 +471,9 @@ impl Page {
 /// a file from a Horizon that shows more keeps them.
 pub const PARSE_MAX: usize = 16;
 
-/// The version of the default pages a file was written against (`radialLayout`). 1: the General
-/// and Camera presets. A change to what a preset holds, or to the default page list, raises it.
-/// A file without the line is read as layout 1, the first.
-pub const RADIAL_LAYOUT: u32 = 1;
+/// Layout 2 distinguishes a preset that follows the installed map from explicit
+/// slots, including a player clearing the left sector before disabling the map.
+pub const RADIAL_LAYOUT: u32 = 2;
 pub const LAYOUT_KEY: &str = "radialLayout";
 
 /// A player's pages: at least one. The menu and the editor see the first `MAX_PAGES`; the rest
@@ -455,6 +481,8 @@ pub const LAYOUT_KEY: &str = "radialLayout";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pages {
     pages: Vec<Page>,
+    /// The installed profile is fixed at startup and never saved with these pages.
+    pub(crate) map_actions: &'static [MapAction],
     /// `radial_` lines no page of the first `PARSE_MAX` took, kept as they were.
     extra: Vec<(String, String)>,
     /// The newest `radialLayout` the file has been written against: this game's, or a newer
@@ -463,14 +491,26 @@ pub struct Pages {
 }
 impl Default for Pages {
     fn default() -> Self {
+        Self::with_map_actions(gamepad::installed_map_actions())
+    }
+}
+impl Pages {
+    pub(crate) fn with_map_actions(map_actions: &'static [MapAction]) -> Self {
         Self {
-            pages: Preset::ALL.map(Preset::page).to_vec(),
+            pages: Preset::ALL.map(|preset| preset.page(map_actions)).to_vec(),
+            map_actions,
             extra: Vec::new(),
             layout: RADIAL_LAYOUT,
         }
     }
-}
-impl Pages {
+    pub fn defaults(&self) -> Self {
+        Self::with_map_actions(self.map_actions)
+    }
+    pub fn available_actions(&self) -> impl Iterator<Item = RadialAction> {
+        RadialAction::ALL
+            .into_iter()
+            .filter(|a| a.supported(self.map_actions))
+    }
     /// The pages the menu turns through.
     pub fn len(&self) -> usize {
         self.pages.len().min(MAX_PAGES)
@@ -930,13 +970,16 @@ impl Page {
     }
     /// Edited back to what the preset it came from is now, it is that preset again, and goes on
     /// following the defaults; not in a file a newer Horizon wrote (`ahead`).
-    fn settle(&mut self, ahead: bool) {
+    fn settle(&mut self, ahead: bool, map_actions: &[MapAction]) {
         // A preset this game doesn't know keeps its line, and only it says what the page is.
-        if ahead || self.extra.iter().any(|(field, _)| field == "preset") {
+        if ahead
+            || !self.overflow.is_empty()
+            || self.extra.iter().any(|(field, _)| field == "preset")
+        {
             return;
         }
         if let Some(origin) = self.origin {
-            let preset = origin.page();
+            let preset = origin.page(map_actions);
             if (&self.name, &self.kind) == (&preset.name, &preset.kind) {
                 self.preset = Some(origin);
             }
@@ -949,6 +992,12 @@ impl Pages {
     /// Put an action in a slot, or empty it. A page without slots of its own gets them, empty.
     /// The same action again changes nothing.
     pub fn set_slot(&mut self, page: usize, slot: usize, to: Slot) {
+        if to
+            .action()
+            .is_some_and(|action| !action.supported(self.map_actions))
+        {
+            return;
+        }
         let page = self.clamp(page);
         let ahead = self.ahead();
         let page = &mut self.pages[page];
@@ -968,7 +1017,7 @@ impl Pages {
         if let PageKind::Fixed(slots) = &mut page.kind {
             slots[slot] = to;
         }
-        page.settle(ahead);
+        page.settle(ahead, self.map_actions);
     }
     /// The same name again changes nothing.
     pub fn rename(&mut self, page: usize, name: &str) {
@@ -978,7 +1027,7 @@ impl Pages {
         let name = PageName::custom(name);
         if page.name != name {
             page.touched().name = name;
-            page.settle(ahead);
+            page.settle(ahead, self.map_actions);
         }
     }
     /// Another empty page at the end of those shown; its index, or `None` at `MAX_PAGES`.
@@ -1011,6 +1060,12 @@ impl Pages {
     /// `radialLayout` is the layout the file was written against. One newer than this game's is
     /// kept, and its pages stay as saved; one older goes through `migrate`.
     pub fn parse<'a>(lines: impl Iterator<Item = (&'a str, &'a str)>) -> Option<Self> {
+        Self::parse_with_map_actions(lines, gamepad::installed_map_actions())
+    }
+    pub(crate) fn parse_with_map_actions<'a>(
+        lines: impl Iterator<Item = (&'a str, &'a str)>,
+        map_actions: &'static [MapAction],
+    ) -> Option<Self> {
         let mut numbered = std::collections::BTreeMap::<usize, Vec<(&str, &str)>>::new();
         let mut extra = Vec::new();
         let mut saved_layout = None;
@@ -1036,7 +1091,6 @@ impl Pages {
         if numbered.is_empty() && extra.is_empty() && layout == RADIAL_LAYOUT {
             return None;
         }
-        let ahead = layout > RADIAL_LAYOUT;
         let mut pages = Vec::new();
         for (index, fields) in numbered {
             if pages.len() == PARSE_MAX {
@@ -1046,27 +1100,36 @@ impl Pages {
                     }),
                 );
             } else {
-                pages.push(Page::read(fields, ahead));
+                pages.push(Page::read(fields, map_actions));
             }
         }
         // A newer Horizon that wrote only the layout (its pages were its defaults) has ours.
         if pages.is_empty() {
-            pages = Self::default().pages;
+            pages = Self::with_map_actions(map_actions).pages;
         }
         let mut read = Self {
             pages,
+            map_actions,
             extra,
             layout,
         };
         read.migrate(from);
         Some(read)
     }
-    /// What a file written against an older `radialLayout` needs to read as this one's. Layout 1
-    /// is the first, so there is nothing yet. A change to a preset adds a step here for the
-    /// layouts before it: a page saved by its slots that is that preset as it was then is the
-    /// preset again (`settle` only knows the preset as it is now).
+    /// Only layout 1 could store an untouched default as plain slots. Later
+    /// explicit slots belong to the player even when a different build happens
+    /// to have the same default.
     fn migrate(&mut self, from: u32) {
-        debug_assert!(from <= self.layout);
+        if from < 2 {
+            for page in &mut self.pages {
+                if page.preset.is_none() {
+                    page.settle(false, &[]);
+                    if let Some(preset) = page.preset {
+                        page.kind = preset.page(self.map_actions).kind;
+                    }
+                }
+            }
+        }
     }
     /// The lines `parse` reads, after the layout they were written against.
     pub fn serialize(&self) -> String {
@@ -1119,14 +1182,13 @@ impl Page {
     fn foreign_kind(&self) -> bool {
         self.extra.iter().any(|(field, _)| field == KIND_FIELD)
     }
-    /// A page from its fields, in the file's order; `ahead` when a newer Horizon wrote them.
-    fn read(fields: Vec<(&str, &str)>, ahead: bool) -> Self {
+    /// A page from its fields in file order.
+    fn read(fields: Vec<(&str, &str)>, map_actions: &[MapAction]) -> Self {
         let preset = fields
             .iter()
             .find(|(field, _)| *field == "preset")
             .and_then(|(_, id)| Preset::of_id(id));
-        let mut page = preset.map_or_else(Page::empty, Preset::page);
-        let settle = preset.is_none();
+        let mut page = preset.map_or_else(Page::empty, |preset| preset.page(map_actions));
         let foreign = preset.is_none()
             && fields
                 .iter()
@@ -1146,7 +1208,7 @@ impl Page {
                     let mut slots: [Slot; SLOTS] = Default::default();
                     let mut ids = value.split(',');
                     for (cell, id) in slots.iter_mut().zip(ids.by_ref()) {
-                        *cell = Slot::read(id);
+                        *cell = Slot::read(id, map_actions);
                     }
                     page.overflow = ids.map(|id| id.trim().to_owned()).collect();
                     // Trailing commas hold nothing.
@@ -1159,12 +1221,7 @@ impl Page {
                 _ => page.extra.push((field.to_owned(), value.to_owned())),
             }
         }
-        // A page saved by its slots that is its default page as it is now (from a file before
-        // presets, or edited back) follows the defaults again.
-        if settle {
-            page.origin = Preset::named(&page.name);
-            page.settle(ahead);
-        }
+        page.origin = Preset::named(&page.name);
         page
     }
 }
@@ -1748,6 +1805,75 @@ mod tests {
     }
 
     #[test]
+    fn map_action_round_trip() {
+        use MapAction::*;
+        const ALL: &[MapAction] = &[Toggle, ZoomIn, ZoomOut, Enlarge];
+        let full = Pages::with_map_actions(ALL);
+        let toggle = Pages::with_map_actions(&[Toggle]);
+        for (slot, command, id, binding) in [
+            (6, Toggle, "horizon:toggle_minimap", "pad.toggleMinimap"),
+            (7, ZoomIn, "horizon:minimap_zoom_in", "pad.minimapZoomIn"),
+            (5, ZoomOut, "horizon:minimap_zoom_out", "pad.minimapZoomOut"),
+        ] {
+            let action = RadialAction::NativeMap(command);
+            assert_eq!(RadialAction::from_id(id), Some(action));
+            assert_eq!(action.action(), binding);
+            assert_eq!(action.id(), id);
+            assert_eq!(full.page(0).slot(slot).action(), Some(action));
+            assert!(full.page(1).slot(slot).is_empty());
+            assert_eq!(
+                toggle.page(0).slot(slot).action(),
+                (command == Toggle).then_some(action)
+            );
+        }
+        assert_eq!(RadialAction::from_id("horizon:enlarge_minimap"), None);
+        assert!(
+            !full
+                .available_actions()
+                .any(|a| a == RadialAction::NativeMap(Enlarge))
+        );
+        assert_eq!(
+            Pages::parse_with_map_actions(lines(&full.serialize()), &[Toggle]),
+            Some(toggle)
+        );
+        let slots = "key.chat,other:dash,,,,,horizon:toggle_minimap,,other:ninth";
+        let custom =
+            Pages::parse_with_map_actions([("radial_0_slots", slots)].into_iter(), ALL).unwrap();
+        assert!(custom.page(0).slot(5).is_empty());
+        assert_eq!(
+            custom.page(0).slot(6).action(),
+            Some(RadialAction::NativeMap(Toggle))
+        );
+        assert!(custom.page(0).slot(7).is_empty());
+        let empty = Pages::parse_with_map_actions(lines(&custom.serialize()), &[]).unwrap();
+        assert_eq!(empty.page(0).slot(6).action(), None);
+        assert!(empty.serialize().contains(slots));
+        assert_eq!(
+            Pages::parse_with_map_actions(lines(&empty.serialize()), ALL),
+            Some(custom)
+        );
+    }
+
+    #[test]
+    fn clearing_the_map_slot_survives_a_build_without_a_map() {
+        let maps: &[MapAction] = &[MapAction::Toggle];
+        let mut pages = Pages::with_map_actions(maps);
+        pages.set_slot(0, 6, Slot::Empty);
+        let empty = Pages::parse_with_map_actions(lines(&pages.serialize()), &[]).unwrap();
+        let back = Pages::parse_with_map_actions(lines(&empty.serialize()), maps).unwrap();
+        assert_eq!(back, pages);
+        assert!(back.page(0).slot(6).is_empty());
+        let legacy = "radialLayout:1\nradial_0_name:horizon.radial.page.general\n\
+                      radial_0_slots:key.advancements,,key.command,,key.socialInteractions,,,\n";
+        let upgraded = Pages::parse_with_map_actions(lines(legacy), maps).unwrap();
+        assert_eq!(upgraded.page(0), Pages::with_map_actions(maps).page(0));
+        let wide = format!("{},other:ninth\n", legacy.trim_end());
+        let custom = Pages::parse_with_map_actions(lines(&wide), maps).unwrap();
+        assert!(custom.page(0).slot(6).is_empty());
+        assert!(custom.serialize().contains("other:ninth"));
+    }
+
+    #[test]
     fn every_action_reaches_the_game_and_has_one_id_in_its_namespace() {
         for action in RadialAction::ALL {
             assert!(
@@ -1770,7 +1896,17 @@ mod tests {
             .into_iter()
             .filter(|action| action.is_horizons())
             .collect();
-        assert_eq!(horizons, [A::Emote, A::HotbarPrevious, A::HotbarNext]);
+        assert_eq!(
+            horizons,
+            [
+                A::Emote,
+                A::HotbarPrevious,
+                A::HotbarNext,
+                A::NativeMap(MapAction::Toggle),
+                A::NativeMap(MapAction::ZoomIn),
+                A::NativeMap(MapAction::ZoomOut),
+            ]
+        );
         // Held actions, the opener itself and anything else aren't slot actions.
         for id in [
             "key.attack",
@@ -1819,7 +1955,7 @@ mod tests {
             ("coords_hud.toggle", "coords"),
             ("coords_hud.where", "where"),
         ] {
-            let slot = Slot::read(id);
+            let slot = Slot::read(id, &[]);
             assert_eq!(slot.id(), id);
             assert_eq!(
                 slot.action()
@@ -1847,7 +1983,7 @@ mod tests {
     #[test]
     fn what_this_game_doesnt_know_survives_a_save() {
         let file = [
-            ("radialLayout", "1"),
+            ("radialLayout", "2"),
             // A slot from a newer Horizon or a mod, a field and a kind it doesn't read.
             ("radial_0_label", "Mine"),
             ("radial_0_slots", "key.chat,mymod:dash,,,,,,"),
@@ -1970,7 +2106,7 @@ mod tests {
         );
         assert_ne!(only, Pages::default(), "so the settings file writes it");
         // Today's layout alone is the defaults.
-        assert_eq!(Pages::parse([(LAYOUT_KEY, "1")].into_iter()), None);
+        assert_eq!(Pages::parse([(LAYOUT_KEY, "2")].into_iter()), None);
     }
 
     #[test]

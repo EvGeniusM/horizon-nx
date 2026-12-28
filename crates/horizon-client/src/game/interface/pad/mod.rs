@@ -851,6 +851,13 @@ impl Game<'_> {
             return Ok(());
         };
         match route {
+            Route::NativeMap(action) => {
+                // Releases also reach an owner after a screen or focus change.
+                if !down || (self.pad_focused() && self.pad_radial_can_open()) {
+                    self.native_map.action(action, down);
+                }
+                Ok(())
+            }
             #[cfg(feature = "switch-mods")]
             Route::Atlas(action) => {
                 if down && !self.mod_mappings_screen_open() && self.pad_atlas_action_available(action) {

@@ -377,3 +377,56 @@ fn keyboard_handoff_keeps_the_attack_the_pad_holds() {
         assert!(game.left);
     });
 }
+
+#[test]
+#[ignore = "daily"]
+fn minimap_radial_once() {
+    use horizon_client::gamepad::{PadSettings, RADIAL};
+    playing(|game| {
+        with_player(game);
+        let actions = game.native_map.install_probe();
+        game.settings.controller = PadSettings::parse_with_map_actions("", actions);
+        for cancel in [true, false] {
+            game.pad.state.right = [0.; 2];
+            pad_press(game, Button::DPadRight, RADIAL);
+            game.pad.state.right = [-1., 0.];
+            game.pad_radial_frame();
+            game.pad_radial_frame();
+            assert_eq!(game.pad.radial.selected(), Some(6));
+            assert!(game.native_map.probe_visible());
+            if cancel {
+                game.pad_radial_cancel();
+            }
+            pad_release(game, Button::DPadRight);
+            assert_eq!(game.native_map.probe_visible(), cancel);
+        }
+        game.settings
+            .controller
+            .bind("pad.toggleMinimap", Some(Button::East));
+        pad_press(game, Button::East, "pad.toggleMinimap");
+        pad_release(game, Button::East);
+        assert!(game.native_map.probe_visible());
+        game.screen = Screen::Chat;
+        game.pad_action("pad.toggleMinimap", true).unwrap();
+        assert!(game.native_map.probe_visible());
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn enlarge_releases_on_focus_loss() {
+    playing(|game| {
+        with_player(game);
+        let actions = game.native_map.install_probe();
+        game.settings.controller =
+            horizon_client::gamepad::PadSettings::parse_with_map_actions("", actions);
+        game.settings
+            .controller
+            .bind("pad.enlargeMinimap", Some(Button::East));
+        pad_press(game, Button::East, "pad.enlargeMinimap");
+        assert!(!game.native_map.probe_visible());
+        game.focused = false;
+        game.pad_cancel_inputs(&NoEventLoop);
+        assert!(game.native_map.probe_visible());
+    });
+}

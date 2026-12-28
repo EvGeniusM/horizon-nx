@@ -5065,7 +5065,7 @@ impl Game<'_> {
             batch.text(atlas, text, (w - tw) / 2.0, h - 59.0, u32::MAX, true);
         }
         if show_hud && let Some(packet) = self.native_map_packet(size, batch.scale) {
-            batch.native_hud(packet);
+            batch.native_hud_with_overlay(packet, &self.gui.atlas);
         }
         // The chat screen draws the focused chat itself; F1 hides the rest.
         if self.screen == Screen::Chat {

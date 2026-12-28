@@ -3,7 +3,7 @@ use horizon_client::chunk::Chunk;
 use horizon_protocol::packets::play::{BlockUpdate, Clientbound, SpawnInfo};
 use std::sync::Arc;
 
-struct Probe(u64);
+struct Probe(u64, bool);
 impl native::Factory for Probe {
     fn id(&self) -> &'static str {
         "probe"
@@ -11,8 +11,11 @@ impl native::Factory for Probe {
     fn provides_map(&self) -> bool {
         true
     }
+    fn map_actions(&self) -> &'static [MapAction] {
+        &[MapAction::Toggle, MapAction::Enlarge]
+    }
     fn start(&self, session: u64) -> Box<dyn native::Owner> {
-        Box::new(Self(session))
+        Box::new(Self(session, true))
     }
 }
 impl native::Owner for Probe {
@@ -21,9 +24,25 @@ impl native::Owner for Probe {
     }
 }
 impl MapClient for Probe {
+    fn enabled(&self) -> bool {
+        self.1
+    }
+    fn action(&mut self, action: MapAction, down: bool) -> Option<&'static str> {
+        if action == MapAction::Toggle && down {
+            self.1 = !self.1;
+        } else if action == MapAction::Enlarge {
+            // A momentary change for the duration of a physical hold.
+            self.1 = !down;
+        }
+        None
+    }
     fn tick(&mut self, _: Tick, _: &mut dyn MapRead) {}
     fn frame(&self, view: View) -> Option<HudPacket> {
         (view.visible && view.width > 0 && view.height > 0).then(|| HudPacket {
+            rotation: 0.,
+            round: false,
+            clip_source: false,
+            overlay: Vec::new(),
             key: FrameKey {
                 session: self.0,
                 device: view.device,
@@ -137,7 +156,7 @@ fn loaded_window_follows_client_generation() {
         };
         let before = game.native_map.generation;
         let mut registry = native::Registry::default();
-        registry.register(&Probe(0)).unwrap();
+        registry.register(&Probe(0, true)).unwrap();
         game.native_map.session = tick.session;
         game.native_map.owners = Some(registry.start_client(&["probe"], tick.session).unwrap());
         let view = View {
@@ -147,6 +166,7 @@ fn loaded_window_follows_client_generation() {
             visible: true,
             device: 1,
             position: [-0.5, 0.5],
+            ..Default::default()
         };
         assert!(game.native_map.frame(view).is_some());
         game.enter_remote_dimension(&spawn, false, horizon_client::level_loading::Reason::Other);
@@ -177,7 +197,7 @@ fn only_biome_and_load_changes_invalidate_neighbor_tints() {
 #[test]
 fn edits_keep_the_published_frame_but_a_new_load_invalidates_it() {
     let mut registry = native::Registry::default();
-    registry.register(&Probe(0)).unwrap();
+    registry.register(&Probe(0, true)).unwrap();
     let mut state = State {
         owners: Some(registry.start_client(&["probe"], 1).unwrap()),
         session: 1,
@@ -190,6 +210,7 @@ fn edits_keep_the_published_frame_but_a_new_load_invalidates_it() {
         visible: true,
         device: 1,
         position: [-0.5, 0.5],
+        ..Default::default()
     };
     state
         .history
@@ -206,4 +227,81 @@ fn edits_keep_the_published_frame_but_a_new_load_invalidates_it() {
     assert!(state.frame(view).is_none());
     state.reset();
     assert!(state.frame(view).is_none());
+}
+
+impl State {
+    pub(in crate::game) fn install_probe(&mut self) -> &'static [MapAction] {
+        let mut registry = native::Registry::default();
+        registry.register(&Probe(0, true)).unwrap();
+        self.owners = Some(registry.start_client(&["probe"], 1).unwrap());
+        self.session = 1;
+        registry.map_actions()
+    }
+
+    pub(in crate::game) fn probe_visible(&mut self) -> bool {
+        self.owners.as_mut().unwrap().map().unwrap().enabled()
+    }
+}
+
+#[test]
+fn hidden_map_is_not_a_gap() {
+    let mut state = State::default();
+    state.install_probe();
+    let view = View {
+        width: 640,
+        height: 360,
+        visible: true,
+        ..Default::default()
+    };
+    assert!(state.frame(view).is_some());
+    state.action(MapAction::Toggle, true);
+    assert!(state.frame(view).is_none());
+    state.action(MapAction::Toggle, false);
+    state.action(MapAction::Toggle, true);
+    assert!(
+        state
+            .frame(View {
+                visible: false,
+                ..view
+            })
+            .is_none()
+    );
+    assert!(state.frame(view).is_some());
+    assert_eq!((state.stats.frames, state.stats.gaps), (2, 0));
+    state.history.load_lost = true;
+    assert!(state.frame(view).is_none());
+    assert_eq!((state.stats.gaps, state.stats.lost), (1, 1));
+}
+
+#[test]
+#[ignore = "daily"]
+fn loaded_history_covers_both_sample_windows() {
+    crate::game::native_entity_refs::tests::with_client_game(|game| {
+        let _server = crate::game::native_client_session::tests::logged_client(game);
+        let mut history = History::default();
+        let column = Arc::new(Chunk::empty(0, 0));
+        for z in 0..65 {
+            for x in 0..128 {
+                game.world.chunks.insert((x, z), column.clone());
+            }
+        }
+        let mut view = Window::new(game, &mut history, Tick::default());
+        let start = Instant::now();
+        for z in 0..65 {
+            for x in 0..128 {
+                assert_eq!(view.stamp([x, z]).status, ReadStatus::Complete, "{x},{z}");
+            }
+        }
+        let count = view.history.watched.len();
+        println!(
+            "{count} stamps, capacity={}, stamp payload={} bytes, elapsed={:?}",
+            view.history.watched.capacity(),
+            count * size_of::<([i32; 2], (Stamp, bool))>(),
+            start.elapsed()
+        );
+        view.history.finish_tick();
+        view.stamp([1, 1]);
+        view.history.finish_tick();
+        assert_eq!(view.history.watched.len(), 1);
+    });
 }

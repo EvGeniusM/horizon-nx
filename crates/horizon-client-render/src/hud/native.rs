@@ -27,14 +27,15 @@ mod tests {
             }
             let mut order = Vec::new();
             for before in [true, false] {
-                for part in batch.parts(blur, before) {
+                batch.draw_parts(blur, before, |part| {
                     order.push(match part {
                         PartDraw::Vertices(r) if r.end <= batch.blur_at => Left,
                         PartDraw::Vertices(_) => Right,
                         PartDraw::Native(p) if p.key.revision == 1 => Port1,
                         PartDraw::Native(_) => Port2,
                     });
-                }
+                    true
+                });
                 if before && blur {
                     order.push(Blur);
                 }
@@ -45,6 +46,38 @@ mod tests {
         assert_eq!(order(false, false, true), [Port1, Port2, Blur]);
         assert_eq!(order(false, true, false), [Port1, Port2, Right]);
         assert_eq!(order(true, false, false), [Left, Port1, Port2]);
+    }
+
+    #[test]
+    fn native_hud_skips_only_the_unrecorded_overlay() {
+        let atlas = HudAtlas::fonts(&Default::default()).unwrap();
+        let mut batch = HudBatch::scratch([640, 480]);
+        for revision in 1..=2 {
+            let mut draw = packet(revision);
+            draw.overlay.push(Overlay::Quad {
+                points: [[0.; 2]; 4],
+                color: u32::MAX,
+            });
+            batch.native_hud_with_overlay(draw, &atlas);
+            // Ordinary HUD after each image, including chat after the last.
+            batch.quad([[0.; 2]; 4], [[0.; 2]; 4], 0);
+        }
+        batch.mark_blur();
+        let ranges = |recorded: [bool; 2]| {
+            let mut drawn = Vec::new();
+            batch.draw_parts(true, true, |part| match part {
+                PartDraw::Native(packet) => recorded[packet.key.revision as usize - 1],
+                PartDraw::Vertices(range) => {
+                    drawn.push(range);
+                    true
+                }
+            });
+            drawn
+        };
+        assert_eq!(ranges([true, true]), [0..12, 12..24]);
+        assert_eq!(ranges([false, true]), [6..12, 12..24]);
+        assert_eq!(ranges([true, false]), [0..12, 18..24]);
+        assert_eq!(ranges([false, false]), [6..12, 18..24]);
     }
 
     fn packet(revision: u64) -> HudPacket {
@@ -60,6 +93,10 @@ mod tests {
             rgba: Some(vec![255; 28].into()),
             rect: [1., 2., 3., 2.],
             source: [0., 0., 3., 2.],
+            clip_source: false,
+            rotation: 0.,
+            round: false,
+            overlay: Default::default(),
         }
     }
 
@@ -85,6 +122,13 @@ mod tests {
         assert!(!valid(
             &HudPacket {
                 width: u32::MAX,
+                ..p.clone()
+            },
+            2
+        ));
+        assert!(!valid(
+            &HudPacket {
+                rotation: f32::INFINITY,
                 ..p.clone()
             },
             2
@@ -122,6 +166,20 @@ mod tests {
             moved.source = bad;
             assert!(!valid(&moved, 2), "{bad:?}");
         }
+        moved.clip_source = true;
+        moved.source = [-0.25, 1., 1., 1.25];
+        assert!(valid(&moved, 2));
+        for bad in [
+            [f32::NAN, 0., 1., 1.],
+            [-1., 0., 1., 1.],
+            [0., -1., 1., 1.],
+            [3., 0., 1., 1.],
+            [0., 2., 1., 1.],
+            [1., 0., 0., 1.],
+        ] {
+            moved.source = bad;
+            assert!(!valid(&moved, 2), "{bad:?}");
+        }
     }
 
     #[test]
@@ -143,8 +201,8 @@ mod tests {
     }
 }
 
-use super::{HudBatch, HudRenderer};
-use horizon_hooks::native::map::{Ack, FrameKey, HudPacket};
+use super::{HudAtlas, HudBatch, HudRenderer};
+use horizon_hooks::native::map::{Ack, FrameKey, HudPacket, Overlay};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -152,13 +210,34 @@ use std::sync::{
 
 #[derive(Default)]
 pub(super) struct Markers {
-    draws: Vec<(u32, HudPacket)>,
+    draws: Vec<(std::ops::Range<u32>, HudPacket)>,
     split: usize,
 }
 
 impl HudBatch {
     pub fn native_hud(&mut self, packet: HudPacket) {
-        self.native.draws.push((self.vertices.len() as u32, packet));
+        let at = self.vertices.len() as u32;
+        self.native.draws.push((at..at, packet));
+    }
+
+    pub fn native_hud_with_overlay(&mut self, mut packet: HudPacket, atlas: &HudAtlas) {
+        let start = self.vertices.len() as u32;
+        for item in std::mem::take(&mut packet.overlay) {
+            match item {
+                Overlay::Quad { points, color } => self.fill_quad(atlas, points, color),
+                Overlay::Text {
+                    at: [x, y],
+                    text,
+                    color,
+                } => {
+                    let left = (x - Self::text_width(atlas, &text) / 2.).round();
+                    self.text(atlas, &text, left, y.round(), color, true);
+                }
+            }
+        }
+        self.native
+            .draws
+            .push((start..self.vertices.len() as u32, packet));
     }
 
     pub fn mark_blur(&mut self) {
@@ -166,7 +245,9 @@ impl HudBatch {
         self.native.split = self.native.draws.len();
     }
 
-    fn parts(&self, blur: bool, before: bool) -> impl Iterator<Item = PartDraw<'_>> {
+    /// The callback reports whether the native image was recorded. Its overlay
+    /// shares the next vertex run on success and is skipped on failure.
+    fn draw_parts(&self, blur: bool, before: bool, mut draw: impl FnMut(PartDraw<'_>) -> bool) {
         let split = if blur { self.native.split } else { 0 };
         let vertex = if blur { self.blur_at } else { 0 };
         let (markers, mut start, end) = if before {
@@ -178,20 +259,28 @@ impl HudBatch {
                 self.vertices.len() as u32,
             )
         };
-        markers
-            .iter()
-            .map(|(at, p)| (*at, Some(p)))
-            .chain([(end, None)])
-            .flat_map(move |(at, packet)| {
-                let range = start..at;
-                start = at;
-                [
-                    (!range.is_empty()).then_some(PartDraw::Vertices(range)),
-                    packet.map(PartDraw::Native),
-                ]
-                .into_iter()
-                .flatten()
-            })
+        for (overlay, packet) in markers {
+            // A marker between a model and its glint cannot split their depth pass.
+            let misplaced = self.blends.iter().any(|(r, b)| match b {
+                super::Blend::Depth(_) => r.start < overlay.start && overlay.start < r.end,
+                super::Blend::DepthGlint(_) => r.contains(&overlay.start),
+                _ => false,
+            });
+            if misplaced && overlay.is_empty() {
+                continue;
+            }
+            if start < overlay.start {
+                draw(PartDraw::Vertices(start..overlay.start));
+            }
+            start = if !misplaced && draw(PartDraw::Native(packet)) {
+                overlay.start
+            } else {
+                overlay.end
+            };
+        }
+        if start < end {
+            draw(PartDraw::Vertices(start..end));
+        }
     }
 }
 
@@ -213,17 +302,21 @@ fn valid(packet: &HudPacket, device: u64) -> bool {
     if packet.key.device != device
         || !(1..=4096).contains(&packet.width)
         || !(1..=4096).contains(&packet.height)
+        || !packet.rotation.is_finite()
         || !packet.rect.iter().all(|v| v.is_finite())
         || !packet.source.iter().all(|v| v.is_finite())
-        || x < 0.
-        || y < 0.
         || sw <= 0.
         || sh <= 0.
-        || sw > packet.width as f32 - x
-        || sh > packet.height as f32 - y
         || w <= 0.
         || h <= 0.
     {
+        return false;
+    }
+    if packet.clip_source {
+        if x >= packet.width as f32 || y >= packet.height as f32 || x + sw <= 0. || y + sh <= 0. {
+            return false;
+        }
+    } else if x < 0. || y < 0. || sw > packet.width as f32 - x || sh > packet.height as f32 - y {
         return false;
     }
     let row = packet.width * 4;
@@ -326,22 +419,12 @@ impl HudRenderer {
         } else {
             split..batch.vertices.len() as u32
         };
-        // A model's depth and its glint must stay in the same pass. Reject
-        // misplaced markers before splitting any of the layer's runs.
-        if batch.native.draws.is_empty()
-            || batch.native.draws.iter().any(|(at, _)| {
-                batch.blends.iter().any(|(r, b)| match b {
-                    super::Blend::Depth(_) => r.start < *at && *at < r.end,
-                    super::Blend::DepthGlint(_) => r.contains(at),
-                    _ => false,
-                })
-            })
-        {
+        if batch.native.draws.is_empty() {
             self.draw_range(encoder, target, coverage, depth, batch, size, range, timing);
             return;
         }
         let mut timed = false;
-        for part in batch.parts(blur, before) {
+        batch.draw_parts(blur, before, |part| {
             match part {
                 PartDraw::Vertices(vertices) => {
                     self.draw_range(
@@ -359,7 +442,7 @@ impl HudRenderer {
                 PartDraw::Native(packet) => {
                     if !valid(packet, self.native.device) {
                         self.native.defer("invalid packet");
-                        continue;
+                        return false;
                     }
                     #[cfg(all(target_os = "horizon", feature = "deko3d"))]
                     {
@@ -369,7 +452,7 @@ impl HudRenderer {
                         let Some(lease) = self.native.ring.reserve(packet.key, self.native.limit)
                         else {
                             self.native.defer("busy");
-                            continue;
+                            return false;
                         };
                         let (rect, source) = placement(packet, self.zoom);
                         let draw = HudDraw {
@@ -377,6 +460,9 @@ impl HudRenderer {
                             revision: packet.key.revision,
                             rect,
                             source,
+                            clip_source: packet.clip_source,
+                            rotation: packet.rotation,
+                            round: packet.round,
                             size: [packet.width, packet.height],
                             pitch: packet.pitch,
                             rgba: packet.rgba.as_deref(),
@@ -412,18 +498,24 @@ impl HudRenderer {
                             Err(HudError::Lost | HudError::Missing) => {
                                 self.native = Native::default();
                                 self.native.defer("full upload required");
+                                return false;
                             }
-                            Err(reason) => self.native.defer(reason),
+                            Err(reason) => {
+                                self.native.defer(reason);
+                                return false;
+                            }
                         }
                     }
                     #[cfg(not(all(target_os = "horizon", feature = "deko3d")))]
                     {
                         let _ = (device, &parts);
                         self.native.defer("deko3d unavailable");
+                        return false;
                     }
                 }
             }
-        }
+            true
+        });
     }
 }
 

@@ -155,6 +155,9 @@ impl Game<'_> {
     /// when it runs.
     fn pad_radial_why(&self, action: RadialAction) -> Option<&'static str> {
         match action {
+            RadialAction::NativeMap(action) if !self.native_map.supports(action) => {
+                Some("horizon.radial.why.mod_disabled")
+            }
             #[cfg(feature = "switch-mods")]
             RadialAction::Atlas(action) if !self.pad_atlas_action_available(action) => {
                 Some("horizon.radial.why.mod_disabled")

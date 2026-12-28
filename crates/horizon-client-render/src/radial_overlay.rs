@@ -25,6 +25,7 @@ use crate::{
     pad_glyph::{self, Glyph},
     radial::{Page, PageName, Pages, RadialAction, SLOTS, Slot},
 };
+use horizon_hooks::native::map::MapAction;
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_4, FRAC_PI_8, TAU};
 use std::time::{Duration, Instant};
 
@@ -87,6 +88,11 @@ pub fn icon(action: RadialAction) -> Icon {
         // Vanilla's own info mark, as on its dialogs.
         RadialAction::QuickActions => Icon::Sprite("icon/info"),
         RadialAction::DebugOverlay => Icon::Item("minecraft:debug_stick"),
+        RadialAction::NativeMap(action) => Icon::Item(match action {
+            MapAction::Toggle => "minecraft:map",
+            MapAction::ZoomIn => "minecraft:spyglass",
+            MapAction::ZoomOut | MapAction::Enlarge => "minecraft:filled_map",
+        }),
         #[cfg(feature = "switch-mods")]
         RadialAction::CoordsToggle => Icon::Item("minecraft:compass"),
         #[cfg(feature = "switch-mods")]

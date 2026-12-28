@@ -11,9 +11,18 @@ pub trait Factory: Sync {
     fn provides_map(&self) -> bool {
         false
     }
+    fn map_actions(&self) -> &'static [map::MapAction] {
+        &[]
+    }
+    fn map_label(&self, _action: map::MapAction) -> Option<&'static str> {
+        None
+    }
     fn requires(&self) -> &'static [&'static str] {
         &[]
     }
+    /// Selected providers register their settings, translations and pages once,
+    /// before the first profile is read. Constructing a test client does not install them.
+    fn activate(&self) {}
     fn resources(&self) -> Option<&'static str> {
         None
     }
@@ -78,7 +87,15 @@ impl Registry {
     }
 
     pub fn has_map(&self) -> bool {
-        self.0.iter().any(|f| f.provides_map())
+        self.map_provider().is_some()
+    }
+
+    fn map_provider(&self) -> Option<&'static dyn Factory> {
+        self.0.iter().copied().find(|f| f.provides_map())
+    }
+
+    pub fn map_actions(&self) -> &'static [map::MapAction] {
+        self.map_provider().map_or(&[], |f| f.map_actions())
     }
 
     fn select(&self, active: &[&str]) -> Result<Self, StartError> {
@@ -106,7 +123,11 @@ impl Registry {
     pub fn install(self, active: &[&str]) -> Result<(), StartError> {
         INSTALLED
             .set(self.select(active)?)
-            .map_err(|_| StartError::Installed)
+            .map_err(|_| StartError::Installed)?;
+        for factory in &INSTALLED.get().expect("just installed").0 {
+            factory.activate();
+        }
+        Ok(())
     }
 
     pub fn start_client(&self, active: &[&str], session: Session) -> Result<ClientSet, StartError> {
@@ -126,6 +147,12 @@ impl ClientSet {
     pub fn ids(&self) -> Vec<&'static str> {
         self.0.iter().map(|(f, _)| f.id()).collect()
     }
+    pub fn supports(&self, action: map::MapAction) -> bool {
+        self.0
+            .iter()
+            .any(|(f, _)| f.provides_map() && f.map_actions().contains(&action))
+    }
+
     pub fn map(&mut self) -> Option<&mut dyn map::MapClient> {
         self.0.iter_mut().find(|(f, _)| f.provides_map())?.1.map()
     }
