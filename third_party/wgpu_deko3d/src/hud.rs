@@ -1,6 +1,8 @@
 //! Single-sample native HUD draws. wgpu-core 30 defers regular commands to
 //! finish and forbids mixing EncodingApi::Raw and EncodingApi::Wgpu. A draw
 //! therefore owns a fresh raw encoder in the same submission as its neighbours.
+pub use super::hud_window::HudDraw;
+use super::hud_window::ImageKey;
 use super::{Api, Context, Handle, TextureView, dk, ffi};
 use std::sync::{
     Arc,
@@ -8,22 +10,24 @@ use std::sync::{
 };
 
 const VERTEX: &str = r#"#version 450
-layout(location=0) out vec2 uv;
+layout(std140, binding=0) uniform Window { vec4 source; };
+layout(location=0) out vec2 texel;
 void main() {
-    uv = vec2(gl_VertexID & 1, (gl_VertexID >> 1) & 1);
-    gl_Position = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    vec2 corner = vec2(gl_VertexID & 1, (gl_VertexID >> 1) & 1);
+    texel = source.xy + corner * source.zw;
+    gl_Position = vec4(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);
 }
 "#;
 const FRAGMENT: &str = r#"#version 450
 layout(binding=0) uniform sampler2D pixels;
-layout(location=0) in vec2 uv;
+layout(location=0) in vec2 texel;
 layout(location=0) out vec4 color;
 #ifdef COVERAGE
 layout(location=1) out float mask;
 #endif
 void main() {
     ivec2 size = textureSize(pixels, 0);
-    color = texelFetch(pixels, clamp(ivec2(uv * vec2(size)), ivec2(0), size - 1), 0);
+    color = texelFetch(pixels, clamp(ivec2(texel), ivec2(0), size - 1), 0);
 #ifdef COVERAGE
     mask = color.a;
 #endif
@@ -40,22 +44,10 @@ pub enum HudError {
     Capacity,
 }
 
-pub struct HudDraw<'a> {
-    pub session: u64,
-    pub revision: u64,
-    pub rect: [f32; 4],
-    pub size: [u32; 2],
-    pub pitch: u32,
-    pub rgba: Option<&'a [u8]>,
-}
-
 struct Image {
     handle: Handle,
     ctx: Context,
-    session: u64,
-    revision: u64,
-    size: [u32; 2],
-    coverage: bool,
+    key: ImageKey,
     ready: std::sync::atomic::AtomicBool,
 }
 
@@ -96,8 +88,8 @@ impl Recording {
         if self.trace {
             log::info!(target: "horizon::native_hud",
                 "native HUD session={} revision={} submit={value}",
-                image.session,
-                image.revision
+                image.key.session,
+                image.key.revision
             );
             image
                 .ctx
@@ -170,12 +162,10 @@ impl Cache {
         draw: &HudDraw<'_>,
         coverage: bool,
     ) -> Result<(Arc<Image>, bool), HudError> {
+        let key = draw.image_key(coverage);
         if let Some(img) = &self.0
             && Arc::ptr_eq(&ctx.raw, &img.ctx.raw)
-            && img.session == draw.session
-            && img.revision == draw.revision
-            && img.size == draw.size
-            && img.coverage == coverage
+            && img.key == key
             && img.ready.load(Ordering::Acquire)
         {
             return Ok((img.clone(), false));
@@ -213,10 +203,7 @@ impl Cache {
             Arc::new(Image {
                 handle,
                 ctx: ctx.clone(),
-                session: draw.session,
-                revision: draw.revision,
-                size: draw.size,
-                coverage,
+                key,
                 ready: Default::default(),
             }),
             true,
@@ -232,17 +219,7 @@ impl Cache {
         draw: HudDraw<'_>,
         signal: Arc<AtomicU64>,
     ) -> Result<wgpu::CommandBuffer, HudError> {
-        let [x, y, w, h] = draw.rect;
-        if !draw.rect.iter().all(|n| n.is_finite())
-            || x < 0.
-            || y < 0.
-            || w <= 0.
-            || h <= 0.
-            || x + w > size[0] as f32
-            || y + h > size[1] as f32
-        {
-            return Err(HudError::Target);
-        }
+        let (rect, source) = draw.window(size).ok_or(HudError::Target)?;
         let color = attachment(color, wgpu::TextureFormat::Rgba8Unorm, size)?;
         let mask = mask
             .map(|v| attachment(v, wgpu::TextureFormat::R8Unorm, size))
@@ -264,7 +241,8 @@ impl Cache {
                     mask.as_ref().map_or(std::ptr::null_mut(), TextureView::ptr),
                     size[0],
                     size[1],
-                    draw.rect.as_ptr(),
+                    rect.as_ptr(),
+                    source.as_ptr(),
                     upload,
                 ) {
                     return Err(HudError::Capacity);

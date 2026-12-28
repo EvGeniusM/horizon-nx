@@ -19,7 +19,7 @@ struct History {
     cursor: (u64, u64),
     next: u64,
     watched: HashMap<[i32; 2], (Stamp, bool)>,
-    dirty: bool,
+    load_lost: bool,
 }
 
 impl History {
@@ -27,13 +27,19 @@ impl History {
         if self.watched.is_empty() {
             return;
         }
-        if replaced && self.watched.remove(&[x, z]).is_some() {
-            self.dirty = true;
+        if replaced {
+            self.load_lost |= self.watched.remove(&[x, z]).is_some();
+            self.biomes_changed(x, z);
+        } else if let Some((stamp, _)) = self.watched.get_mut(&[x, z]) {
+            // An edit invalidates in-progress samples, not the last complete image.
+            stamp.revision += 1;
         }
-        // A tint can sample the surrounding biomes.
+    }
+
+    fn biomes_changed(&mut self, x: i32, z: i32) {
+        // Only a biome change or a new column affects neighbouring tint samples.
         for (&[cx, cz], (stamp, _)) in &mut self.watched {
             if cx.abs_diff(x) <= 1 && cz.abs_diff(z) <= 1 {
-                self.dirty = true;
                 stamp.revision += 1;
             }
         }
@@ -43,17 +49,19 @@ impl History {
     // writes between ticks must not hide a still-current image.
     fn finish_tick(&mut self) {
         self.watched.retain(|_, (_, used)| std::mem::take(used));
-        self.dirty = false;
+        self.load_lost = false;
     }
 
     fn synchronize(&mut self, game: &Game<'_>) {
         let chunks = &game.world.chunks;
         if let Some(touched) = chunks.touched_since(self.cursor) {
             for &(x, z) in touched {
-                self.changed(x, z, false);
+                if self.watched.contains_key(&[x, z]) {
+                    self.changed(x, z, chunks.get_chunk(x, z).is_none());
+                }
             }
         } else {
-            self.dirty |= !self.watched.is_empty();
+            self.load_lost |= !self.watched.is_empty();
             self.watched.clear();
         }
         self.cursor = chunks.touch_cursor();
@@ -70,12 +78,13 @@ struct Window<'a, 'g> {
 
 impl<'a, 'g> Window<'a, 'g> {
     fn new(game: &'a Game<'g>, history: &'a mut History, tick: Tick) -> Self {
+        let started = Instant::now();
         history.synchronize(game);
         Self {
             game,
             history,
             tick,
-            started: Instant::now(),
+            started,
             left: tick.bytes,
         }
     }
@@ -117,13 +126,17 @@ impl<'a, 'g> Window<'a, 'g> {
             .get_chunk(cx, cz)
             .expect("checked resident stamp");
         for (&pos, dst) in positions.iter().zip(out).take(count) {
+            // A tint batch can outlast the remaining part of a tick.
+            if r.count != 0 && r.count.is_multiple_of(8) && self.capacity::<T>() == 0 {
+                break;
+            }
             let [x, y, z] = pos;
             *dst = sample(self.game, chunk.block(x, y, z), pos);
+            r.count += 1;
         }
-        self.left -= count * size_of::<T>();
-        r.count = count;
-        if count < positions.len() {
-            r.status = ReadStatus::More(count);
+        self.left -= r.count * size_of::<T>();
+        if r.count < positions.len() {
+            r.status = ReadStatus::More(r.count);
         }
         r
     }
@@ -140,10 +153,16 @@ impl MapRead for Window<'_, '_> {
             };
         }
         let tracked = &mut self.history;
-        // Bound bookkeeping when moving across the world. A forgotten stamp
-        // is always reissued with a new load number.
-        if tracked.watched.len() >= 16 && !tracked.watched.contains_key(&chunk) {
-            tracked.watched.clear();
+        // Keep both the published and pending windows while the player moves.
+        // On a jump, evict only stamps not used by either window this tick.
+        if tracked.watched.len() >= 32 && !tracked.watched.contains_key(&chunk) {
+            tracked.watched.retain(|_, (_, used)| *used);
+            if tracked.watched.len() >= 32 {
+                return ReadResult {
+                    status: ReadStatus::Error,
+                    ..Default::default()
+                };
+            }
         }
         let (stamp, used) = tracked.watched.entry(chunk).or_insert_with(|| {
             tracked.next += 1;
@@ -221,7 +240,7 @@ pub(super) struct State {
     session: u64,
     owners: Option<ClientSet>,
     history: History,
-    reported: bool,
+    stats: Stats,
 }
 
 impl State {
@@ -229,7 +248,7 @@ impl State {
         self.owners = None;
         self.generation += 1;
         self.history = History::default();
-        self.reported = false;
+        self.stats = Stats::default();
     }
 
     pub(super) fn reload(&mut self) {
@@ -243,8 +262,12 @@ impl State {
         }
     }
 
+    pub(super) fn biomes_changed(&mut self, x: i32, z: i32) {
+        self.history.biomes_changed(x, z);
+    }
+
     fn frame(&mut self, view: View) -> Option<HudPacket> {
-        if self.history.dirty {
+        if self.history.load_lost {
             return None;
         }
         self.owners
@@ -315,15 +338,7 @@ impl Game<'_> {
             let mut view = Window::new(self, &mut state.history, tick);
             map.tick(tick, &mut view);
             let bytes = tick.bytes - view.left;
-            if bytes > 0 && !state.reported {
-                log::info!(
-                    "native client session={} loaded bytes={} us={}",
-                    tick.session,
-                    bytes,
-                    view.started.elapsed().as_micros()
-                );
-                state.reported = true;
-            }
+            state.stats.scan(tick, bytes, view.started.elapsed());
             state.history.finish_tick();
         }
         self.native_map = state;
@@ -334,12 +349,12 @@ impl Game<'_> {
         [width, height]: [u32; 2],
         scale: f32,
     ) -> Option<HudPacket> {
-        if self.native_map.owners.is_none()
-            || self.player.is_none()
-            || !self.remote.as_ref().is_some_and(|r| r.logged_in)
-        {
+        if self.native_map.owners.is_none() || !self.remote.as_ref().is_some_and(|r| r.logged_in) {
             return None;
         }
+        let position = self
+            .previous_position
+            .lerp(self.player.as_ref()?.position, self.clock.camera_fraction());
         let renderer = self.renderer.as_mut()?;
         let device = renderer.hud.native_device();
         while let Some(ack) = renderer.hud.native_ack() {
@@ -347,17 +362,77 @@ impl Game<'_> {
                 map.feedback(ack);
             }
         }
-        // A network packet may have landed between ticks. Never flash the
-        // previous tile while waiting for the producer to catch up.
+        // A column may have been replaced between the last tick and this draw.
         let mut history = std::mem::take(&mut self.native_map.history);
         history.synchronize(self);
         self.native_map.history = history;
-        self.native_map.frame(View {
+        let packet = self.native_map.frame(View {
             width,
             height,
             scale,
             visible: true,
             device,
-        })
+            position: [position.x, position.z],
+        });
+        self.native_map
+            .stats
+            .frame(packet.as_ref(), self.native_map.history.load_lost);
+        packet
+    }
+}
+
+/// Aggregate only the map's own work. The queue logs deferred packets separately.
+#[derive(Default)]
+struct Stats {
+    ticks: u32,
+    active: u32,
+    micros: u64,
+    peak: u64,
+    over_budget: u32,
+    frames: u32,
+    gaps: u32,
+    lost: u32,
+    uploads: u32,
+    seen: bool,
+}
+
+impl Stats {
+    fn frame(&mut self, packet: Option<&HudPacket>, load_lost: bool) {
+        if let Some(packet) = packet {
+            self.seen = true;
+            self.uploads += u32::from(packet.rgba.is_some());
+        } else if self.seen {
+            self.gaps += 1;
+            self.lost += u32::from(load_lost);
+        }
+        self.frames += u32::from(self.seen);
+    }
+
+    fn scan(&mut self, tick: Tick, bytes: usize, elapsed: Duration) {
+        let us = elapsed.as_micros() as u64;
+        self.ticks += 1;
+        self.active += u32::from(bytes != 0);
+        self.micros += us;
+        self.peak = self.peak.max(us);
+        self.over_budget += u32::from(us > tick.micros);
+        if self.ticks == 200 {
+            log::info!(
+                "native map session={} ticks={} sampled={} mean_us={} max_us={} over_budget={} frames={} gaps={} lost_load={} upload_requests={}",
+                tick.session,
+                self.ticks,
+                self.active,
+                self.micros / u64::from(self.ticks),
+                self.peak,
+                self.over_budget,
+                self.frames,
+                self.gaps,
+                self.lost,
+                self.uploads
+            );
+            *self = Self {
+                seen: self.seen,
+                ..Default::default()
+            };
+        }
     }
 }

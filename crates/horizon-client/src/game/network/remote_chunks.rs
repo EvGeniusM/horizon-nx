@@ -1117,6 +1117,7 @@ impl Game<'_> {
                 log::warn!("Ignoring chunk since it's not present: {x}, {z}");
                 continue;
             };
+            self.native_map.biomes_changed(x, z);
             if let Err(e) = format.replace_biomes(Arc::make_mut(chunk), data) {
                 log::warn!("Horizon: biomes of chunk {x} {z}: {e}");
             }

@@ -30,6 +30,7 @@ impl MapClient for Probe {
                 revision: 1,
             },
             rect: [0., 0., 1., 1.],
+            source: [0., 0., 1., 1.],
             width: 1,
             height: 1,
             pitch: 4,
@@ -104,6 +105,12 @@ fn loaded_window_follows_client_generation() {
         let resume_old = view.states(old, &[pos], &mut samples).status;
         assert_eq!(resume_old, ReadStatus::Stale);
         let edit = view.heights(coords, &mut tops).stamp;
+        let mut expired = Window::new(game, &mut history, Tick { micros: 0, ..tick });
+        assert_eq!(
+            expired.states(edit, &[pos], &mut samples).status,
+            ReadStatus::More(0)
+        );
+        let mut view = Window::new(game, &mut history, tick);
         assert_eq!(tops[4 * 16 + 3], 70);
         assert_eq!(view.states(edit, &[pos], &mut samples).count, 1);
         assert_eq!(samples[0].state, dirt.0);
@@ -139,6 +146,7 @@ fn loaded_window_follows_client_generation() {
             scale: 2.,
             visible: true,
             device: 1,
+            position: [-0.5, 0.5],
         };
         assert!(game.native_map.frame(view).is_some());
         game.enter_remote_dimension(&spawn, false, horizon_client::level_loading::Reason::Other);
@@ -149,16 +157,53 @@ fn loaded_window_follows_client_generation() {
 }
 
 #[test]
-fn only_current_chunks_and_their_tint_neighbors_invalidate_the_frame() {
+fn only_biome_and_load_changes_invalidate_neighbor_tints() {
     let mut history = History::default();
     history.watched.insert([0, 0], (Stamp::default(), false));
     history.watched.insert([5, 1], (Stamp::default(), true));
     history.finish_tick();
     history.changed(0, 0, true);
-    assert!(!history.dirty);
+    assert!(!history.load_lost);
     history.changed(4, 2, false);
-    assert!(history.dirty);
+    assert_eq!(history.watched[&[5, 1]].0.revision, 0);
+    history.biomes_changed(4, 2);
+    assert!(!history.load_lost);
     assert_eq!(history.watched[&[5, 1]].0.revision, 1);
     history.changed(5, 1, true);
     assert!(history.watched.is_empty());
+    assert!(history.load_lost);
+}
+
+#[test]
+fn edits_keep_the_published_frame_but_a_new_load_invalidates_it() {
+    let mut registry = native::Registry::default();
+    registry.register(&Probe(0)).unwrap();
+    let mut state = State {
+        owners: Some(registry.start_client(&["probe"], 1).unwrap()),
+        session: 1,
+        ..Default::default()
+    };
+    let view = View {
+        width: 1280,
+        height: 720,
+        scale: 2.,
+        visible: true,
+        device: 1,
+        position: [-0.5, 0.5],
+    };
+    state
+        .history
+        .watched
+        .insert([-1, 0], (Stamp::default(), true));
+    state.history.finish_tick();
+    let key = state.frame(view).unwrap().key;
+    state.changed(-1, 0, false);
+    assert_eq!(state.history.watched[&[-1, 0]].0.revision, 1);
+    assert_eq!(state.frame(view).map(|p| p.key), Some(key));
+    state.changed(0, 0, true);
+    assert_eq!(state.frame(view).map(|p| p.key), Some(key));
+    state.changed(-1, 0, true);
+    assert!(state.frame(view).is_none());
+    state.reset();
+    assert!(state.frame(view).is_none());
 }

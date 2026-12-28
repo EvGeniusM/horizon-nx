@@ -27,6 +27,7 @@ mod conv;
 mod dk;
 mod ffi;
 pub mod hud;
+mod hud_window;
 mod shader;
 mod shader_cache;
 mod surface;

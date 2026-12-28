@@ -73,6 +73,8 @@ pub struct View {
     pub scale: f32,
     pub visible: bool,
     pub device: u64,
+    /// Interpolated client position on the horizontal plane (world X and Z).
+    pub position: [f64; 2],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -87,6 +89,8 @@ pub struct HudPacket {
     pub key: FrameKey,
     /// Left, top, width and height in physical pixels.
     pub rect: [f32; 4],
+    /// Left, top, width and height in texels. Moving the view keeps the image key.
+    pub source: [f32; 4],
     pub width: u32,
     pub height: u32,
     pub pitch: u32,

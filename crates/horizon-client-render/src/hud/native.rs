@@ -59,6 +59,7 @@ mod tests {
             pitch: 16,
             rgba: Some(vec![255; 28].into()),
             rect: [1., 2., 3., 2.],
+            source: [0., 0., 3., 2.],
         }
     }
 
@@ -95,6 +96,32 @@ mod tests {
             },
             2
         ));
+    }
+
+    #[test]
+    fn native_hud_source_pan() {
+        let first = packet(7);
+        let mut moved = HudPacket {
+            source: [0.5, 0.25, 2.5, 1.75],
+            rgba: None,
+            ..first.clone()
+        };
+        assert!(valid(&moved, 2));
+        let (rect, source) = placement(&moved, 2.);
+        assert_eq!(rect, [2., 4., 6., 4.]);
+        assert_eq!(source, moved.source);
+        assert_eq!(moved.key, first.key);
+        for bad in [
+            [f32::NAN, 0., 1., 1.],
+            [-0.25, 0., 1., 1.],
+            [0., 0., 0., 1.],
+            [0., 0., 1., -1.],
+            [0.51, 0., 2.5, 1.],
+            [0., 1., 1., 1.25],
+        ] {
+            moved.source = bad;
+            assert!(!valid(&moved, 2), "{bad:?}");
+        }
     }
 
     #[test]
@@ -173,12 +200,27 @@ enum PartDraw<'a> {
     Native(&'a HudPacket),
 }
 
+// Screenshot zoom changes the destination only. The source remains in
+// texture coordinates, including its fractional offset between texels.
+#[cfg(any(test, all(target_os = "horizon", feature = "deko3d")))]
+fn placement(packet: &HudPacket, zoom: f32) -> ([f32; 4], [f32; 4]) {
+    (packet.rect.map(|n| n * zoom), packet.source)
+}
+
 fn valid(packet: &HudPacket, device: u64) -> bool {
+    let [x, y, sw, sh] = packet.source;
     let [_, _, w, h] = packet.rect;
     if packet.key.device != device
         || !(1..=4096).contains(&packet.width)
         || !(1..=4096).contains(&packet.height)
         || !packet.rect.iter().all(|v| v.is_finite())
+        || !packet.source.iter().all(|v| v.is_finite())
+        || x < 0.
+        || y < 0.
+        || sw <= 0.
+        || sh <= 0.
+        || sw > packet.width as f32 - x
+        || sh > packet.height as f32 - y
         || w <= 0.
         || h <= 0.
     {
@@ -329,10 +371,12 @@ impl HudRenderer {
                             self.native.defer("busy");
                             continue;
                         };
+                        let (rect, source) = placement(packet, self.zoom);
                         let draw = HudDraw {
                             session: packet.key.session,
                             revision: packet.key.revision,
-                            rect: packet.rect.map(|n| n * self.zoom),
+                            rect,
+                            source,
                             size: [packet.width, packet.height],
                             pitch: packet.pitch,
                             rgba: packet.rgba.as_deref(),
