@@ -1,8 +1,17 @@
 //! One outstanding operation per native owner. The host supplies the profile
 //! and factory identity independently of the caller and the current world.
 
+use super::Session;
+
 #[derive(Debug)]
 pub enum DataOp {
+    /// Ask the host to compare both directory spellings with the trusted
+    /// source for this connection. The caller cannot supply a source.
+    Verify {
+        session: Session,
+        candidates: [String; 2],
+        dimension_dir: String,
+    },
     /// An empty path denotes the owner's data directory.
     Probe {
         path: String,
@@ -19,6 +28,7 @@ pub enum DataOp {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DataReply {
+    Verified { directory: String, existed: bool },
     Directory,
     Missing,
     Read(Vec<u8>),
@@ -51,5 +61,12 @@ pub trait DataHost: Send {
     fn ready(&self) -> bool;
     /// A returned ID acknowledges admission only. Poll for the actual result.
     fn submit(&mut self, op: DataOp) -> Result<RequestId, DataStage>;
+    /// Continue a storage job under the session that verified its directory.
+    /// Hosts without session-scoped storage use the ordinary queue.
+    fn submit_for(&mut self, _session: Session, op: DataOp) -> Result<RequestId, DataStage> {
+        self.submit(op)
+    }
+    /// Release a previous session after its final storage job has settled.
+    fn release_session(&mut self, _session: Session) {}
     fn receive(&mut self) -> Option<(RequestId, DataReply)>;
 }

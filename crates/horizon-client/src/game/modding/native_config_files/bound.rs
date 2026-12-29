@@ -2,8 +2,9 @@
 //! binding until it has stopped using the profile, even if its client exits.
 use super::{ConfigFileError, ConfigPath, DATA_FILE_MAX, FileRoot, is_write_temp};
 use horizon_hooks::native::{
-    Registry,
+    Registry, Session,
     data::{DataHost, DataOp, DataReply, DataStage, RequestId},
+    map::MapSource,
 };
 #[cfg(any(test, target_os = "horizon"))]
 use std::path::PathBuf;
@@ -22,6 +23,11 @@ use std::{
 
 #[path = "bound/files.rs"]
 pub(super) mod files;
+#[path = "bound/proof.rs"]
+mod proof;
+#[cfg(test)]
+#[path = "bound/proof_tests.rs"]
+mod proof_tests;
 #[cfg(test)]
 use files::{FAIL_AT, read_exact_file};
 #[cfg(test)]
@@ -175,36 +181,54 @@ impl Drop for Binding {
     }
 }
 
+fn valid_path(path: &str) -> Result<ConfigPath, DataStage> {
+    let path = ConfigPath::new(path).map_err(|_| DataStage::Path)?;
+    if path
+        .as_str()
+        .split('/')
+        .any(|part| backup_name(part).is_some() || is_temp(part))
+    {
+        return Err(DataStage::Path);
+    }
+    Ok(path)
+}
+
+fn check_op(op: &DataOp) -> Result<ConfigPath, DataStage> {
+    match op {
+        DataOp::Verify { .. } => Err(DataStage::Binding),
+        DataOp::Probe { path } if path.is_empty() => Ok(ConfigPath::root()),
+        DataOp::Replace { bytes, .. } if bytes.len() as u64 > DATA_FILE_MAX => {
+            Err(DataStage::Limit)
+        }
+        DataOp::Probe { path } | DataOp::Read { path, .. } | DataOp::Replace { path, .. } => {
+            valid_path(path)
+        }
+    }
+}
+
 fn execute(binding: &Binding, op: DataOp) -> DataReply {
     if binding.revoked.load(Ordering::Acquire) {
         return DataReply::Failed(DataStage::Binding);
     }
-    let path = match &op {
-        DataOp::Probe { path } if path.is_empty() => ConfigPath::root(),
-        DataOp::Probe { path } | DataOp::Read { path, .. } | DataOp::Replace { path, .. } => {
-            let Ok(path) = ConfigPath::new(path) else {
-                return DataReply::Failed(DataStage::Path);
-            };
-            if path
-                .as_str()
-                .split('/')
-                .any(|part| backup_name(part).is_some() || is_temp(part))
-            {
-                return DataReply::Failed(DataStage::Path);
-            }
-            path
-        }
-    };
-    if matches!(&op, DataOp::Replace { bytes, .. } if bytes.len() as u64 > DATA_FILE_MAX) {
-        return DataReply::Failed(DataStage::Limit);
-    }
-    files::run(binding, &path, op).unwrap_or_else(DataReply::Failed)
+    check_op(&op)
+        .and_then(|path| files::run(binding, &path, op))
+        .unwrap_or_else(DataReply::Failed)
+}
+
+struct Request {
+    op: DataOp,
+    session: Option<Session>,
+    source: Option<MapSource>,
+    release: Vec<Session>,
 }
 
 /// The worker never borrows a world or the thread-local hook context.
 pub(in crate::game) struct Service {
     clock: Instant,
-    requests: Option<SyncSender<DataOp>>,
+    requests: Option<SyncSender<Request>>,
+    scoped: bool,
+    connection: Option<(Session, MapSource)>,
+    release: Vec<Session>,
     replies: Receiver<DataReply>,
     worker: Option<JoinHandle<()>>,
     pending: Option<RequestId>,
@@ -212,6 +236,66 @@ pub(in crate::game) struct Service {
 }
 
 impl Service {
+    pub(in crate::game) fn attach(&mut self, session: Session, source: MapSource) {
+        if self.scoped {
+            self.connection = Some((session, source));
+        }
+    }
+
+    pub(in crate::game) fn detach(&mut self, session: Session) {
+        if self
+            .connection
+            .as_ref()
+            .is_some_and(|(active, _)| *active == session)
+        {
+            self.connection = None;
+        }
+    }
+
+    fn enqueue(&mut self, session: Option<Session>, op: DataOp) -> Result<RequestId, DataStage> {
+        if self.pending.is_some() {
+            return Err(DataStage::Busy);
+        }
+        let source = if let DataOp::Verify {
+            session: requested, ..
+        } = &op
+        {
+            let Some((live, source)) = &self.connection else {
+                return Err(DataStage::Binding);
+            };
+            if session != Some(*live) || requested != live {
+                return Err(DataStage::Binding);
+            }
+            Some(source.clone())
+        } else {
+            None
+        };
+        if self.scoped && session.is_none() {
+            return Err(DataStage::Binding);
+        }
+        let job = Request {
+            op,
+            session,
+            source,
+            release: std::mem::take(&mut self.release),
+        };
+        self.requests
+            .as_ref()
+            .ok_or(DataStage::Worker)?
+            .try_send(job)
+            .map_err(|e| match e {
+                TrySendError::Full(job) => {
+                    self.release = job.release;
+                    DataStage::Busy
+                }
+                TrySendError::Disconnected(_) => DataStage::Worker,
+            })?;
+        let id = RequestId(self.next);
+        self.next = self.next.wrapping_add(1);
+        self.pending = Some(id);
+        Ok(id)
+    }
+
     /// A stopped worker may have delivered its last receipt but cannot
     /// admit new work. Only an uncollected receipt blocks a profile switch.
     pub(in crate::game) fn has_pending(&self) -> bool {
@@ -225,13 +309,22 @@ impl Service {
         id: &str,
     ) -> Result<Self, DataStage> {
         let binding = Binding::claim(profile, registry, active, id)?;
-        let (requests, jobs) = mpsc::sync_channel(1);
+        let scoped = registry.requires_map_source(id);
+        let (requests, jobs) = mpsc::sync_channel::<Request>(1);
         let (results, replies) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("native-data".into())
             .spawn(move || {
-                while let Ok(op) = jobs.recv() {
-                    if results.send(execute(&binding, op)).is_err() {
+                let mut grants = proof::Grants::default();
+                while let Ok(job) = jobs.recv() {
+                    let result = if scoped {
+                        grants
+                            .execute(&binding, job)
+                            .unwrap_or_else(DataReply::Failed)
+                    } else {
+                        execute(&binding, job.op)
+                    };
+                    if results.send(result).is_err() {
                         break;
                     }
                 }
@@ -240,6 +333,9 @@ impl Service {
         Ok(Self {
             clock: Instant::now(),
             requests: Some(requests),
+            scoped,
+            connection: None,
+            release: Vec::new(),
             replies,
             worker: Some(worker),
             pending: None,
@@ -275,21 +371,17 @@ impl DataHost for Service {
     }
 
     fn submit(&mut self, op: DataOp) -> Result<RequestId, DataStage> {
-        if self.pending.is_some() {
-            return Err(DataStage::Busy);
+        self.enqueue(self.connection.as_ref().map(|(session, _)| *session), op)
+    }
+
+    fn submit_for(&mut self, session: Session, op: DataOp) -> Result<RequestId, DataStage> {
+        self.enqueue(Some(session), op)
+    }
+
+    fn release_session(&mut self, session: Session) {
+        if self.scoped && !self.release.contains(&session) {
+            self.release.push(session);
         }
-        self.requests
-            .as_ref()
-            .ok_or(DataStage::Worker)?
-            .try_send(op)
-            .map_err(|e| match e {
-                TrySendError::Full(_) => DataStage::Busy,
-                TrySendError::Disconnected(_) => DataStage::Worker,
-            })?;
-        let id = RequestId(self.next);
-        self.next = self.next.wrapping_add(1);
-        self.pending = Some(id);
-        Ok(id)
     }
 
     fn receive(&mut self) -> Option<(RequestId, DataReply)> {

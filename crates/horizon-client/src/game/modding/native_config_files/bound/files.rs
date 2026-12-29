@@ -149,6 +149,7 @@ pub(in crate::game::native_config_files) fn perform(
     };
     let current = inspect(&name, listed.current)?;
     match op {
+        DataOp::Verify { .. } => Err(DataStage::Binding),
         DataOp::Probe { .. } => match current {
             Some(Entry::Directory) => Ok(DataReply::Directory),
             None => Ok(DataReply::Missing),

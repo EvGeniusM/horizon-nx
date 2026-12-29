@@ -16,7 +16,7 @@ use std::{
 };
 
 use super::bound::{self, REPLACED_SUFFIX, backup_name, is_temp};
-static FILES: RwLock<()> = RwLock::new(());
+pub(super) static FILES: RwLock<()> = RwLock::new(());
 static WRITES: AtomicU64 = AtomicU64::new(0);
 
 fn backup_path(path: &Path) -> PathBuf {

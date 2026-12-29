@@ -162,6 +162,12 @@ impl Registry {
         self.map_provider().map_or(&[], |f| f.map_actions())
     }
 
+    pub fn requires_map_source(&self, id: &str) -> bool {
+        self.0
+            .iter()
+            .any(|f| f.id() == id && f.capabilities().contains(&MAP_V2))
+    }
+
     /// Compare the external manifest with registration before activation.
     pub fn validate_capabilities(&self, id: &str, declared: &[&str]) -> Result<(), StartError> {
         let factory = *self

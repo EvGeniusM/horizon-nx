@@ -76,6 +76,9 @@ impl Clients {
         if self.needs_source
             && let Some(source) = source
         {
+            for (_, host) in &mut profile.services {
+                host.attach(session, source.clone());
+            }
             profile.owners.attach(session, source.clone());
             owners.attach(session, source.clone());
             self.source = Some(source);
@@ -87,7 +90,11 @@ impl Clients {
     pub(super) fn leave(&mut self, session: u64) {
         if self.source.take().is_some() {
             self.session.as_mut().unwrap().detach(session);
-            self.profile.as_mut().unwrap().owners.detach(session);
+            let profile = self.profile.as_mut().unwrap();
+            profile.owners.detach(session);
+            for (_, host) in &mut profile.services {
+                host.detach(session);
+            }
         }
         self.needs_source = false;
         self.session = None;
