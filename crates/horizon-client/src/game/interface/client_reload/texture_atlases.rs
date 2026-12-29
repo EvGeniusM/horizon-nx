@@ -3,6 +3,7 @@
 use super::Game;
 use horizon_assets::resource_source::{Resource, ResourceRoot, ResourceSource};
 use horizon_client::atlas_sources::{self, SpriteOrigin};
+use horizon_hooks::native;
 use mod_api::__private::game::*;
 use mod_api::{Identifier, TextureAtlasRegistration};
 use std::collections::BTreeMap;
@@ -13,11 +14,25 @@ const MAX_ATLASES: usize = 32;
 const MAX_SPRITES: usize = 4096;
 
 pub(in crate::game) fn collect_texture_atlases() -> Vec<TextureAtlasRegistration> {
+    collect_from(native::installed())
+}
+
+fn collect_from(registry: Option<&native::Registry>) -> Vec<TextureAtlasRegistration> {
     let mut atlases = Vec::new();
     if mod_api::__private::listened(mod_api::HookId::RegisterTextureAtlases) {
         let _phase =
             mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::Registration);
         Game::native_register_texture_atlases(&mod_api::RegistrationContext::new(), &mut atlases);
+    }
+    for (name, _) in registry.into_iter().flat_map(native::Registry::gui_atlases) {
+        let Ok(atlas) = Identifier::parse(name) else {
+            log::warn!("Horizon: invalid native texture atlas {name}");
+            continue;
+        };
+        atlases.push(TextureAtlasRegistration {
+            definition: atlas.clone(),
+            atlas,
+        });
     }
     atlases
 }
@@ -28,6 +43,14 @@ pub(in crate::game) fn collect_texture_atlases() -> Vec<TextureAtlasRegistration
 pub(in crate::game) fn stage_texture_atlases(
     root: ResourceRoot,
     atlases: &[TextureAtlasRegistration],
+) -> ResourceRoot {
+    stage_with_registry(root, atlases, native::installed())
+}
+
+fn stage_with_registry(
+    root: ResourceRoot,
+    atlases: &[TextureAtlasRegistration],
+    registry: Option<&native::Registry>,
 ) -> ResourceRoot {
     if atlases.is_empty() {
         return root;
@@ -45,11 +68,23 @@ pub(in crate::game) fn stage_texture_atlases(
             continue;
         }
         let file = definition_file(&registration.definition);
-        let Ok(text) = source.read_to_string(&file) else {
+        // A pack may provide the definition. Otherwise a linked client can supply it
+        // without shipping a separate file. Both use the current stack's textures.
+        let packed = source.read_to_string(&file).ok();
+        let Some(text) = packed.as_deref().or_else(|| {
+            let registry = registry?;
+            if atlas != &registration.definition {
+                return None;
+            }
+            let id = atlas.to_string();
+            registry
+                .gui_atlases()
+                .find_map(|(name, json)| (name == id).then_some(json))
+        }) else {
             log::warn!("Horizon: texture atlas {atlas} skipped: no definition {file}");
             continue;
         };
-        let sources = match atlas_sources::decode(&text) {
+        let sources = match atlas_sources::decode(text) {
             Ok(sources) => sources,
             Err(error) => {
                 log::warn!("Horizon: texture atlas {atlas} skipped: {file}: {error}");
@@ -177,6 +212,41 @@ mod tests {
         {"type":"unstitch","resource":"icons_mod:misc/sheet","divisor_x":2,"divisor_y":1,
          "regions":[{"sprite":"icons_mod:left","x":0,"y":0,"width":1,"height":1}]}
     ]}"#;
+
+    #[test]
+    fn native_atlas_reload() {
+        struct Icons;
+        impl native::Factory for Icons {
+            fn id(&self) -> &'static str {
+                "icons_mod"
+            }
+            fn gui_atlases(&self) -> &'static [(&'static str, &'static str)] {
+                &[("icons_mod:icons", ICONS)]
+            }
+            fn start(&self, _: native::Session) -> Box<dyn native::Owner> {
+                unreachable!("atlas registration precedes the client world")
+            }
+        }
+        let mut registry = native::Registry::default();
+        registry.register(&Icons).unwrap();
+        let sheet = "assets/icons_mod/textures/misc/sheet.png";
+        let left = "assets/icons_mod/textures/gui/atlases/icons/icons_mod/left.png";
+        let load = |base| {
+            let atlases = collect_from(Some(&registry));
+            stage_with_registry(base, &atlases, Some(&registry))
+        };
+        for (width, color) in [(4, 77), (8, 201)] {
+            let staged = load(root(&[(sheet, fixture_png(width, 2, color))]));
+            let png = staged.source().read(left).expect("native sprite");
+            let (w, h, rgba) = horizon_client::hud::decode_bytes(&png).unwrap();
+            assert_eq!((w, h, rgba[0]), (width / 2, 2, color));
+        }
+        assert!(!load(root(&[])).source().contains(left));
+        // A headless load passes no registrations, even with native factories installed.
+        let base = root(&[(sheet, fixture_png(4, 2, 77))]);
+        let server = stage_with_registry(base.clone(), &[], Some(&registry));
+        assert!(server.source().same_generation(base.source()));
+    }
 
     #[test]
     fn a_registered_atlas_stages_each_sprite_under_its_gui_name_and_refuses_the_rest() {

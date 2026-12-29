@@ -328,6 +328,7 @@ fn update_attributes_answers_the_local_players_living_reads() {
         remote.entities.insert(
             60,
             super::Tracked {
+                instance: 1,
                 kind: "minecraft:zombie".into(),
                 position: [0.0; 3],
                 codec_base: [0.0; 3],
@@ -4075,6 +4076,7 @@ fn synchronized_damage_defaults_override_a_different_local_definition() {
 fn any_tracked_passenger_makes_its_vehicle_a_vehicle() {
     use std::collections::{HashMap, HashSet};
     let tracked = |kind: &str| super::Tracked {
+        instance: 1,
         kind: kind.to_owned(),
         position: [0.0, 64.0, 0.0],
         codec_base: [0.0, 64.0, 0.0],
@@ -4113,6 +4115,7 @@ fn a_sound_entity_is_heard_where_its_entity_is() {
     tracked.insert(
         7,
         super::Tracked {
+            instance: 1,
             kind: "minecraft:cow".to_owned(),
             position: [8.5, 64.0, -3.5],
             codec_base: [8.5, 64.0, -3.5],
@@ -4157,6 +4160,7 @@ fn a_sound_entity_retains_silence_for_players_and_non_mob_targets() {
     tracked.insert(
         7,
         super::Tracked {
+            instance: 1,
             kind: "minecraft:arrow".to_owned(),
             position: [8.5, 64.0, -3.5],
             codec_base: [8.5, 64.0, -3.5],

@@ -4721,6 +4721,7 @@ impl Game<'_> {
             // The early return skips the match below: the hooks still see the
             // screen, after its own drawing.
             self.draw_screen_with_post_hook(&mut batch);
+            self.native_map.hide();
             return (batch, None);
         }
         if self.screen == Screen::Options {
@@ -4736,6 +4737,7 @@ impl Game<'_> {
             }
             self.draw_screen_with_post_hook(&mut batch);
             self.draw_split_hud(&mut batch, true);
+            self.native_map.hide();
             return (batch, None);
         }
         self.settle_title_toasts();
@@ -4768,6 +4770,7 @@ impl Game<'_> {
             self.draw_tutorial_toasts(&mut batch, false);
             self.draw_pack_toasts(&mut batch, false);
             self.draw_music_toast(&mut batch, false);
+            self.native_map.hide();
             return (batch, None);
         }
         if self.title.is_some() {
@@ -4794,6 +4797,7 @@ impl Game<'_> {
             self.draw_tutorial_toasts(&mut batch, false);
             self.draw_pack_toasts(&mut batch, false);
             self.draw_music_toast(&mut batch, false);
+            self.native_map.hide();
             return (batch, None);
         }
         let atlas_ptr: *const HudAtlas = &self.gui.atlas;
@@ -4803,6 +4807,7 @@ impl Game<'_> {
         if self.remote_overlay(&mut batch) {
             self.draw_pack_toasts(&mut batch, false);
             self.draw_music_toast(&mut batch, false);
+            self.native_map.hide();
             return (batch, None);
         }
         // Hud.extractRenderState: F1 (keyToggleGui) hides camera overlays, the
@@ -4816,6 +4821,9 @@ impl Game<'_> {
         }
         // RenderGuiEvent.Pre: a mod's cancel hides the HUD as F1 does.
         let show_hud = !self.ui.hide_gui && !gui_canceled && !self.replay.playing();
+        if !show_hud {
+            self.native_map.hide();
+        }
         // Hud.extractRenderState asks `Screen.isInGameUi` twice: such a screen
         // defers the subtitles over itself, and keeps them while F1 hides the
         // rest of the HUD.
@@ -5065,7 +5073,14 @@ impl Game<'_> {
             batch.text(atlas, text, (w - tw) / 2.0, h - 59.0, u32::MAX, true);
         }
         if show_hud && let Some(packet) = self.native_map_packet(size, batch.scale) {
-            batch.native_hud_with_overlay(packet, &self.gui.atlas);
+            batch.native_hud_with_overlay(
+                packet,
+                &self.gui.atlas,
+                &item_draw::IconPainter {
+                    game: self,
+                    face: None,
+                },
+            );
         }
         // The chat screen draws the focused chat itself; F1 hides the rest.
         if self.screen == Screen::Chat {

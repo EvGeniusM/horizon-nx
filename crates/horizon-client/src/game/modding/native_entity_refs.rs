@@ -20,7 +20,7 @@ mod save_lending;
 use super::{
     Game,
     commands::Target,
-    entity::{Entity as _, entity_lists_of, for_each_entity},
+    entity::{Entity as _, EntityHandle, EntityIdCursor, with_entity},
     transactions::After,
 };
 use horizon_core::geometry::{Aabb, Vec3};
@@ -310,14 +310,42 @@ impl Game<'_> {
     /// The entity lists' entities whose boxes meet `bounds`, in list order.
     fn listed_entities_in(&self, bounds: Aabb) -> Vec<u32> {
         let mut ids = Vec::new();
-        for_each_entity!(entity_lists_of!(self), entity => {
-            // The join flush assigns zero IDs later; a handle could alias another entity.
-            if entity.id() != 0 && !entity.is_removed() && bounds.intersects(entity.bounds()) {
-                ids.push(entity.id());
+        self.visit_listed_entities(bounds, &mut self.entity_id_cursor(), |hit| {
+            if let Some((id, _, _)) = hit {
+                ids.push(id);
             }
+            true
         });
         ids
     }
+
+    /// Resume by the next identity and its list hint, even after removals.
+    /// Report misses as well so callers can bound the work of a sparse query.
+    pub(super) fn visit_listed_entities(
+        &self,
+        bounds: Aabb,
+        cursor: &mut EntityIdCursor,
+        mut visit: impl FnMut(Option<(u32, Vec3, EntityHandle)>) -> bool,
+    ) -> bool {
+        while let Some((id, handle)) = self.next_entity_id(cursor) {
+            let hit = with_entity!(self, handle, entity => {
+                // A zero id can alias an entity awaiting the join flush.
+                (id != 0 && !entity.is_removed() && bounds.intersects(entity.bounds()))
+                    .then(|| (id, entity.position(), handle))
+            });
+            if !visit(hit) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn client_dragon_in(&self, bounds: Aabb) -> Option<u32> {
+        let mut ids = Vec::new();
+        self.append_dragon_query_ids(bounds, false, &mut ids);
+        ids.pop()
+    }
+
     /// `ClientLevel.getEntities` for `level_entities_in`: the entities the server
     /// tracks to this client in entity-list order, other players among them (a
     /// tracked player has a client copy, so its handle resolves), the dragon and

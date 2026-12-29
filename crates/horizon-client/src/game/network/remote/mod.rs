@@ -241,6 +241,8 @@ impl ChunkGenerator for NoTerrain {
 
 /// A server entity the client tracks (position as last sent).
 pub(super) struct Tracked {
+    /// A reused network id starts a new lifetime, even for the same kind.
+    pub(in crate::game) instance: u64,
     kind: String,
     position: [f64; 3],
     /// `Entity.getPositionCodec`'s base: the position the server last
@@ -609,6 +611,7 @@ pub(super) struct Remote {
     /// A mod menu's extra data, kept for the `OpenScreen` of its window that
     /// follows (`horizon:menu_extra`).
     pub(in crate::game) menu_extra: Option<horizon_protocol::menu_extra::Message>,
+    next_instance: u64,
     pub(super) entities: HashMap<i32, Tracked>,
     /// Per-tick remote entity scratch retained between frames.
     tick_fluids: Vec<Option<horizon_client::mobs::living::Fluids>>,

@@ -9,6 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod entities;
+use entities::{Cursor, Entities};
+
 #[cfg(test)]
 mod tests;
 
@@ -246,6 +249,9 @@ pub(super) struct State {
     session: u64,
     owners: Option<ClientSet>,
     history: History,
+    latest: Option<Tick>,
+    sampled: Option<(u64, u64)>,
+    cursor: Cursor,
     stats: Stats,
     pending_save: Option<&'static str>,
 }
@@ -253,6 +259,8 @@ pub(super) struct State {
 impl State {
     pub(super) fn reset(&mut self) {
         self.flush_preferences();
+        self.hide();
+        self.latest = None;
         self.owners = None;
         self.generation += 1;
         self.history = History::default();
@@ -283,9 +291,13 @@ impl State {
     pub(in crate::game) fn action(&mut self, action: MapAction, down: bool) {
         if self.supports(action)
             && let Some(map) = self.owners.as_mut().and_then(ClientSet::map)
-            && let Some(file) = map.action(action, down)
         {
-            self.pending_save = Some(file);
+            if let Some(file) = map.action(action, down) {
+                self.pending_save = Some(file);
+            }
+            if !map.enabled() {
+                self.hide();
+            }
         }
     }
 
@@ -297,9 +309,23 @@ impl State {
         }
     }
 
-    fn frame(&mut self, view: View) -> Option<HudPacket> {
+    pub(in crate::game) fn hide(&mut self) {
+        if self.sampled.take().is_some()
+            && let Some(map) = self.owners.as_mut().and_then(ClientSet::map)
+        {
+            map.clear_entities();
+        }
+        self.cursor = None;
+    }
+
+    fn frame_with(
+        &mut self,
+        view: View,
+        sample: impl FnOnce(&mut dyn MapClient, Tick, &mut Cursor),
+    ) -> Option<HudPacket> {
         let map = self.owners.as_mut()?.map()?;
-        if !map.visible(view) {
+        if !map.visible(view) || view.width == 0 || view.height == 0 {
+            self.hide();
             return None;
         }
         if self.history.load_lost
@@ -315,15 +341,40 @@ impl State {
         let packet = if self.history.load_lost {
             None
         } else {
+            let key = map.entity_key();
+            if self.sampled.is_some_and(|(_, old)| Some(old) != key) {
+                map.clear_entities();
+                self.sampled = None;
+                self.cursor = None;
+            }
+            if let (Some(tick), Some(key)) = (self.latest, key)
+                && self.sampled != Some((tick.sequence, key))
+            {
+                sample(map, tick, &mut self.cursor);
+                self.sampled = Some((tick.sequence, key));
+            }
             map.frame(view)
                 .filter(|p| p.key.session == self.session && p.key.device == view.device)
         };
+        if packet.is_none() {
+            self.hide();
+        }
         self.stats.frame(packet.as_ref(), self.history.load_lost);
         packet
     }
 }
 
 impl Game<'_> {
+    fn map_level(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut key = DefaultHasher::new();
+        self.remote
+            .as_ref()
+            .map(|r| r.level.as_str())
+            .hash(&mut key);
+        key.finish()
+    }
+
     pub(super) fn tick_native_map(&mut self) {
         let Some(registry) = native::installed() else {
             return;
@@ -340,6 +391,7 @@ impl Game<'_> {
         let Some(player) = &self.player else {
             return;
         };
+        let level = self.map_level();
         let state = &mut self.native_map;
         if state.owners.is_none() {
             state.session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
@@ -358,16 +410,9 @@ impl Game<'_> {
         }
         let layout = self.world.layout();
         let tick = Tick {
+            sequence: state.latest.map_or(1, |t| t.sequence.wrapping_add(1)),
             session: state.session,
-            level: {
-                use std::hash::{DefaultHasher, Hash, Hasher};
-                let mut key = DefaultHasher::new();
-                self.remote
-                    .as_ref()
-                    .map(|r| r.level.as_str())
-                    .hash(&mut key);
-                key.finish()
-            },
+            level,
             generation: state.generation,
             resources: state.resources,
             position: [player.position.x, player.position.y, player.position.z],
@@ -384,7 +429,13 @@ impl Game<'_> {
             let mut view = Window::new(self, &mut state.history, tick);
             map.tick(tick, &mut view);
             let bytes = tick.bytes - view.left;
-            state.stats.scan(tick, bytes, view.started.elapsed());
+            let elapsed = view.started.elapsed();
+            state.latest = Some(Tick {
+                bytes: view.left,
+                micros: tick.micros.saturating_sub(elapsed.as_micros() as u64),
+                ..tick
+            });
+            state.stats.scan(tick, bytes, elapsed);
             state.history.finish_tick();
         }
         self.native_map = state;
@@ -395,7 +446,11 @@ impl Game<'_> {
         [width, height]: [u32; 2],
         scale: f32,
     ) -> Option<HudPacket> {
-        if self.native_map.owners.is_none() || !self.remote.as_ref().is_some_and(|r| r.logged_in) {
+        if self.native_map.owners.is_none()
+            || !self.remote.as_ref().is_some_and(|r| r.has_level())
+            || self.player.is_none()
+        {
+            self.native_map.hide();
             return None;
         }
         let partial = self.clock.camera_fraction();
@@ -420,26 +475,41 @@ impl Game<'_> {
             }
         }
         // A column may have been replaced between the last tick and this draw.
-        let mut history = std::mem::take(&mut self.native_map.history);
-        history.synchronize(self);
-        self.native_map.history = history;
+        let mut state = std::mem::take(&mut self.native_map);
+        state.history.synchronize(self);
         use horizon_client::extras::Corner::*;
         let obscured = [TopLeft, TopRight, BottomLeft, BottomRight]
             .map(|corner| !self.native_corner_shown(corner));
-        self.native_map.frame(View {
-            width,
-            height,
-            scale,
-            visible: true,
-            device,
-            position: [x, z],
-            elevation: y,
-            yaw,
-            screen: self.screen != super::Screen::Playing
-                || self.screen_over_playing()
-                || self.pause,
-            obscured,
-        })
+        let packet = state.frame_with(
+            View {
+                partial,
+                width,
+                height,
+                scale,
+                visible: true,
+                device,
+                position: [x, z],
+                elevation: y,
+                yaw,
+                screen: self.screen != super::Screen::Playing
+                    || self.screen_over_playing()
+                    || self.pause,
+                obscured,
+            },
+            |map, tick, cursor| {
+                map.sample_entities(
+                    tick,
+                    &mut Entities {
+                        game: self,
+                        bounds: None,
+                        cursor,
+                        budget: tick,
+                    },
+                )
+            },
+        );
+        self.native_map = state;
+        packet
     }
 }
 

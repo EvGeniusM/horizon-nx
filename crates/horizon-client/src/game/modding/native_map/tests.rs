@@ -3,7 +3,7 @@ use horizon_client::chunk::Chunk;
 use horizon_protocol::packets::play::{BlockUpdate, Clientbound, SpawnInfo};
 use std::sync::Arc;
 
-struct Probe(u64, bool);
+struct Probe(u64, bool, Option<u64>);
 impl native::Factory for Probe {
     fn id(&self) -> &'static str {
         "probe"
@@ -15,7 +15,7 @@ impl native::Factory for Probe {
         &[MapAction::Toggle, MapAction::Enlarge]
     }
     fn start(&self, session: u64) -> Box<dyn native::Owner> {
-        Box::new(Self(session, true))
+        Box::new(Self(session, true, self.2))
     }
 }
 impl native::Owner for Probe {
@@ -24,11 +24,16 @@ impl native::Owner for Probe {
     }
 }
 impl MapClient for Probe {
+    fn entity_key(&self) -> Option<u64> {
+        self.2
+    }
     fn enabled(&self) -> bool {
         self.1
     }
     fn action(&mut self, action: MapAction, down: bool) -> Option<&'static str> {
-        if action == MapAction::Toggle && down {
+        if action == MapAction::ZoomIn {
+            self.2 = down.then_some(14);
+        } else if action == MapAction::Toggle && down {
             self.1 = !self.1;
         } else if action == MapAction::Enlarge {
             // A momentary change for the duration of a physical hold.
@@ -156,7 +161,7 @@ fn loaded_window_follows_client_generation() {
         };
         let before = game.native_map.generation;
         let mut registry = native::Registry::default();
-        registry.register(&Probe(0, true)).unwrap();
+        registry.register(&Probe(0, true, Some(15))).unwrap();
         game.native_map.session = tick.session;
         game.native_map.owners = Some(registry.start_client(&["probe"], tick.session).unwrap());
         let view = View {
@@ -197,7 +202,7 @@ fn only_biome_and_load_changes_invalidate_neighbor_tints() {
 #[test]
 fn edits_keep_the_published_frame_but_a_new_load_invalidates_it() {
     let mut registry = native::Registry::default();
-    registry.register(&Probe(0, true)).unwrap();
+    registry.register(&Probe(0, true, Some(15))).unwrap();
     let mut state = State {
         owners: Some(registry.start_client(&["probe"], 1).unwrap()),
         session: 1,
@@ -230,9 +235,12 @@ fn edits_keep_the_published_frame_but_a_new_load_invalidates_it() {
 }
 
 impl State {
+    fn frame(&mut self, view: View) -> Option<HudPacket> {
+        self.frame_with(view, |_, _, _| {})
+    }
     pub(in crate::game) fn install_probe(&mut self) -> &'static [MapAction] {
         let mut registry = native::Registry::default();
-        registry.register(&Probe(0, true)).unwrap();
+        registry.register(&Probe(0, true, Some(15))).unwrap();
         self.owners = Some(registry.start_client(&["probe"], 1).unwrap());
         self.session = 1;
         registry.map_actions()
@@ -303,5 +311,208 @@ fn loaded_history_covers_both_sample_windows() {
         view.stamp([1, 1]);
         view.history.finish_tick();
         assert_eq!(view.history.watched.len(), 1);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn map_entities_client_only() {
+    use crate::game::native_entity_refs::tests::{with_client_game, with_game};
+    use horizon_core::geometry::Vec3;
+    let read = |game: &Game<'_>, level| {
+        let mut found = Vec::new();
+        let status = Entities {
+            game,
+            bounds: None,
+            cursor: &mut None,
+            budget: Tick {
+                level,
+                bytes: 4096,
+                micros: 10_000,
+                ..Default::default()
+            },
+        }
+        .visit([-1.; 3], [0.8, 2., 1.], &mut |batch| {
+            found.extend_from_slice(batch);
+            true
+        });
+        (status, found)
+    };
+    with_client_game(|game| {
+        assert_eq!(read(game, 0).0, EntityStatus::Unavailable);
+        let _server = crate::game::native_client_session::tests::logged_client(game);
+        game.player =
+            Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+        game.spawn_entity(15, "minecraft:pig", [1., 0., 0.], [0.; 3]);
+        game.spawn_entity(16, "minecraft:pig", [2., 0., 0.], [0.; 3]);
+        let level = game.map_level();
+        let (status, found) = read(game, level);
+        assert_eq!(status, EntityStatus::Complete);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (found[0].id, found[0].kind.as_str(), found[0].position),
+            (15, "minecraft:pig", [1., 0., 0.])
+        );
+        assert_eq!(read(game, level ^ 1).0, EntityStatus::Unavailable);
+        game.remove_entity(15);
+        let (status, found) = read(game, level);
+        assert_eq!(status, EntityStatus::Complete);
+        assert!(found.is_empty());
+        game.spawn_entity(17, "minecraft:item", [0.; 3], [0.; 3]);
+        game.dropped.push(horizon_client::entities::ItemEntity::new(
+            17,
+            horizon_items::items::ItemStack::new("minecraft:stone", 1),
+            Vec3::ZERO,
+            Vec3::ZERO,
+            0.,
+        ));
+        assert_eq!(
+            read(game, level).1[0].item.as_deref(),
+            Some("minecraft:stone")
+        );
+        game.native_map.install_probe();
+        game.native_map.sampled = Some((1, 15));
+        game.screen = crate::game::Screen::Options;
+        let _ = game.hud_layers([640, 480]);
+        assert!(game.native_map.sampled.is_none());
+    });
+    with_game(|game| assert_eq!(read(game, game.map_level()).0, EntityStatus::Unavailable));
+}
+
+#[test]
+fn map_entities_hidden() {
+    let mut state = State::default();
+    state.install_probe();
+    state.latest = Some(Tick::default());
+    let view = View {
+        width: 640,
+        height: 360,
+        visible: true,
+        ..Default::default()
+    };
+    let queries = std::cell::Cell::new(0);
+    let sample = |_: &mut dyn MapClient, _: Tick, _: &mut Cursor| queries.set(queries.get() + 1);
+    for _ in 0..2 {
+        assert!(state.frame_with(view, sample).is_some());
+    }
+    assert_eq!(queries.get(), 1);
+    assert!(
+        state
+            .frame_with(
+                View {
+                    visible: false,
+                    ..view
+                },
+                sample
+            )
+            .is_none()
+    );
+    assert_eq!(queries.get(), 1);
+    state.frame_with(view, sample);
+    assert_eq!(queries.get(), 2);
+    state.hide();
+    state.frame_with(view, sample);
+    assert_eq!(queries.get(), 3);
+    state.action(MapAction::Toggle, true);
+    state.frame_with(view, sample);
+    assert_eq!(queries.get(), 3);
+    state.action(MapAction::Toggle, true);
+    state.frame_with(view, sample);
+    assert_eq!(queries.get(), 4);
+    let change = |state: &mut State, down| {
+        let map = state.owners.as_mut().unwrap().map().unwrap();
+        map.action(MapAction::ZoomIn, down);
+        assert!(state.frame_with(view, sample).is_some());
+        assert!(state.frame_with(view, sample).is_some());
+    };
+    change(&mut state, true);
+    assert_eq!(queries.get(), 5);
+    change(&mut state, false);
+    assert_eq!(queries.get(), 5);
+    change(&mut state, true);
+    assert_eq!(queries.get(), 6);
+}
+
+#[test]
+#[ignore = "daily"]
+fn map_entities_bounded() {
+    crate::game::native_entity_refs::tests::with_client_game(|game| {
+        let _server = crate::game::native_client_session::tests::logged_client(game);
+        for id in 10..412 {
+            game.spawn_entity(id, "minecraft:pig", [1., 0., 0.], [0.; 3]);
+        }
+        let mut cursor = None;
+        let mut seen = Vec::new();
+        let mut found = None;
+        let mut history = History::default();
+        game.world
+            .chunks
+            .insert((1, 0), Arc::new(Chunk::empty(1, 0)));
+        let mut heights = [0; 256];
+        for n in 1..=51 {
+            if n == 2 {
+                // A shrink before the resume point must not eat the ninth body.
+                game.remove_entity(10);
+            }
+            let mut terrain = Window::new(
+                game,
+                &mut history,
+                Tick {
+                    bytes: 1024,
+                    micros: 1_000_000,
+                    ..Tick::default()
+                },
+            );
+            assert_eq!(terrain.heights([1, 0], &mut heights).count, 256);
+            assert_eq!(terrain.left, 0);
+            let mut reader = Entities {
+                game,
+                bounds: None,
+                cursor: &mut cursor,
+                budget: Tick {
+                    level: game.map_level(),
+                    ..Default::default()
+                },
+            };
+            let start = seen.len();
+            let shift = f64::from(n) * 0.01;
+            let status = reader.visit(
+                [-1. + shift, -1., -1.],
+                [2. + shift, 2., 2.],
+                &mut |batch| {
+                    seen.extend_from_slice(batch);
+                    true
+                },
+            );
+            assert!(seen.len() - start <= 8);
+            if status == EntityStatus::Complete {
+                found = Some(n);
+                break;
+            }
+            assert_eq!(status, EntityStatus::Exhausted);
+        }
+        assert_eq!(found, Some(51));
+        assert_eq!(
+            seen.iter().map(|s| s.id).collect::<Vec<_>>(),
+            (10..412).collect::<Vec<_>>()
+        );
+        let target = &seen[401];
+        let live = |game: &Game<'_>| {
+            Entities {
+                game,
+                bounds: None,
+                cursor: &mut None,
+                budget: Tick {
+                    level: game.map_level(),
+                    ..Default::default()
+                },
+            }
+            .resolve(target.id, target.instance)
+        };
+        assert!(live(game).is_some());
+        game.remove_entity(411);
+        assert!(live(game).is_none());
+        game.spawn_entity(411, "minecraft:pig", [1., 0., 0.], [0.; 3]);
+        assert!(live(game).is_none());
     });
 }

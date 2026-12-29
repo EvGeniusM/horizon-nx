@@ -58,7 +58,7 @@ mod tests {
                 points: [[0.; 2]; 4],
                 color: u32::MAX,
             });
-            batch.native_hud_with_overlay(draw, &atlas);
+            batch.native_hud_with_overlay(draw, &atlas, &crate::hud_kit::icon::NoItems);
             // Ordinary HUD after each image, including chat after the last.
             batch.quad([[0.; 2]; 4], [[0.; 2]; 4], 0);
         }
@@ -78,6 +78,63 @@ mod tests {
         assert_eq!(ranges([false, true]), [6..12, 12..24]);
         assert_eq!(ranges([true, false]), [0..12, 18..24]);
         assert_eq!(ranges([false, false]), [6..12, 18..24]);
+    }
+
+    #[test]
+    fn native_hud_icon_fallback() {
+        use horizon_hooks::native::map::SpritePart;
+        let mut atlas = HudAtlas::fonts(&Default::default()).unwrap();
+        let draw = |atlas: &HudAtlas, image: Icon| {
+            let mut batch = HudBatch::scratch([640, 480]);
+            let mut draw = packet(1);
+            draw.overlay.push(Overlay::Icon {
+                image,
+                fallback: vec![Overlay::Quad {
+                    points: [[1.; 2]; 4],
+                    color: 0xff804020,
+                }],
+            });
+            batch.native_hud_with_overlay(draw, atlas, &crate::hud_kit::icon::NoItems);
+            let mut skipped = 0;
+            batch.draw_parts(false, false, |part| {
+                if let PartDraw::Vertices(range) = part {
+                    skipped += range.len();
+                }
+                false
+            });
+            assert_eq!(skipped, 0);
+            if batch.vertices.len() == 6 {
+                assert_eq!(batch.vertices[0].color, crate::hud::rgba(128, 64, 32, 255));
+            }
+            batch.vertices.len()
+        };
+        let composite = || Icon::Sprites {
+            parts: ["one", "two", "gloss"]
+                .into_iter()
+                .map(|name| SpritePart {
+                    name: name.into(),
+                    rect: [2., 2., 4., 4.],
+                    optional: name == "gloss",
+                })
+                .collect(),
+            outline: Some(u32::MAX),
+        };
+        atlas.sprites.insert("one".into(), atlas.white);
+        assert_eq!(draw(&atlas, composite()), 6);
+        atlas.sprites.insert("two".into(), atlas.white);
+        assert_eq!(draw(&atlas, composite()), 24);
+        atlas.sprites.insert("gloss".into(), atlas.white);
+        assert_eq!(draw(&atlas, composite()), 30);
+        assert_eq!(
+            draw(
+                &atlas,
+                Icon::Item {
+                    id: "missing:item".into(),
+                    rect: [2., 2., 6.]
+                }
+            ),
+            6
+        );
     }
 
     fn packet(revision: u64) -> HudPacket {
@@ -202,7 +259,9 @@ mod tests {
 }
 
 use super::{HudAtlas, HudBatch, HudRenderer};
-use horizon_hooks::native::map::{Ack, FrameKey, HudPacket, Overlay};
+use crate::hud_kit::icon::IconPainter;
+use crate::hud_layout::abgr;
+use horizon_hooks::native::map::{Ack, FrameKey, HudPacket, Icon, Overlay};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -220,21 +279,72 @@ impl HudBatch {
         self.native.draws.push((at..at, packet));
     }
 
-    pub fn native_hud_with_overlay(&mut self, mut packet: HudPacket, atlas: &HudAtlas) {
-        let start = self.vertices.len() as u32;
-        for item in std::mem::take(&mut packet.overlay) {
+    fn native_icon(&mut self, atlas: &HudAtlas, items: &dyn IconPainter, image: Icon) -> bool {
+        match image {
+            Icon::Item { id, rect } => {
+                let start = self.vertices.len();
+                let blends = self.blends.len();
+                if items.item(self, &id, rect) {
+                    return true;
+                }
+                self.vertices.truncate(start);
+                self.blends.truncate(blends);
+                false
+            }
+            Icon::Sprites { parts, outline } => {
+                // Resolve all required sprites against this resource generation
+                // before emitting even the first outline vertex.
+                if !parts.iter().any(|p| !p.optional)
+                    || parts
+                        .iter()
+                        .any(|p| !p.optional && !atlas.sprites.contains_key(&p.name))
+                {
+                    return false;
+                }
+                if let Some(color) = outline {
+                    for part in parts.iter().filter(|p| !p.optional) {
+                        let [x, y, w, h] = part.rect;
+                        self.fill(atlas, x - 1., y - 1., w + 2., h + 2., abgr(color));
+                    }
+                }
+                for part in parts {
+                    let [x, y, w, h] = part.rect;
+                    self.sprite_scaled(atlas, &part.name, x, y, w, h, u32::MAX);
+                }
+                true
+            }
+        }
+    }
+
+    fn native_overlay(&mut self, overlay: Vec<Overlay>, atlas: &HudAtlas, items: &dyn IconPainter) {
+        for item in overlay {
             match item {
-                Overlay::Quad { points, color } => self.fill_quad(atlas, points, color),
+                Overlay::Icon { image, fallback } => {
+                    if !self.native_icon(atlas, items, image) {
+                        self.native_overlay(fallback, atlas, items);
+                    }
+                }
+                Overlay::Quad { points, color } => self.fill_quad(atlas, points, abgr(color)),
                 Overlay::Text {
                     at: [x, y],
                     text,
                     color,
                 } => {
                     let left = (x - Self::text_width(atlas, &text) / 2.).round();
-                    self.text(atlas, &text, left, y.round(), color, true);
+                    self.text(atlas, &text, left, y.round(), abgr(color), true);
                 }
             }
         }
+    }
+
+    pub fn native_hud_with_overlay(
+        &mut self,
+        mut packet: HudPacket,
+        atlas: &HudAtlas,
+        items: &dyn IconPainter,
+    ) {
+        let start = self.vertices.len() as u32;
+        self.native_overlay(std::mem::take(&mut packet.overlay), atlas, items);
         self.native
             .draws
             .push((start..self.vertices.len() as u32, packet));

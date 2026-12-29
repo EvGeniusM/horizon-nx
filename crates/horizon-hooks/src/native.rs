@@ -26,6 +26,10 @@ pub trait Factory: Sync {
     fn resources(&self) -> Option<&'static str> {
         None
     }
+    /// Atlas ids and embedded JSON definitions, resolved against each client resource pack stack.
+    fn gui_atlases(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
     fn start(&self, session: Session) -> Box<dyn Owner>;
 }
 
@@ -84,6 +88,10 @@ impl Registry {
 
     pub fn resources(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.0.iter().filter_map(|f| f.resources())
+    }
+
+    pub fn gui_atlases(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+        self.0.iter().flat_map(|f| f.gui_atlases().iter().copied())
     }
 
     pub fn has_map(&self) -> bool {

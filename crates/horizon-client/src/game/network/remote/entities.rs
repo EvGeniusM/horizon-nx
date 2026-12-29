@@ -69,9 +69,11 @@ impl Game<'_> {
             if kind == "minecraft:item" {
                 r.pending_items.insert(id, (position, Vec3::ZERO));
             }
+            r.next_instance = r.next_instance.wrapping_add(1);
             r.entities.insert(
                 id,
                 Tracked {
+                    instance: r.next_instance,
                     kind: kind.to_owned(),
                     position,
                     codec_base: position,

@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Tick {
+    /// Monotonic within a client map session.
+    pub sequence: u64,
     pub session: Session,
     pub level: u64,
     pub generation: u64,
@@ -68,6 +70,8 @@ pub trait MapRead {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct View {
+    /// Same interpolation fraction as the camera.
+    pub partial: f64,
     pub width: u32,
     pub height: u32,
     pub scale: f32,
@@ -89,9 +93,35 @@ pub struct FrameKey {
     pub revision: u64,
 }
 
+#[derive(Clone, Debug)]
+pub struct SpritePart {
+    pub name: String,
+    /// Left, top, width, height in GUI pixels.
+    pub rect: [f32; 4],
+    pub optional: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Icon {
+    Sprites {
+        parts: Vec<SpritePart>,
+        /// One-pixel backdrop around each required part.
+        outline: Option<u32>,
+    },
+    Item {
+        id: String,
+        rect: [f32; 3],
+    },
+}
+
 /// Geometry and centered text in GUI pixels, independent of texture uploads.
+/// Overlay colours, including sprite outlines, use 0xAARRGGBB.
 #[derive(Clone, Debug)]
 pub enum Overlay {
+    Icon {
+        image: Icon,
+        fallback: Vec<Overlay>,
+    },
     Quad {
         points: [[f32; 2]; 4],
         color: u32,
@@ -148,7 +178,47 @@ impl MapAction {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct EntitySample {
+    /// Changes on respawn even when the network id is reused.
+    pub instance: u64,
+    pub item: Option<String>,
+    pub id: u32,
+    pub kind: String,
+    pub position: [f64; 3],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EntityStatus {
+    Complete,
+    Stopped,
+    Unavailable,
+    Exhausted,
+}
+
+/// Read only during this callback. Batches contain at most 32 entries.
+pub trait EntityRead {
+    /// Recheck a prior batch against the current visit bounds and lifetime.
+    fn resolve(&self, _id: u32, _instance: u64) -> Option<EntitySample> {
+        None
+    }
+    /// A false callback stops the scan. Exhausted resumes on the next sample.
+    fn visit(
+        &mut self,
+        min: [f64; 3],
+        max: [f64; 3],
+        accept: &mut dyn FnMut(&[EntitySample]) -> bool,
+    ) -> EntityStatus;
+}
+
 pub trait MapClient {
+    /// None disables sampling. Change the key when the query changes.
+    fn entity_key(&self) -> Option<u64> {
+        None
+    }
+    fn sample_entities(&mut self, _tick: Tick, _world: &mut dyn EntityRead) {}
+    fn clear_entities(&mut self) {}
+
     /// Return the provider's registered settings file only if this edge changed it.
     fn action(&mut self, _action: MapAction, _down: bool) -> Option<&'static str> {
         None
