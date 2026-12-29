@@ -2,11 +2,17 @@
 //! Only the session is visible to the HUD and controller.
 use super::{ClientSet, Game, MapAction, MapClient, MapSource, native};
 use crate::game::native_config_files::bound::Service;
-use native::data::{DataHost, DataStage};
+use native::data::{DataHost, DataStage, SaveAction, SaveState, SaveStatus};
 use std::path::PathBuf;
+
+#[cfg(all(feature = "test-native-data", not(target_os = "horizon")))]
+mod test_client;
+#[cfg(all(feature = "test-native-data", not(target_os = "horizon")))]
+pub use test_client::{NativeTestClient, start_native_test_client};
 
 struct Profile {
     root: PathBuf,
+    close_requested: bool,
     plan: native::ClientPlan,
     owners: ClientSet,
     services: Vec<(&'static str, Service)>,
@@ -17,7 +23,7 @@ impl Profile {
         let active = registry.ids();
         let plan = registry
             .client_plan(&active)
-            .expect("validated native selection");
+            .map_err(|_| DataStage::Binding)?;
         // Claim every binding before starting any owner. Dependencies can span
         // both lifetimes, so each claim uses the full selection.
         let services = plan
@@ -26,6 +32,7 @@ impl Profile {
             .collect::<Result<_, _>>()?;
         Ok(Self {
             root,
+            close_requested: false,
             owners: plan.start_profile(session),
             plan,
             services,
@@ -36,16 +43,71 @@ impl Profile {
 #[derive(Default)]
 pub(super) struct Clients {
     pub(super) session: Option<ClientSet>,
+    session_id: u64,
     profile: Option<Profile>,
     needs_source: bool,
     source: Option<MapSource>,
 }
 
 impl Clients {
+    pub(super) fn world_saved(&mut self, session: u64, serial: u64, wait: bool) {
+        if self.session.is_none() || self.session_id != session {
+            return;
+        }
+        if let Some(profile) = &mut self.profile {
+            profile.owners.world_saved(session, serial, wait);
+        }
+        if let Some(owners) = &mut self.session {
+            owners.world_saved(session, serial, wait);
+        }
+    }
+
+    pub(super) fn save_status(&self) -> SaveStatus {
+        let mut status = SaveStatus {
+            state: SaveState::Closed,
+            ..Default::default()
+        };
+        if let Some(profile) = &self.profile {
+            status = profile.owners.save_status();
+        }
+        if let Some(owners) = &self.session {
+            status.merge(owners.save_status());
+        }
+        // An issued request stays active until its receipt reaches the owner,
+        // even if the owner has already reported zero remaining files.
+        if let Some(profile) = &self.profile {
+            status.active |= profile.services.iter().any(|(_, host)| host.has_pending());
+        }
+        status
+    }
+
+    pub(super) fn save_action(&mut self, action: SaveAction) {
+        if let Some(profile) = &mut self.profile {
+            profile.owners.save_action(action);
+        }
+        if let Some(owners) = &mut self.session {
+            owners.save_action(action);
+        }
+    }
+
+    pub(super) fn finish_profile(&mut self) {
+        let status = self.save_status();
+        if matches!(status.state, SaveState::Closed | SaveState::Discarded) && !status.pending() {
+            self.leave(self.session_id);
+            // Dropping idle services joins the workers and releases their bindings.
+            self.profile = None;
+        }
+    }
+
     pub(super) fn service(&mut self) {
+        self.service_at(None);
+    }
+
+    fn service_at(&mut self, now_ms: Option<u64>) {
         if let Some(profile) = &mut self.profile {
             for (id, host) in &mut profile.services {
-                profile.owners.service(id, host.monotonic_us() / 1000, host);
+                let now = now_ms.unwrap_or_else(|| host.monotonic_us() / 1000);
+                profile.owners.service(id, now, host);
             }
         }
     }
@@ -58,14 +120,25 @@ impl Clients {
         source: Option<MapSource>,
     ) -> Result<(), DataStage> {
         if let Some(profile) = &self.profile
-            && profile.root != root
+            && (profile.root != root || profile.close_requested)
         {
-            // Keep polling the old bindings until their final receipts have
-            // reached the old owners. Never route a reply to the new profile.
-            if profile.services.iter().any(|(_, host)| host.has_pending()) {
+            // A quiet queue can still hide edits, snapshots or an unfinished
+            // codec. Keep servicing the old owners until they can close.
+            let status = self.save_status();
+            if !profile.close_requested
+                && status.state == SaveState::Open
+                && !status.pending()
+                && status.error.is_none()
+            {
+                // A later enter can request the original root again, but the
+                // old owners must still finish closing before we reopen it.
+                self.profile.as_mut().unwrap().close_requested = true;
+                self.save_action(SaveAction::Close);
+            }
+            self.finish_profile();
+            if self.profile.is_some() {
                 return Err(DataStage::Busy);
             }
-            self.profile = None;
         }
         if self.profile.is_none() {
             self.profile = Some(Profile::open(root, registry, session)?);
@@ -83,6 +156,7 @@ impl Clients {
             owners.attach(session, source.clone());
             self.source = Some(source);
         }
+        self.session_id = session;
         self.session = Some(owners);
         Ok(())
     }

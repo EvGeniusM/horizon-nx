@@ -216,6 +216,8 @@ fn execute(binding: &Binding, op: DataOp) -> DataReply {
 }
 
 struct Request {
+    #[cfg(all(feature = "test-native-data", not(target_os = "horizon")))]
+    failure: Option<DataStage>,
     op: DataOp,
     session: Option<Session>,
     source: Option<MapSource>,
@@ -233,6 +235,8 @@ pub(in crate::game) struct Service {
     worker: Option<JoinHandle<()>>,
     pending: Option<RequestId>,
     next: u64,
+    #[cfg(all(feature = "test-native-data", not(target_os = "horizon")))]
+    fail_next: Option<DataStage>,
 }
 
 impl Service {
@@ -250,6 +254,11 @@ impl Service {
         {
             self.connection = None;
         }
+    }
+
+    #[cfg(all(feature = "test-native-data", not(target_os = "horizon")))]
+    pub(in crate::game) fn fail_next(&mut self, stage: DataStage) {
+        self.fail_next = Some(stage);
     }
 
     fn enqueue(&mut self, session: Option<Session>, op: DataOp) -> Result<RequestId, DataStage> {
@@ -273,7 +282,11 @@ impl Service {
         if self.scoped && session.is_none() {
             return Err(DataStage::Binding);
         }
+        #[cfg(all(feature = "test-native-data", not(target_os = "horizon")))]
+        let replacing = matches!(op, DataOp::Replace { .. });
         let job = Request {
+            #[cfg(all(feature = "test-native-data", not(target_os = "horizon")))]
+            failure: if replacing { self.fail_next } else { None },
             op,
             session,
             source,
@@ -290,6 +303,10 @@ impl Service {
                 }
                 TrySendError::Disconnected(_) => DataStage::Worker,
             })?;
+        #[cfg(all(feature = "test-native-data", not(target_os = "horizon")))]
+        if replacing {
+            self.fail_next = None;
+        }
         let id = RequestId(self.next);
         self.next = self.next.wrapping_add(1);
         self.pending = Some(id);
@@ -317,6 +334,8 @@ impl Service {
             .spawn(move || {
                 let mut grants = proof::Grants::default();
                 while let Ok(job) = jobs.recv() {
+                    #[cfg(all(feature = "test-native-data", not(target_os = "horizon")))]
+                    files::FAIL_AT.set(job.failure);
                     let result = if scoped {
                         grants
                             .execute(&binding, job)
@@ -340,6 +359,8 @@ impl Service {
             worker: Some(worker),
             pending: None,
             next: 1,
+            #[cfg(all(feature = "test-native-data", not(target_os = "horizon")))]
+            fail_next: None,
         })
     }
 }

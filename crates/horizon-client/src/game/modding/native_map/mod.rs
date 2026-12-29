@@ -13,7 +13,10 @@ mod biomes;
 mod entities;
 mod profile;
 use entities::{Cursor, Entities};
+use native::data::{SaveAction, SaveState, SaveStatus};
 use profile::Clients;
+#[cfg(all(feature = "test-native-data", not(target_os = "horizon")))]
+pub use profile::{NativeTestClient, start_native_test_client};
 
 #[cfg(test)]
 mod tests;
@@ -260,6 +263,14 @@ pub(super) struct State {
     resources: u64,
     session: u64,
     clients: Clients,
+    server_saves: crate::game::integrated::SaveCursor,
+    client_serial: u64,
+    #[cfg(test)]
+    save_probe: Option<std::sync::mpsc::Sender<(u64, bool)>>,
+    #[cfg(test)]
+    test_status: Option<SaveStatus>,
+    #[cfg(test)]
+    test_actions: Vec<SaveAction>,
     start_error: Option<native::data::DataStage>,
     held: Vec<MapAction>,
     history: History,
@@ -271,6 +282,71 @@ pub(super) struct State {
 }
 
 impl State {
+    #[cfg(test)]
+    pub(in crate::game) fn install_save_probe(&mut self) -> std::sync::mpsc::Receiver<(u64, bool)> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.save_probe = Some(sender);
+        receiver
+    }
+
+    #[cfg(test)]
+    pub(in crate::game) fn set_save_status(&mut self, status: SaveStatus) {
+        self.test_status = Some(status);
+    }
+
+    #[cfg(test)]
+    pub(in crate::game) fn take_save_actions(&mut self) -> Vec<SaveAction> {
+        std::mem::take(&mut self.test_actions)
+    }
+
+    pub(in crate::game) fn checkpoint(&mut self, wait: bool) {
+        self.client_serial = self.client_serial.saturating_add(1);
+        #[cfg(test)]
+        if let Some(probe) = &self.save_probe {
+            let _ = probe.send((self.client_serial, wait));
+        }
+        self.clients
+            .world_saved(self.session, self.client_serial, wait);
+    }
+
+    pub(in crate::game) fn service_saves(&mut self) {
+        self.clients.service();
+    }
+
+    pub(in crate::game) fn save_status(&self) -> SaveStatus {
+        #[cfg(test)]
+        if let Some(status) = self.test_status {
+            return status;
+        }
+        self.clients.save_status()
+    }
+
+    pub(in crate::game) fn save_action(&mut self, action: SaveAction) {
+        #[cfg(test)]
+        if let Some(status) = &mut self.test_status {
+            self.test_actions.push(action);
+            match action {
+                SaveAction::Close if !status.pending() => status.state = SaveState::Closed,
+                SaveAction::Discard if !status.active => {
+                    *status = SaveStatus {
+                        state: SaveState::Discarded,
+                        ..Default::default()
+                    };
+                }
+                _ => {}
+            }
+            return;
+        }
+        self.clients.save_action(action);
+    }
+
+    pub(in crate::game) fn finish_profile(&mut self) {
+        let status = self.save_status();
+        if matches!(status.state, SaveState::Closed | SaveState::Discarded) && !status.pending() {
+            self.clients.finish_profile();
+        }
+    }
+
     pub(super) fn reset(&mut self) {
         while let Some(action) = self.held.pop() {
             self.send_action(action, false);
@@ -415,7 +491,18 @@ impl Game<'_> {
         key.finish()
     }
 
+    pub(in crate::game) fn poll_native_server_save(&mut self) {
+        if let Some(server) = self.integrated.as_ref()
+            && let Some((_, wait)) = self.native_map.server_saves.poll(server)
+        {
+            // Control saves and integrated-server saves share the client
+            // sequence, never the server's connection-local serial.
+            self.native_map.checkpoint(wait);
+        }
+    }
+
     pub(super) fn tick_native_map(&mut self) {
+        self.poll_native_server_save();
         if let Some(registry) = native::installed() {
             self.tick_native_map_with(registry, Self::game_dir);
         }
@@ -460,6 +547,7 @@ impl Game<'_> {
             }
             state.start_error = None;
             state.session = session;
+            state.client_serial = 0;
             log::info!(
                 "native client session={session} owners={:?}",
                 registry.ids()

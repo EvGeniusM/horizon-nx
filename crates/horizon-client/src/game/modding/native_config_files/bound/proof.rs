@@ -362,6 +362,8 @@ fn sd_rechecks_each_observed_file_even_after_a_sibling_write() {
             &root,
             "writer",
             Request {
+                #[cfg(all(feature = "test-native-data", not(target_os = "horizon")))]
+                failure: None,
                 session: Some(1),
                 source,
                 op,

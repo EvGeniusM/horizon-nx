@@ -529,6 +529,78 @@ impl Game<'_> {
             self.pad_menu_frame(event_loop);
             return;
         }
+        let edges = self.read_pad_edges();
+        #[cfg(feature = "switch-mods")]
+        let edges = self.switch_pad_zoom_order(edges);
+        self.pad_radial_frame();
+        self.pad_drop_frame();
+        self.pad_output_frame();
+        // Damage from any source, here or on a server; nothing counts on
+        // the title screen.
+        let health = self
+            .player
+            .as_ref()
+            .filter(|_| self.title.is_none())
+            .map(|p| p.health.health());
+        if let Some(damage) = self.pad.health.observe(health) {
+            self.pad_rumble(Rumble::Hurt(damage));
+        }
+        let ticking = self.title.is_none() && self.screen == Screen::Playing && !self.pause;
+        let mut due = Vec::new();
+        for button in std::mem::take(&mut self.pad.late_releases) {
+            if !ticking || self.pad.pressed_at[button as usize] != Some(self.ticks) {
+                due.push(button);
+            } else {
+                self.pad.late_releases.push(button);
+            }
+        }
+        // The steps, in order: a press in the same poll as the opener's release, held back or
+        // not, gets there first, so B still cancels.
+        for step in radial_play::poll_order(due, edges, self.pad_radial_captures()) {
+            let (button, down) = match step {
+                radial_play::PollStep::Late(button) => {
+                    self.pad_button_logged(event_loop, button, false);
+                    continue;
+                }
+                radial_play::PollStep::Edge(button, down) => (button, down),
+            };
+            self.pad_edge(event_loop, button, down);
+            let context = self.pad_context();
+            if let Some(old) = self.pad.context.filter(|old| *old != context) {
+                if old.screen != context.screen {
+                    self.pad_remember_focus(old.screen);
+                }
+                self.pad_cancel_inputs(event_loop);
+                self.pad.context = Some(context);
+                break;
+            }
+        }
+        self.pad_menu_frame(event_loop);
+        #[cfg(target_os = "horizon")]
+        self.pad_stop_ineligible_gyro();
+    }
+
+    /// The closing dialog owns these presses, including the release after returning to the menu.
+    pub(in crate::game) fn poll_native_save_pad(&mut self) {
+        if !self.settings.controller.enabled {
+            return;
+        }
+        self.pad.virtual_input = self.pad.injected != PadState::default();
+        let edges = self.read_pad_edges();
+        self.pad.edges.cancel();
+        if !self.pad_focused() {
+            return;
+        }
+        for (button, down) in edges {
+            if down && let Some(choice) = self.native_save_pad(button) {
+                self.choose_native_save(choice);
+                return;
+            }
+        }
+    }
+
+    /// Sample hardware and virtual input before routing it to a screen or gameplay.
+    fn read_pad_edges(&mut self) -> Vec<(Button, bool)> {
         let hardware = match self.pad.feed {
             // A scripted run leaves the person's pad at rest and unread, as the window drops
             // their keys and mouse: a read makes a newly touched pad the active one, which lets
@@ -584,60 +656,13 @@ impl Game<'_> {
         }
         let threshold = self.settings.controller.trigger_threshold;
         let edges = self.pad.edges.update(&state, threshold);
-        #[cfg(feature = "switch-mods")]
-        let edges = self.switch_pad_zoom_order(edges);
         if activity && self.pad_focused() {
             self.last_input = Instant::now();
             self.pad.in_use = true;
             self.pad.keyboard_took_over = false;
         }
         self.pad.state = state;
-        self.pad_radial_frame();
-        self.pad_drop_frame();
-        self.pad_output_frame();
-        // Damage from any source, here or on a server; nothing counts on
-        // the title screen.
-        let health = self
-            .player
-            .as_ref()
-            .filter(|_| self.title.is_none())
-            .map(|p| p.health.health());
-        if let Some(damage) = self.pad.health.observe(health) {
-            self.pad_rumble(Rumble::Hurt(damage));
-        }
-        let ticking = self.title.is_none() && self.screen == Screen::Playing && !self.pause;
-        let mut due = Vec::new();
-        for button in std::mem::take(&mut self.pad.late_releases) {
-            if !ticking || self.pad.pressed_at[button as usize] != Some(self.ticks) {
-                due.push(button);
-            } else {
-                self.pad.late_releases.push(button);
-            }
-        }
-        // The steps, in order: a press in the same poll as the opener's release, held back or
-        // not, gets there first, so B still cancels.
-        for step in radial_play::poll_order(due, edges, self.pad_radial_captures()) {
-            let (button, down) = match step {
-                radial_play::PollStep::Late(button) => {
-                    self.pad_button_logged(event_loop, button, false);
-                    continue;
-                }
-                radial_play::PollStep::Edge(button, down) => (button, down),
-            };
-            self.pad_edge(event_loop, button, down);
-            let context = self.pad_context();
-            if let Some(old) = self.pad.context.filter(|old| *old != context) {
-                if old.screen != context.screen {
-                    self.pad_remember_focus(old.screen);
-                }
-                self.pad_cancel_inputs(event_loop);
-                self.pad.context = Some(context);
-                break;
-            }
-        }
-        self.pad_menu_frame(event_loop);
-        #[cfg(target_os = "horizon")]
-        self.pad_stop_ineligible_gyro();
+        edges
     }
 
     fn pad_edge(&mut self, event_loop: &dyn EventLoopCtl, button: Button, down: bool) {
@@ -860,8 +885,15 @@ impl Game<'_> {
             }
             #[cfg(feature = "switch-mods")]
             Route::Atlas(action) => {
-                if down && !self.mod_mappings_screen_open() && self.pad_atlas_action_available(action) {
-                    self.native_input.mappings.click_bound(gamepad::AtlasAction::OWNER, action.mapping(), false);
+                if down
+                    && !self.mod_mappings_screen_open()
+                    && self.pad_atlas_action_available(action)
+                {
+                    self.native_input.mappings.click_bound(
+                        gamepad::AtlasAction::OWNER,
+                        action.mapping(),
+                        false,
+                    );
                 }
                 Ok(())
             }
@@ -969,7 +1001,8 @@ impl Game<'_> {
     #[cfg(feature = "switch-mods")]
     fn pad_atlas_action_available(&self, action: gamepad::AtlasAction) -> bool {
         let owner = gamepad::AtlasAction::OWNER;
-        self.mods.code_owner_enabled(owner) && self.native_input.mappings.contains(owner, action.mapping())
+        self.mods.code_owner_enabled(owner)
+            && self.native_input.mappings.contains(owner, action.mapping())
     }
 
     /// Each poll: a held drop button, as a held Q's key repeats reach the mapping.

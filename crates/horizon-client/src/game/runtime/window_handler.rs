@@ -241,7 +241,8 @@ impl Game<'_> {
                 self.physical_buttons.remove(button);
             }
         }
-        let mouse = if !self.pad_synthetic_input()
+        let mouse = if self.pending_save.is_none()
+            && !self.pad_synthetic_input()
             && let WindowEvent::MouseInput { state, button, .. } = &event
         {
             Some((
@@ -333,10 +334,22 @@ impl Game<'_> {
         if self.pending_save.is_some() {
             #[cfg(target_os = "horizon")]
             self.pad_stop_gyro();
+            if self.native_save_interactive() {
+                self.poll_native_save_control();
+                self.poll_native_save_pad();
+            }
             match self.poll_closing_save() {
                 Ok(true) => event_loop.exit(),
                 Ok(false) => {
-                    if let Some(window) = &self.window {
+                    if (self.options.headless || self.options.offscreen)
+                        && self.native_save_interactive()
+                    {
+                        if let Err(error) = self.render_closing_save() {
+                            self.error = Some(error);
+                            self.exit_on_error(event_loop);
+                            return false;
+                        }
+                    } else if let Some(window) = &self.window {
                         window.request_redraw();
                     }
                     // Yield between polls even when disk I/O is slow.
@@ -345,8 +358,10 @@ impl Game<'_> {
                     ));
                 }
                 Err(error) => {
-                    self.error = Some(error);
-                    self.exit_on_error(event_loop);
+                    if let Err(error) = self.recover_server_shutdown(error) {
+                        self.error = Some(error);
+                        self.exit_on_error(event_loop);
+                    }
                 }
             }
             return false;
@@ -584,7 +599,8 @@ impl ApplicationHandler for Game<'_> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        let key = if self.window.as_ref().is_some_and(|w| w.id() == id)
+        let key = if self.pending_save.is_none()
+            && self.window.as_ref().is_some_and(|w| w.id() == id)
             && !self.scripted_run()
             && !self.unclaimed_window
             && let WindowEvent::KeyboardInput {
@@ -679,13 +695,17 @@ mod tests {
     #[derive(Default)]
     struct TestLoop {
         exit_requested: Cell<bool>,
+        exit_calls: Cell<usize>,
     }
     impl EventLoopCtl for TestLoop {
         fn exit(&self) {
+            self.exit_calls.set(self.exit_calls.get() + 1);
             self.exit_requested.set(true);
         }
         fn set_control_flow(&self, _: ControlFlow) {}
     }
+
+    include!("window_handler/quit_cases.rs");
 
     #[test]
     #[ignore = "daily"]

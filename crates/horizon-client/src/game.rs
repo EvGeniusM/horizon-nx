@@ -121,6 +121,8 @@ use horizon_client::random_source;
 use loading_window::{
     build_renderer, loading_frame, loading_renderer, prepare_renderer_textures, start_game,
 };
+#[cfg(all(feature = "test-native-data", not(target_os = "horizon")))]
+pub use native_map::{NativeTestClient, start_native_test_client};
 use resource_loader::{
     EntityModels, GameCpuResources, Loaded, LoaderMsg, PendingWorldEntry, WorldRestLoader,
     run_loading, write_report,
@@ -1875,6 +1877,9 @@ struct Game<'a> {
     /// A mod's read-only screen hook can queue the primary client's quit.
     client_quit: std::cell::Cell<ClientQuit>,
     pending_save: Option<saving::ClosingSave>,
+    native_save_dialog: native_save::Dialog,
+    native_world_save_failed: bool,
+    returning_saved_singleplayer: bool,
     /// Scheduled end of the server tick (`MinecraftServer.haveTime`).
     server_tick_deadline: Option<Instant>,
     /// The last world frame reached the swap chain. A window the compositor
@@ -4697,6 +4702,9 @@ impl Game<'_> {
             self.draw_pad_guide(&mut batch, from);
         }
         self.draw_pad_over_hud(&mut batch);
+        if self.title.is_some() {
+            self.native_save_indicator(&mut batch, self.native_map.save_status());
+        }
         batch
     }
     fn hud_layers(&mut self, size: [u32; 2]) -> (HudBatch, Option<usize>) {
@@ -8765,7 +8773,8 @@ impl Game<'_> {
         {
             // Merged water needs a repeating sprite and even lighting along the strip.
             // Rebuild the sections when a shader pack or dynamic lights changes that.
-            let merge_water = world_loading::merge_water(&self.settings, &self.native_shaders.picked);
+            let merge_water =
+                world_loading::merge_water(&self.settings, &self.native_shaders.picked);
             if !title && merge_water != self.streaming.merge_water {
                 self.streaming.merge_water = merge_water;
                 self.all_sections_changed();
@@ -9003,6 +9012,59 @@ impl Game<'_> {
     /// it a handler both can call and a `gamepad::Route` (screenshot and fullscreen do this). A
     /// screen's own raw keys, text and mods' key hooks stay raw on purpose.
     fn handle_window_event_inner(&mut self, event_loop: &dyn EventLoopCtl, mut event: WindowEvent) {
+        if self.pending_save.is_some() {
+            if self.native_save_interactive()
+                && self.focused
+                && let Some(choice) = self.native_save_input(&event)
+            {
+                self.choose_native_save(choice);
+                return;
+            }
+            match event {
+                WindowEvent::CloseRequested => {
+                    if !self.settings.quit_shortcuts
+                        && horizon_client::input::is_quit_shortcut_down(
+                            self.modifiers,
+                            &self.physical_keys,
+                        )
+                    {
+                        return;
+                    }
+                    if let Err(error) = self.begin_closing_save(true) {
+                        self.error = Some(error);
+                        self.exit_on_error(event_loop);
+                    }
+                }
+                WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+                WindowEvent::Focused(focused) => {
+                    self.focused = focused;
+                    if !focused {
+                        self.modifiers = Default::default();
+                        self.keys.clear();
+                        self.physical_keys.clear();
+                        self.physical_buttons.clear();
+                        self.drag_button = None;
+                        self.left = false;
+                        self.right = false;
+                        self.debug_keys.reset();
+                        self.capture(false);
+                    }
+                }
+                WindowEvent::Resized(size) => {
+                    if let Some(r) = &mut self.renderer {
+                        r.resize(size.width, size.height);
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if let Err(error) = self.render_closing_save() {
+                        self.error = Some(error);
+                        self.exit_on_error(event_loop);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         let pressed = match &event {
             WindowEvent::KeyboardInput { event, .. } => {
                 event.state == ElementState::Pressed && !event.repeat
@@ -9222,41 +9284,6 @@ impl Game<'_> {
                     | WindowEvent::RedrawRequested
             )
         {
-            return;
-        }
-        if self.pending_save.is_some() {
-            match event {
-                WindowEvent::CloseRequested => {
-                    if !self.settings.quit_shortcuts
-                        && horizon_client::input::is_quit_shortcut_down(
-                            self.modifiers,
-                            &self.physical_keys,
-                        )
-                    {
-                        return;
-                    }
-                    self.pending_save.as_mut().unwrap().quit = true;
-                    self.client_quit.set(ClientQuit::ShuttingDown);
-                }
-                WindowEvent::Focused(focused) => {
-                    self.focused = focused;
-                    if !focused {
-                        self.capture(false);
-                    }
-                }
-                WindowEvent::Resized(size) => {
-                    if let Some(r) = &mut self.renderer {
-                        r.resize(size.width, size.height);
-                    }
-                }
-                WindowEvent::RedrawRequested => {
-                    if let Err(error) = self.render_closing_save() {
-                        self.error = Some(error);
-                        self.exit_on_error(event_loop);
-                    }
-                }
-                _ => {}
-            }
             return;
         }
         // ScreenEvent.KeyPressed.Pre: the open screen hears of the key before
@@ -11200,6 +11227,9 @@ impl<'a> Game<'a> {
             saved_for_exit: false,
             client_quit: std::cell::Cell::new(ClientQuit::Running),
             pending_save: None,
+            native_save_dialog: Default::default(),
+            native_world_save_failed: false,
+            returning_saved_singleplayer: false,
             server_tick_deadline: None,
             frame_drawn: true,
             world_icon: None,

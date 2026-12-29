@@ -147,6 +147,8 @@ upstream-parallel-mobs = ["horizon-gameplay/upstream-parallel-mobs"]
 default = ["audio", "controllers", "horizon-extras"]
 # Scoped trait-mod installation for a mod's own tests.
 testing = []
+# Desktop integration tests on isolated native profiles.
+test-native-data = []
 # Per-level-tick state digest for determinism checks (game/state_digest.rs).
 state-digest = []
 # Sound output. Without it (and `controllers`) the program links neither libasound nor libudev on

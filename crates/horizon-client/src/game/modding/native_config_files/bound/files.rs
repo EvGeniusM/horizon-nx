@@ -199,13 +199,13 @@ pub(super) fn read_exact_file(
     Ok(bytes)
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "test-native-data", not(target_os = "horizon"))))]
 thread_local! {
     pub(in super::super) static FAIL_AT: std::cell::Cell<Option<DataStage>> = const { std::cell::Cell::new(None) };
 }
 
 fn checkpoint(stage: DataStage) -> Result<(), DataStage> {
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "test-native-data", not(target_os = "horizon"))))]
     if FAIL_AT.get() == Some(stage) {
         return Err(stage);
     }
@@ -226,7 +226,7 @@ fn replace(parent: &impl Folder, name: &str, bytes: &[u8]) -> Result<(), DataSta
         }
     };
     let result = (|| {
-        #[cfg(test)]
+        #[cfg(any(test, all(feature = "test-native-data", not(target_os = "horizon"))))]
         if FAIL_AT.get() == Some(DataStage::Write) {
             let _ = file.write_all(&bytes[..bytes.len() / 2]);
             return Err(DataStage::Write);

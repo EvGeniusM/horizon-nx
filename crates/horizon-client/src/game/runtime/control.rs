@@ -22,6 +22,18 @@ const FEATURES: &[&str] = &[
     "events", "saves", "pad", "studio",
 ];
 
+/// Only the dialog's buttons and release are safe while the world is closing.
+fn native_save_pad_command(words: &[&str]) -> bool {
+    matches!(
+        words,
+        [
+            "pad",
+            "south" | "east" | "up" | "down" | "left" | "right",
+            "down" | "up" | "tap"
+        ] | ["pad", "release"]
+    )
+}
+
 /// `hello`: the protocol the socket speaks, the game's release and the command groups it serves.
 fn hello() -> Value {
     json!({
@@ -199,6 +211,25 @@ impl Game<'_> {
             culler.reset_stats();
         }
     }
+    /// Keep the virtual pad available without running commands, replays or agents during shutdown.
+    pub(super) fn poll_native_save_control(&mut self) {
+        // Preserve each edge until the pad has been sampled. A tap also
+        // needs a release frame before the next press of the same button.
+        if self.native_save_dialog.ready_for_pad()
+            && let Some(request) = self.control.as_ref().and_then(|c| c.try_recv())
+        {
+            let words: Vec<_> = request.line.split_whitespace().take(4).collect();
+            let reply = if self.settings.controller.enabled && native_save_pad_command(&words) {
+                self.native_save_dialog.wait_for_release = words.get(2) == Some(&"tap");
+                self.pad_command(&words)
+                    .unwrap_or_else(|error| json!({ "error": error.to_string() }))
+            } else {
+                json!({ "error": "a world save is in progress" })
+            };
+            let _ = request.reply.send(reply.to_string());
+        }
+    }
+
     pub(super) fn poll_control(&mut self, event_loop: &dyn EventLoopCtl) {
         let _control = frame_scope(FramePhase::Control);
         #[cfg(any(test, target_os = "horizon"))]
@@ -220,7 +251,10 @@ impl Game<'_> {
         // A result still to be answered (a rebuilt renderer carries it over) is left to the
         // next frame, which answers it whether or not it is drawn.
         let renderer = self.renderer.as_mut();
-        if renderer.as_ref().is_none_or(|r| r.screenshot_result.is_none()) {
+        if renderer
+            .as_ref()
+            .is_none_or(|r| r.screenshot_result.is_none())
+        {
             let not_drawn = renderer.as_ref().and_then(|r| r.not_drawn());
             super::pending_screenshot::expire(
                 &mut self.pending_screenshot,
@@ -1895,7 +1929,10 @@ impl Game<'_> {
         };
         let list = |passes: Vec<(String, f32)>| {
             let total: f32 = passes.iter().map(|p| p.1).sum();
-            let each: Vec<String> = passes.iter().map(|(n, ms)| format!("{n} {ms:.2}")).collect();
+            let each: Vec<String> = passes
+                .iter()
+                .map(|(n, ms)| format!("{n} {ms:.2}"))
+                .collect();
             format!("{total:.2} ms: {}", each.join(", "))
         };
         log::info!(
@@ -1955,6 +1992,31 @@ pub(super) fn title_owns_text(screen: &Screen, title_up: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_save_control_only_accepts_dialog_buttons() {
+        for line in [
+            "pad south tap",
+            "pad east down",
+            "pad down up",
+            "pad release",
+        ] {
+            assert!(native_save_pad_command(
+                &line.split_whitespace().collect::<Vec<_>>()
+            ));
+        }
+        for line in [
+            "tp 0 0 0",
+            "key enter tap",
+            "pad focus true",
+            "pad start tap",
+            "pad south tap extra",
+        ] {
+            assert!(!native_save_pad_command(
+                &line.split_whitespace().collect::<Vec<_>>()
+            ));
+        }
+    }
 
     #[test]
     fn the_title_takes_text_only_on_its_own_screens() {

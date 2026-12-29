@@ -788,3 +788,185 @@ fn map_entities_bounded() {
         assert!(live(game).is_none());
     });
 }
+
+#[test]
+fn native_save_profile_switch_waits_for_edits_and_close() {
+    use native::data::{DataHost, DataStage, SaveAction, SaveState, SaveStatus};
+
+    struct Factory;
+    struct Writer(SaveStatus);
+    impl native::Factory for Factory {
+        fn id(&self) -> &'static str {
+            "writer"
+        }
+        fn capabilities(&self) -> &'static [&'static str] {
+            &["native-data-v1"]
+        }
+        fn start(&self, _: u64) -> Box<dyn native::Owner> {
+            Box::new(Writer(SaveStatus::default()))
+        }
+    }
+    impl native::Owner for Writer {
+        fn world_saved(&mut self, session: u64, serial: u64, wait: bool) {
+            assert_eq!((session, serial, wait), (7, 45, true));
+            self.0.files = 1;
+        }
+        fn save_status(&self) -> SaveStatus {
+            self.0
+        }
+        fn save_action(&mut self, action: SaveAction) {
+            match action {
+                SaveAction::Retry => self.0.files = 0,
+                SaveAction::Close => {
+                    assert_eq!(self.0.files, 0);
+                    self.0.state = SaveState::Closing;
+                }
+                SaveAction::Discard => self.0.state = SaveState::Discarded,
+                _ => panic!("unexpected action {action:?}"),
+            }
+        }
+        fn service(&mut self, _: u64, _: &mut dyn DataHost) {
+            assert_eq!(self.0.state, SaveState::Closing);
+            self.0.state = SaveState::Closed;
+        }
+    }
+
+    let mut registry = native::Registry::default();
+    registry.register(&Factory).unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let mut clients = Clients::default();
+    assert_eq!(clients.save_status().state, SaveState::Closed);
+    clients
+        .enter(&registry, first.path().into(), 7, None)
+        .unwrap();
+    clients.world_saved(6, 44, false);
+    clients.world_saved(7, 45, true);
+    clients.leave(7);
+    clients.world_saved(7, 46, false);
+    let switch = |c: &mut Clients| c.enter(&registry, second.path().into(), 8, None);
+    assert_eq!(switch(&mut clients), Err(DataStage::Busy));
+    clients.finish_profile();
+    assert_eq!(clients.save_status().files, 1);
+    clients.save_action(SaveAction::Retry);
+    assert_eq!(switch(&mut clients), Err(DataStage::Busy));
+    assert_eq!(clients.save_status().state, SaveState::Closing);
+    let reopen = |c: &mut Clients| c.enter(&registry, first.path().into(), 9, None);
+    assert_eq!(reopen(&mut clients), Err(DataStage::Busy));
+    clients.service();
+    assert_eq!(clients.save_status().state, SaveState::Closed);
+    reopen(&mut clients).unwrap();
+    assert_eq!(clients.save_status().state, SaveState::Open);
+    clients.leave(9);
+    assert_eq!(switch(&mut clients), Err(DataStage::Busy));
+    clients.service();
+    switch(&mut clients).unwrap();
+    assert_eq!(clients.save_status().state, SaveState::Open);
+    clients.save_action(SaveAction::Discard);
+    clients.finish_profile();
+    assert!(clients.session.is_none());
+    // Both workers have released their exclusive claims.
+    for dir in [first, second] {
+        clients
+            .enter(&registry, dir.path().into(), 9, None)
+            .unwrap();
+        clients.save_action(SaveAction::Discard);
+        clients.finish_profile();
+    }
+}
+
+#[cfg(all(feature = "test-native-data", not(target_os = "horizon")))]
+#[test]
+fn native_test_client_uses_bound_worker() {
+    use native::data::{DataHost, DataOp, DataReply, DataStage, SaveAction};
+    use std::{fs, sync::Mutex};
+
+    static REPLY: Mutex<Option<DataReply>> = Mutex::new(None);
+    struct Writer(Option<DataOp>);
+    fn write() -> DataOp {
+        DataOp::Replace {
+            path: "sample.bin".into(),
+            bytes: vec![7, 9],
+        }
+    }
+    impl native::Factory for Writer {
+        fn id(&self) -> &'static str {
+            "writer"
+        }
+        fn capabilities(&self) -> &'static [&'static str] {
+            &["native-data-v1"]
+        }
+        fn start(&self, session: u64) -> Box<dyn native::Owner> {
+            Box::new(Self(Some(if session == 1 {
+                write()
+            } else {
+                DataOp::Read {
+                    path: "sample.bin".into(),
+                    limit: 2,
+                }
+            })))
+        }
+    }
+    impl native::Owner for Writer {
+        fn service(&mut self, now_ms: u64, host: &mut dyn DataHost) {
+            assert_eq!(now_ms, 42);
+            if let Some(op) = self.0.take() {
+                host.submit(op).unwrap();
+            } else if let Some((_, reply)) = host.receive() {
+                *REPLY.lock().unwrap() = Some(reply);
+            }
+        }
+        fn save_action(&mut self, action: SaveAction) {
+            assert_eq!(action, SaveAction::Retry);
+            self.0 = Some(write());
+        }
+    }
+    fn receipt(client: &mut NativeTestClient) -> DataReply {
+        // This legacy owner reports no work. The host still has a pending receipt.
+        assert!(client.service(42).active);
+        let start = Instant::now();
+        while client.service(42).active {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        REPLY.lock().unwrap().take().unwrap()
+    }
+
+    static FACTORY: Writer = Writer(None);
+    let mut registry = native::Registry::default();
+    registry.register(&FACTORY).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join(".native-profile"),
+        b"horizon-nx-native-v1\n",
+    )
+    .unwrap();
+    let start = |session| {
+        crate::game::start_native_test_client(
+            root.path(),
+            &registry,
+            session,
+            MapSource {
+                origin: Origin::Local("demo".into()),
+                dimension: "demo:one".into(),
+            },
+        )
+    };
+    let mut writer = start(1).unwrap();
+    assert!(matches!(start(2), Err(DataStage::Busy)));
+    writer.fail_next(DataStage::Replace);
+    assert_eq!(receipt(&mut writer), DataReply::Failed(DataStage::Replace));
+    assert!(
+        !root
+            .path()
+            .join("horizon-mod-data/writer/sample.bin")
+            .exists()
+    );
+    writer.act(SaveAction::Retry);
+    assert_eq!(receipt(&mut writer), DataReply::Replaced);
+    drop(writer);
+    let DataReply::Read(restored) = receipt(&mut start(2).unwrap()) else {
+        panic!("no file after restarting the client")
+    };
+    assert_eq!(restored, [7, 9]);
+}

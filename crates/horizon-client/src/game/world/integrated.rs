@@ -31,8 +31,8 @@ use horizon_protocol::{crypto::offline_uuid, text::translatable};
 use std::{
     net::TcpListener,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, Ordering},
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, Ordering},
         mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel},
     },
     thread::JoinHandle,
@@ -89,7 +89,7 @@ fn stack_for(min_stack: Option<&str>) -> usize {
 /// `LevelLoadProgressTracker.EXPECTED_PLAYER_CHUNKS`: the 7x7 chunks around the spawn.
 const PLAYER_CHUNKS: usize = 49;
 
-/// What the window tells its server thread.
+/// State shared by the window and its server thread.
 #[derive(Default)]
 struct Flags {
     #[cfg(test)]
@@ -114,6 +114,9 @@ struct Flags {
     legacy_rules: AtomicBool,
     /// `MinecraftServer.isCurrentlySaving`: the server is autosaving.
     saving: AtomicBool,
+    /// Successful saves on this connection. The low bit holds `wait`, the rest
+    /// hold the serial. Zero means the server hasn't saved yet.
+    latest_save: AtomicU64,
     /// Splitscreen players joined through memory (offline uuids): let in although the world is
     /// not open to the LAN, and the game no longer pauses while they play.
     split_players: Mutex<Vec<u128>>,
@@ -166,6 +169,29 @@ impl Drop for Finished {
 
 /// Work the window hands its server thread (`MinecraftServer.execute`).
 type Task = Box<dyn FnOnce(&mut Game<'_>) + Send>;
+
+/// The last save delivered to one client. A weak reference keeps the address
+/// unique across reconnects without keeping the old server state alive.
+#[derive(Default)]
+pub(in crate::game) struct SaveCursor {
+    connection: Weak<Flags>,
+    serial: u64,
+}
+
+impl SaveCursor {
+    pub(in crate::game) fn poll(&mut self, server: &Integrated) -> Option<(u64, bool)> {
+        if self.connection.as_ptr() != Arc::as_ptr(&server.flags) {
+            self.connection = Arc::downgrade(&server.flags);
+            self.serial = 0;
+        }
+        let (serial, wait) = server.latest_save()?;
+        if self.serial == serial {
+            return None;
+        }
+        self.serial = serial;
+        Some((serial, wait))
+    }
+}
 
 /// The window's handle on its server thread.
 pub(super) struct Integrated {
@@ -229,6 +255,11 @@ impl Integrated {
     /// `MinecraftServer.isCurrentlySaving`.
     pub fn is_saving(&self) -> bool {
         self.flags.saving.load(Ordering::Relaxed)
+    }
+    /// Saves between two polls coalesce to the latest successful one.
+    pub(in crate::game) fn latest_save(&self) -> Option<(u64, bool)> {
+        let saved = self.flags.latest_save.load(Ordering::Acquire);
+        (saved != 0).then_some((saved >> 1, saved & 1 != 0))
     }
     /// `IntegratedServer.tickServer` skips the world while the game is paused.
     pub fn set_paused(&self, paused: bool) {
@@ -403,6 +434,15 @@ impl Serving {
     /// The window reads this as `MinecraftServer.isCurrentlySaving`.
     pub(super) fn set_saving(&self, saving: bool) {
         self.flags.saving.store(saving, Ordering::Relaxed);
+    }
+
+    pub(super) fn notify_saved(&self, wait: bool) {
+        // Only the server thread writes. Increment the serial, skipping zero on wrap.
+        let previous = self.flags.latest_save.load(Ordering::Relaxed);
+        let next = (previous & !1).wrapping_add(2).max(2);
+        self.flags
+            .latest_save
+            .store(next | u64::from(wait), Ordering::Release);
     }
 }
 enum Publish {
@@ -1190,7 +1230,11 @@ impl Game<'_> {
             // the level in place after a failed switch, would report success for the wrong level.
             let owner = self.serving.as_ref().map(|s| s.owner);
             let owner_dim = self.lan.as_ref().and_then(|h| {
-                h.hub.guests.iter().find(|g| Some(g.uuid) == owner).map(|g| g.dimension.clone())
+                h.hub
+                    .guests
+                    .iter()
+                    .find(|g| Some(g.uuid) == owner)
+                    .map(|g| g.dimension.clone())
             });
             let Some(owner_dim) = owner_dim else {
                 return vec!["digest-sync: the owner is not in the world yet".to_owned()];
@@ -1699,7 +1743,10 @@ pub(super) mod tests {
             "smaller asks keep guest headroom"
         );
         assert_eq!(super::stack_for(Some("268435456")), 256 * 1024 * 1024);
-        assert_eq!(super::stack_for(Some("16777216")), minimum.max(16 * 1024 * 1024));
+        assert_eq!(
+            super::stack_for(Some("16777216")),
+            minimum.max(16 * 1024 * 1024)
+        );
         assert_eq!(
             super::stack_for(Some("lots")),
             minimum,
@@ -1893,6 +1940,46 @@ pub(super) mod tests {
             assert!(game.session_lock.is_none());
             std::fs::remove_dir_all(&root).ok();
         });
+    }
+
+    #[test]
+    fn native_save_cursor_coalesces_and_resets_on_reconnect() {
+        let connection = || {
+            let (tasks, receive) = channel();
+            let window = Integrated {
+                flags: Arc::new(Flags::default()),
+                thread: None,
+                emergency_save: None,
+                tasks,
+                world_name: String::new(),
+                save_folder: String::new(),
+                rule_registry: Arc::new(horizon_client::gamerules::RuleRegistry::vanilla()),
+            };
+            let server = Serving {
+                flags: window.flags.clone(),
+                tasks: receive,
+                owner: 0,
+                pending: None,
+                frame_server: Default::default(),
+                load: LoadPhase::default(),
+            };
+            (window, server)
+        };
+        let mut cursor = SaveCursor::default();
+        {
+            let (window, server) = connection();
+            assert_eq!(cursor.poll(&window), None);
+            server.notify_saved(true);
+            assert_eq!(window.latest_save(), Some((1, true)));
+            server.notify_saved(false);
+            assert_eq!(cursor.poll(&window), Some((2, false)));
+            assert_eq!(cursor.poll(&window), None);
+        }
+        let (window, server) = connection();
+        server.notify_saved(false);
+        server.notify_saved(true);
+        assert_eq!(cursor.poll(&window), Some((2, true)));
+        assert_eq!(cursor.poll(&window), None);
     }
 
     #[test]

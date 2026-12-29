@@ -147,6 +147,9 @@ impl Game<'_> {
         self.save_game_metadata()?;
         let _ = self.finish_player_autosaves(wait);
         self.native_world_saved(wait);
+        if let Some(serving) = &self.serving {
+            serving.notify_saved(wait);
+        }
         if dedicated {
             dedicated::events::record_server("saved", serde_json::json!({}));
         }

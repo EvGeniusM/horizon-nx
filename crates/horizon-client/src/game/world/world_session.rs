@@ -262,9 +262,34 @@ impl Game<'_> {
     }
 
     pub(super) fn save_for_exit(&mut self) -> Result<()> {
+        use horizon_hooks::native::data::{SaveAction, SaveState};
+        self.poll_native_server_save();
+        self.native_map.save_action(SaveAction::Freeze);
+        self.save_world_for_exit()?;
+        self.native_map.service_saves();
+        let mut status = self.native_map.save_status();
+        if !status.pending() && status.state == SaveState::Open {
+            self.native_map.save_action(SaveAction::Close);
+            status = self.native_map.save_status();
+        }
+        if status.pending() || !matches!(status.state, SaveState::Closed | SaveState::Discarded) {
+            return Err(format!(
+                "native save incomplete (files={}, snapshots={}, active={}, stage={:?})",
+                status.files, status.snapshots, status.active, status.error
+            )
+            .into());
+        }
+        self.native_map.finish_profile();
+        Ok(())
+    }
+
+    fn save_world_for_exit(&mut self) -> Result<()> {
         // Native application termination can bypass CloseRequested. Finish any
         // save screen synchronously here, before the process can go away.
         while self.pending_save.is_some() {
+            if self.native_shutdown_pending() {
+                return Err("native save still pending during non-interactive shutdown".into());
+            }
             self.poll_closing_save()?;
             if self.pending_save.is_some() {
                 std::thread::sleep(Duration::from_millis(1));

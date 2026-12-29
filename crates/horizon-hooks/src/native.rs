@@ -42,6 +42,13 @@ pub trait Owner: Send {
     fn attach(&mut self, _session: Session, _source: map::MapSource) {}
     fn detach(&mut self, _session: Session) {}
     fn service(&mut self, _now_ms: u64, _host: &mut dyn data::DataHost) {}
+    /// The server accepted a world save. Its final result is independent of
+    /// the owner's acknowledgement of this session's checkpoint.
+    fn world_saved(&mut self, _session: Session, _serial: u64, _wait: bool) {}
+    fn save_status(&self) -> data::SaveStatus {
+        data::SaveStatus::passive()
+    }
+    fn save_action(&mut self, _action: data::SaveAction) {}
     fn map(&mut self) -> Option<&mut dyn map::MapClient> {
         None
     }
@@ -303,6 +310,29 @@ impl ClientSet {
         }
     }
 
+    pub fn world_saved(&mut self, session: Session, serial: u64, wait: bool) {
+        for (_, owner) in &mut self.0 {
+            owner.world_saved(session, serial, wait);
+        }
+    }
+
+    pub fn save_action(&mut self, action: data::SaveAction) {
+        for (_, owner) in &mut self.0 {
+            owner.save_action(action);
+        }
+    }
+
+    pub fn save_status(&self) -> data::SaveStatus {
+        self.0
+            .iter()
+            .map(|(_, owner)| owner.save_status())
+            .reduce(|mut status, other| {
+                status.merge(other);
+                status
+            })
+            .unwrap_or_else(data::SaveStatus::passive)
+    }
+
     pub fn supports(&self, action: map::MapAction) -> bool {
         self.0
             .iter()
@@ -346,6 +376,117 @@ mod tests {
         fn shutdown(&mut self) {
             STOPS.fetch_add(1, Relaxed);
         }
+    }
+
+    #[test]
+    fn native_save_tracks_all_owners_until_shutdown() {
+        use data::{DataStage, SaveAction, SaveState, SaveStatus};
+
+        struct Writer(&'static str, SaveStatus);
+        impl Factory for Writer {
+            fn id(&self) -> &'static str {
+                self.0
+            }
+            fn capabilities(&self) -> &'static [&'static str] {
+                &[DATA]
+            }
+            fn start(&self, _: Session) -> Box<dyn Owner> {
+                Box::new(Self(self.0, self.1))
+            }
+        }
+        impl Owner for Writer {
+            fn world_saved(&mut self, session: Session, serial: u64, wait: bool) {
+                assert_eq!((session, serial, wait), (7, 42, true));
+                self.1.confirmed = serial - self.1.files as u64;
+                self.1.snapshots += 1;
+            }
+            fn save_status(&self) -> SaveStatus {
+                self.1
+            }
+            fn save_action(&mut self, action: SaveAction) {
+                self.1 = SaveStatus {
+                    state: match (action, self.0) {
+                        (SaveAction::Close, "slow") => SaveState::Closing,
+                        (SaveAction::Close, _) => SaveState::Closed,
+                        (SaveAction::Discard, "slow") => SaveState::Discarded,
+                        _ => self.1.state,
+                    },
+                    ..Default::default()
+                };
+            }
+        }
+
+        let mut registry = Registry::default();
+        let empty = registry.start_client(&[], 7).unwrap().save_status();
+        assert_eq!(empty.state, SaveState::Closed);
+        assert_eq!(Service(false).save_status(), empty);
+        static FAST: Writer = Writer(
+            "fast",
+            SaveStatus {
+                confirmed: 0,
+                files: 1,
+                snapshots: 0,
+                active: true,
+                processing: false,
+                stalled_ms: 20,
+                error: None,
+                retryable: false,
+                state: SaveState::Open,
+            },
+        );
+        static SLOW: Writer = Writer(
+            "slow",
+            SaveStatus {
+                confirmed: 0,
+                files: 2,
+                snapshots: 0,
+                active: false,
+                processing: true,
+                stalled_ms: 5000,
+                error: Some(DataStage::Write),
+                retryable: true,
+                state: SaveState::Open,
+            },
+        );
+        registry.register(&FAST).unwrap();
+        registry.register(&SLOW).unwrap();
+        let mut client = registry
+            .client_plan(&["fast", "slow"])
+            .unwrap()
+            .start_profile(7);
+        client.world_saved(7, 42, true);
+        assert_eq!(
+            client.save_status(),
+            SaveStatus {
+                confirmed: 40,
+                files: 3,
+                snapshots: 2,
+                active: true,
+                processing: true,
+                stalled_ms: 5000,
+                error: Some(DataStage::Write),
+                retryable: true,
+                state: SaveState::Open,
+            }
+        );
+        let writer = client.save_status();
+        let passive = Service(false).save_status();
+        for (mut status, other) in [(writer, passive), (passive, writer)] {
+            status.merge(other);
+            assert_eq!(status, writer);
+        }
+        let mut unconfirmed = writer;
+        unconfirmed.merge(SaveStatus::default());
+        assert_eq!(unconfirmed.confirmed, 0);
+
+        client.save_action(SaveAction::Close);
+        let closing = client.save_status();
+        assert_eq!(closing.state, SaveState::Closing);
+        assert_eq!(closing.files, 0);
+        assert!(closing.pending());
+        client.save_action(SaveAction::Discard);
+        assert_eq!(client.save_status().state, SaveState::Discarded);
+        assert!(!client.save_status().pending());
     }
 
     #[test]

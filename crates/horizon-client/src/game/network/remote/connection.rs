@@ -760,7 +760,7 @@ impl Game<'_> {
     /// Disconnect and return to the multiplayer screen (DisconnectedScreen), whose Back
     /// leads to the title after a single player world.
     pub(super) fn leave_server_body(&mut self, reason: Option<Text>) -> Result<()> {
-        self.native_map.reset();
+        self.poll_native_server_save();
         // A replay ends with the session it plays on: one that owns its session, left without
         // a reason, closes as Escape closes it, which leaves that session; otherwise the replay
         // ends alone and the leave goes on (a reason to the disconnect screen).
@@ -786,6 +786,7 @@ impl Game<'_> {
         if reason.is_none() && self.integrated.as_ref().is_some_and(|s| !s.stopped()) {
             return self.begin_closing_save(false);
         }
+        self.native_map.reset();
         self.client_logging_out();
         self.finish_perf();
         if reason.is_none() {
@@ -847,10 +848,19 @@ impl Game<'_> {
         // held, and its Save and Quit saved the window's copy into the game's folder.
         let (single_player, reason) = match self.integrated.take() {
             Some(server) => match server.stop() {
-                Ok(()) => (true, reason),
-                Err(error) => (true, Some(Text::literal(error.to_string()))),
+                Ok(()) => {
+                    self.native_world_save_failed = false;
+                    (true, reason)
+                }
+                Err(error) => {
+                    self.native_world_save_failed = true;
+                    (true, Some(Text::literal(error.to_string())))
+                }
             },
-            None => (false, reason),
+            None => (
+                std::mem::take(&mut self.returning_saved_singleplayer),
+                reason,
+            ),
         };
         // A splitscreen player leaving says nothing of where P1 plays.
         if !self.options.split_guest {

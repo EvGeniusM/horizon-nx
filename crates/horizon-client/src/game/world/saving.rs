@@ -1,7 +1,8 @@
 //! The save screen freezes simulation, but keeps pumping window events while
 //! snapshots are prepared in small batches and the region workers drain.
-use super::{ClientQuit, Game, loading_frame};
+use super::{ClientQuit, Game, loading_frame, native_save::Choice};
 use horizon_client::{Result, hud::HudBatch};
+use horizon_hooks::native::data::{SaveAction, SaveState, SaveStatus};
 use std::{
     collections::{HashSet, VecDeque},
     time::{Duration, Instant},
@@ -13,6 +14,23 @@ pub(super) struct ClosingSave {
     reply: Option<std::sync::mpsc::Sender<String>>,
     started: Instant,
     stage: Stage,
+    native: NativeDrain,
+}
+
+/// A finished world never goes back through its server or snapshot stages
+/// while the user is deciding what to do with outstanding native writes.
+#[derive(Default)]
+struct NativeDrain {
+    world_saved: bool,
+    choice: Option<Choice>,
+    confirmation: Option<(usize, usize)>,
+    close_sent: bool,
+}
+impl NativeDrain {
+    fn interactive(&self, status: SaveStatus) -> bool {
+        !self.close_sent
+            && (self.confirmation.is_some() || status.error.is_some() || status.stalled_ms >= 5000)
+    }
 }
 enum Stage {
     Generation,
@@ -47,6 +65,9 @@ impl Game<'_> {
             save.quit |= quit;
             return Ok(());
         }
+        self.poll_native_server_save();
+        self.native_save_dialog = Default::default();
+        self.native_map.save_action(SaveAction::Freeze);
         if self.title.is_some() || self.saved_for_exit {
             // A quit from the title still needs the event loop to finish.
             self.pending_save = Some(ClosingSave {
@@ -54,6 +75,7 @@ impl Game<'_> {
                 close: true,
                 reply: None,
                 started: Instant::now(),
+                native: NativeDrain::default(),
                 stage: Stage::Quit,
             });
             return Ok(());
@@ -73,22 +95,23 @@ impl Game<'_> {
                 close: true,
                 reply: None,
                 started: Instant::now(),
+                native: NativeDrain::default(),
                 stage: Stage::Server,
             });
         } else if self.remote.is_some() {
+            // Disconnect before waiting for native writes. The player no
+            // longer controls their character while the save dialog is open.
+            self.leave_server(None)?;
             if !quit {
-                return self.leave_server(None);
+                self.native_map.save_action(SaveAction::Resume);
+                return Ok(());
             }
-            self.client_logging_out();
-            if let Some(mut remote) = self.remote.take() {
-                remote.session.disconnect();
-            }
-            self.saved_for_exit = true;
             self.pending_save = Some(ClosingSave {
                 quit,
                 close: true,
                 reply: None,
                 started: Instant::now(),
+                native: NativeDrain::default(),
                 stage: Stage::Quit,
             });
         } else if !self.owns_open_world() {
@@ -98,6 +121,7 @@ impl Game<'_> {
                 close: true,
                 reply: None,
                 started: Instant::now(),
+                native: NativeDrain::default(),
                 stage: Stage::Quit,
             });
         } else {
@@ -110,6 +134,7 @@ impl Game<'_> {
                 close: true,
                 reply: None,
                 started: Instant::now(),
+                native: NativeDrain::default(),
                 stage: Stage::Generation,
             });
         }
@@ -141,6 +166,7 @@ impl Game<'_> {
             close: false,
             reply: Some(reply),
             started: Instant::now(),
+            native: NativeDrain::default(),
             stage: Stage::Generation,
         });
         Ok(())
@@ -152,6 +178,7 @@ impl Game<'_> {
         let Some(mut save) = self.pending_save.take() else {
             return Ok(false);
         };
+        self.native_map.service_saves();
         let result = (|| -> Result<bool> {
             match &mut save.stage {
                 Stage::Quit => Ok(true),
@@ -165,8 +192,13 @@ impl Game<'_> {
                     }
                     // Drop/join only after completion; leave_server's teardown
                     // can then run without blocking on the server's writes.
+                    self.poll_native_server_save();
                     if save.quit {
-                        self.integrated.take().unwrap().stop()?;
+                        let outcome = self.integrated.take().unwrap().stop();
+                        self.native_world_save_failed = outcome.is_err();
+                        outcome?;
+                        save.native.world_saved = true;
+                        self.returning_saved_singleplayer = true;
                     } else {
                         self.leave_server(None)?;
                     }
@@ -249,6 +281,9 @@ impl Game<'_> {
         })();
         match result {
             Ok(true) => {
+                if !save.close {
+                    self.native_map.checkpoint(true);
+                }
                 if let Some(reply) = save.reply.take() {
                     let _ = reply.send(serde_json::json!({ "ok": true }).to_string());
                 }
@@ -258,13 +293,20 @@ impl Game<'_> {
                     self.begin_closing_save(true)?;
                     return Ok(false);
                 }
+                if matches!(save.stage, Stage::Writes) && save.close {
+                    save.native.world_saved = true;
+                    self.native_world_save_failed = false;
+                }
                 if save.quit {
-                    self.saved_for_exit = true;
-                    Ok(true)
+                    save.stage = Stage::Quit;
+                    self.drain_native_save(save)
                 } else {
-                    if save.close && self.title.is_none() {
-                        self.finish_perf();
-                        self.finish_close_world()?;
+                    if save.close {
+                        if self.title.is_none() {
+                            self.finish_perf();
+                            self.finish_close_world()?;
+                        }
+                        self.native_map.save_action(SaveAction::Resume);
                     }
                     self.clock.reset();
                     self.previous = Instant::now();
@@ -286,11 +328,143 @@ impl Game<'_> {
         }
     }
 
+    pub(super) fn recover_server_shutdown(
+        &mut self,
+        error: Box<dyn std::error::Error>,
+    ) -> Result<()> {
+        // The stopped server has been joined. Report its failure without
+        // terminating the client and losing the remaining profile writes.
+        if !self.native_world_save_failed
+            || self.integrated.is_some()
+            || !self
+                .pending_save
+                .as_ref()
+                .is_some_and(|s| s.quit && matches!(s.stage, Stage::Server))
+        {
+            return Err(error);
+        }
+        self.pending_save = None;
+        self.returning_saved_singleplayer = true;
+        self.client_quit.set(ClientQuit::Running);
+        self.native_map.save_action(SaveAction::Resume);
+        self.saved_for_exit = false;
+        self.leave_server(Some(horizon_client::text::Text::literal(error.to_string())))
+    }
+
+    pub(super) fn native_shutdown_pending(&self) -> bool {
+        self.pending_save.as_ref().is_some_and(|save| {
+            if !save.quit || !matches!(save.stage, Stage::Quit) {
+                return false;
+            }
+            let status = self.native_map.save_status();
+            status.pending()
+                || (save.native.close_sent
+                    && !matches!(status.state, SaveState::Closed | SaveState::Discarded))
+        })
+    }
+
+    pub(super) fn native_save_interactive(&self) -> bool {
+        self.pending_save.as_ref().is_some_and(|save| {
+            save.quit
+                && matches!(save.stage, Stage::Quit)
+                && save.native.interactive(self.native_map.save_status())
+        })
+    }
+
+    pub(super) fn choose_native_save(&mut self, choice: Choice) {
+        if self.native_save_interactive()
+            && let Some(save) = &mut self.pending_save
+            && save.native.choice.is_none()
+        {
+            save.native.choice = Some(choice);
+        }
+    }
+
+    fn drain_native_save(&mut self, mut save: ClosingSave) -> Result<bool> {
+        let mut status = self.native_map.save_status();
+        let counts = (status.files, status.snapshots);
+        let mut choice = save.native.choice.take();
+        if let Some(previous) = save.native.confirmation {
+            if counts == (0, 0) {
+                self.native_map.save_action(SaveAction::Resume);
+                save.native.confirmation = None;
+                self.native_save_dialog = Default::default();
+                choice = None;
+            } else if previous != counts {
+                save.native.confirmation = Some(counts);
+                self.native_save_dialog = Default::default();
+                choice = choice.filter(|choice| matches!(choice, Choice::Cancel));
+            }
+        }
+        let confirm = save.native.confirmation.is_some();
+        let allow_discard = !self.native_world_save_failed && !status.active && counts != (0, 0);
+        match choice {
+            Some(Choice::Retry) if !confirm && status.retryable && !status.active => {
+                self.native_map.save_action(SaveAction::Retry);
+            }
+            Some(Choice::Menu) if !confirm && !save.native.close_sent => {
+                self.native_map.save_action(SaveAction::Resume);
+                if self.title.is_none() {
+                    if self.remote.is_none() {
+                        self.finish_perf();
+                    }
+                    self.finish_close_world()?;
+                }
+                self.saved_for_exit = false;
+                self.returning_saved_singleplayer = false;
+                self.client_quit.set(ClientQuit::Running);
+                self.clock.reset();
+                self.previous = Instant::now();
+                return Ok(false);
+            }
+            Some(Choice::Discard) if !confirm && allow_discard => {
+                self.native_map.save_action(SaveAction::Hold);
+                save.native.confirmation = Some(counts);
+                self.native_save_dialog = Default::default();
+            }
+            Some(Choice::Confirm) if confirm && allow_discard => {
+                self.native_map.save_action(SaveAction::Discard);
+            }
+            Some(Choice::Cancel) if confirm => {
+                self.native_map.save_action(SaveAction::Resume);
+                save.native.confirmation = None;
+                self.native_save_dialog = Default::default();
+            }
+            _ => {}
+        }
+        status = self.native_map.save_status();
+        if !status.pending() && status.state == SaveState::Open && !save.native.close_sent {
+            self.native_map.save_action(SaveAction::Close);
+            save.native.close_sent = true;
+            status = self.native_map.save_status();
+        }
+        if !status.pending() && matches!(status.state, SaveState::Closed | SaveState::Discarded) {
+            self.native_map.finish_profile();
+            if let Some(mut remote) = self.remote.take() {
+                remote.session.disconnect();
+            }
+            self.saved_for_exit = true;
+            return Ok(true);
+        }
+        self.pending_save = Some(save);
+        Ok(false)
+    }
+
     pub(super) fn render_closing_save(&mut self) -> Result<()> {
-        if matches!(
-            self.pending_save.as_ref().map(|save| &save.stage),
-            Some(Stage::Quit)
-        ) {
+        if let Some(save) = self.pending_save.as_ref()
+            && matches!(save.stage, Stage::Quit)
+        {
+            let status = self.native_map.save_status();
+            if status.pending() || save.native.confirmation.is_some() {
+                return self.render_native_save(
+                    status,
+                    save.native.world_saved,
+                    save.native.confirmation.is_some(),
+                    !self.native_world_save_failed
+                        && !status.active
+                        && (status.files != 0 || status.snapshots != 0),
+                );
+            }
             return Ok(());
         }
         // disconnectWithSavingScreen: a GenericMessageScreen, its title and

@@ -52,6 +52,90 @@ pub enum DataStage {
     Replace,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SaveState {
+    #[default]
+    Open,
+    Closing,
+    Closed,
+    Discarded,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SaveAction {
+    /// Stop accepting new edits while draining accepted work.
+    Freeze,
+    Retry,
+    /// Resume issuing requests after a hold.
+    Resume,
+    /// Stop issuing requests but continue collecting receipts.
+    Hold,
+    Close,
+    /// Release remaining edits after explicit confirmation.
+    Discard,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SaveStatus {
+    /// Last world save serial whose edits have reached storage.
+    pub confirmed: u64,
+    pub files: usize,
+    pub snapshots: usize,
+    pub active: bool,
+    /// Local work such as encoding can be pending without an outstanding request.
+    pub processing: bool,
+    pub stalled_ms: u64,
+    pub error: Option<DataStage>,
+    pub retryable: bool,
+    pub state: SaveState,
+}
+
+impl SaveStatus {
+    pub(super) fn passive() -> Self {
+        Self {
+            state: SaveState::Closed,
+            ..Default::default()
+        }
+    }
+
+    pub fn pending(&self) -> bool {
+        self.active
+            || self.processing
+            || self.files > 0
+            || self.snapshots > 0
+            || self.state == SaveState::Closing
+    }
+
+    /// Keep the first failure and the longest stall across owners.
+    /// A zero file count alone cannot establish that shutdown is complete.
+    pub fn merge(&mut self, other: Self) {
+        use SaveState::*;
+        // Owners without storage do not participate in checkpoint acknowledgements.
+        // An open writer with no acknowledgement yet still contributes zero.
+        if other == Self::passive() {
+            return;
+        }
+        if *self == Self::passive() {
+            *self = other;
+            return;
+        }
+        self.confirmed = self.confirmed.min(other.confirmed);
+        self.files = self.files.saturating_add(other.files);
+        self.snapshots = self.snapshots.saturating_add(other.snapshots);
+        self.active |= other.active;
+        self.processing |= other.processing;
+        self.stalled_ms = self.stalled_ms.max(other.stalled_ms);
+        self.error = self.error.or(other.error);
+        self.retryable |= other.retryable;
+        self.state = match (self.state, other.state) {
+            (Closing, _) | (_, Closing) => Closing,
+            (Open, _) | (_, Open) => Open,
+            (Discarded, _) | (_, Discarded) => Discarded,
+            (Closed, Closed) => Closed,
+        };
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RequestId(pub u64);
 
