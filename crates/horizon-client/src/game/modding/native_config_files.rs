@@ -1,11 +1,11 @@
 //! One checked implementation for config, game bulk data and world bulk data.
 use super::Game;
+#[path = "native_config_files/bound.rs"]
+pub(super) mod bound;
 // The Switch has no cap-std (its rustix lacks the descriptor-relative calls).
-#[cfg(any(test, all(target_os = "horizon", feature = "switch-mods")))]
+#[cfg(any(test, target_os = "horizon"))]
 #[path = "native_config_files/switch_bulk.rs"]
 mod switch_bulk;
-#[cfg(all(target_os = "horizon", feature = "switch-mods"))]
-use switch_bulk::{list, read, stat, write};
 #[cfg(not(target_os = "horizon"))]
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 #[cfg(not(target_os = "horizon"))]
@@ -21,6 +21,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
+#[cfg(all(target_os = "horizon", feature = "switch-mods"))]
+use switch_bulk::{list, read, stat, write};
 
 struct GameConfigFiles {
     bulk: bool,
@@ -94,24 +96,44 @@ fn resolve(
     if !root.bulk && !path.owned_by(mod_id) {
         return Err(ConfigFileError::NotOwned);
     }
-    let mut directory =
-        Dir::open_ambient_dir(&root.path, cap_std::ambient_authority()).map_err(io)?;
-    let mut components = root
-        .bulk
+    let directory = Dir::open_ambient_dir(&root.path, cap_std::ambient_authority()).map_err(io)?;
+    resolve_in(directory, root.bulk, mod_id, path, create, false).map(|(dir, name, _)| (dir, name))
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn resolve_in(
+    mut directory: Dir,
+    bulk: bool,
+    mod_id: &str,
+    path: &ConfigPath,
+    create: bool,
+    exact: bool,
+) -> Result<(Dir, String, bound::Listing), ConfigFileError> {
+    let mut components = bulk
         .then_some("horizon-mod-data")
         .into_iter()
-        .chain(root.bulk.then_some(mod_id))
+        .chain(bulk.then_some(mod_id))
         .chain(path.as_str().split('/').filter(|part| !part.is_empty()))
         .peekable();
     while let Some(part) = components.next() {
-        match directory.symlink_metadata(part) {
-            Ok(meta) if meta.file_type().is_symlink() => return Err(ConfigFileError::Symlink),
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(io(e)),
+        let last = components.peek().is_none();
+        let mut listed = bound::Listing::default();
+        if exact {
+            let entries = directory.entries().map_err(bound::scan_error)?;
+            listed = bound::check_spelling(part, entries.map(|e| e.map(|e| e.file_name())))?;
+            if !listed.current && !create && !last {
+                return Err(ConfigFileError::NotFound);
+            }
+        } else {
+            match directory.symlink_metadata(part) {
+                Ok(meta) if meta.file_type().is_symlink() => return Err(ConfigFileError::Symlink),
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(io(e)),
+            }
         }
-        if components.peek().is_none() {
-            return Ok((directory, part.to_owned()));
+        if last {
+            return Ok((directory, part.to_owned(), listed));
         }
         if create {
             match directory.create_dir(part) {
@@ -120,7 +142,13 @@ fn resolve(
                 Err(e) => return Err(io(e)),
             }
         }
-        directory = directory.open_dir_nofollow(part).map_err(io)?;
+        directory = directory.open_dir_nofollow(part).map_err(|error| {
+            if exact {
+                bound::scan_error(error)
+            } else {
+                io(error)
+            }
+        })?;
     }
     Err(ConfigFileError::NotOwned)
 }
@@ -396,7 +424,7 @@ mod tests {
         ConfigPath::new(path).unwrap()
     }
 
-    fn as_mod<R>(id: &'static str, f: impl FnOnce() -> R) -> R {
+    pub(super) fn as_mod<R>(id: &'static str, f: impl FnOnce() -> R) -> R {
         mod_platform::__private::initialize().unwrap();
         let _call = enter_native_mod(ModCall {
             id,

@@ -56,6 +56,45 @@ class NativeSelection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "hash"):
             selected.verify(self.root)
 
+    def test_host_capabilities(self):
+        for requires in ([], ["map-host-v1"], ["map-host-v2"], ["native-data-v1"],
+                         ["native-data-v1", "map-host-v2"],
+                         ["map-host-v2", "native-data-v1"]):
+            with self.subTest(requires=requires):
+                rev = self.commit(requires=requires)
+                selected = nx_native.resolve("a" * 40, self.port, rev)
+                self.assertEqual(selected.description["requires"], requires)
+        for requires in (["unknown"], ["map-host-v1", "map-host-v2"],
+                         ["native-data-v1", "map-host-v1"], ["map-host-v1", "native-data-v1"],
+                         ["native-data-v1", "map-host-v2", "map-host-v1"],
+                         ["map-host-v1", "map-host-v1"], ["native-data-v1", "native-data-v1"],
+                         "map-host-v1", [["map-host-v1"]]):
+            with self.subTest(requires=requires):
+                rev = self.commit(requires=requires)
+                with self.assertRaisesRegex(ValueError, "requires"):
+                    nx_native.resolve("a" * 40, self.port, rev)
+
+    def test_snapshot_host_capabilities(self):
+        hooks = self.root / "crates/horizon-hooks/Cargo.toml"
+        hooks.parent.mkdir(parents=True)
+        hooks.write_text('[package]\nname="horizon-hooks"\n')
+        for requires in ([], ["map-host-v1"]):
+            self.assertEqual(nx_native.host_version(self.root, requires), 1)
+        for requires in (["map-host-v2"], ["native-data-v1"], ["map-host-v1", "native-data-v1"]):
+            with self.subTest(requires=requires), self.assertRaisesRegex(ValueError, "requires"):
+                nx_native.host_version(self.root, requires)
+        hooks.write_text("[package.metadata.horizon]\nnative-host=2\n")
+        self.assertEqual(nx_native.host_version(self.root, ["map-host-v2", "native-data-v1"]), 2)
+        hooks.write_text("[package.metadata.horizon]\nnative-host=3\n")
+        with self.assertRaisesRegex(ValueError, "native-host"):
+            nx_native.host_version(self.root, [])
+
+    def test_empty_selection_needs_no_host_build(self):
+        probe = self.root / "probe"
+        nx_native.check_registration(probe, self.root / "missing", nx_native.Selection(None),
+                                     self.root / "target")
+        self.assertFalse(probe.exists())
+
     def test_native_rejects_bad_inputs_before_build(self):
         factory_calls = 0
         for key, value in dict(schema=2, target="desktop", base="0.1.0", requires=["unknown"],

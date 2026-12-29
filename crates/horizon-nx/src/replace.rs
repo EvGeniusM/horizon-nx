@@ -141,6 +141,47 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    #[ignore = "daily"]
+    fn interrupted_replace_leaves_the_last_complete_file() {
+        const CHILD: &str = "HORIZON_RENAME_GAP";
+        const STOPPED: i32 = 72;
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = Path::new(&dir);
+            let current = c(&dir.join("sample.bin"));
+            let pending = c(&dir.join("pending"));
+            let aside = c(&dir.join("sample.bin.bh-replaced"));
+            let result = rename_replacing(&pending, &current, |from, to| {
+                refusing(from, to)?;
+                if from == current.as_c_str() && to == aside.as_c_str() {
+                    std::process::exit(STOPPED);
+                }
+                Ok(())
+            });
+            panic!("did not interrupt replacement: {result:?}");
+        }
+
+        let dir = scratch("gap");
+        fs::write(dir.join("sample.bin"), b"last complete").unwrap();
+        fs::write(dir.join("pending"), b"next").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--include-ignored",
+                "--exact",
+                "replace::tests::interrupted_replace_leaves_the_last_complete_file",
+            ])
+            .env(CHILD, &dir)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(STOPPED));
+        assert_eq!(names(&dir), ["pending", "sample.bin.bh-replaced"]);
+        assert_eq!(
+            fs::read(dir.join("sample.bin.bh-replaced")).unwrap(),
+            b"last complete"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A rename that can't replace leaves both files as they were: a folder in the way, a
     /// missing source, the same file twice.
     #[test]

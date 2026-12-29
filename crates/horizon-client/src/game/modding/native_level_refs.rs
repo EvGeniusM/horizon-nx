@@ -213,7 +213,7 @@ impl Game<'_> {
 
     /// `LevelReader.getBiome`: the noise cell selected by this level's BiomeManager zoom.
     /// Unlike a generating server query, an absent selected column returns None.
-    fn native_read_biome(&self, level: LevelRef, pos: [i32; 3]) -> Option<String> {
+    pub(super) fn native_read_biome(&self, level: LevelRef, pos: [i32; 3]) -> Option<&str> {
         let world = self.native_level_read_world(level)?;
         let streaming = if level.dimension() == self.native_level_key() {
             &self.streaming
@@ -228,7 +228,7 @@ impl Game<'_> {
         let max_qy = (world.shape.max_y() - 1) >> 2;
         let y = qy.clamp(min_qy, max_qy) << 2;
         let biome = chunk.biome(qx << 2, y, qz << 2);
-        Some(world_biomes!(self).get(biome).name.clone())
+        Some(&world_biomes!(self).get(biome).name)
     }
 
     /// The authoritative server's `LevelReader.getBiome`, including parked levels.
@@ -236,7 +236,7 @@ impl Game<'_> {
         if !self.is_logical_server() {
             return None;
         }
-        self.native_read_biome(level, pos)
+        self.native_read_biome(level, pos).map(str::to_owned)
     }
 
     /// The client's current copy of `LevelReader.getBiome`, never an authoritative server read.
@@ -244,7 +244,7 @@ impl Game<'_> {
         if self.is_logical_server() {
             return None;
         }
-        self.native_read_biome(level, pos)
+        self.native_read_biome(level, pos).map(str::to_owned)
     }
 
     /// A biome's natural spawners by category from the world's biome table.

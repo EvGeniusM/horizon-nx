@@ -3,6 +3,19 @@
 use super::Session;
 use std::sync::Arc;
 
+/// A live connection identity. Display labels and invitation tokens are not origins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Local(String),
+    Server(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MapSource {
+    pub origin: Origin,
+    pub dimension: String,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Tick {
     /// Monotonic within a client map session.
@@ -66,6 +79,20 @@ pub trait MapRead {
         positions: &[[i32; 3]],
         out: &mut [Option<u32>],
     ) -> ReadResult;
+
+    /// Stable biome names for positions in this chunk. A missing neighbor can
+    /// invalidate the batch. Older hosts have no such projection.
+    fn biomes(
+        &mut self,
+        stamp: Stamp,
+        _positions: &[[i32; 3]],
+        _out: &mut [Option<String>],
+    ) -> ReadResult {
+        ReadResult {
+            stamp,
+            ..ReadResult::default()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

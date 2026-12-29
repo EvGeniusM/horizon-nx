@@ -225,6 +225,8 @@ def native_package(repo, build, cache, deko, image, revision, compile_nro, port,
         else:
             selection = nx_native.Selection(None)
         marker = nx_native.generate(entry, tree, selection, features)
+        nx_native.check_registration(scratch / "probe", tree, selection, cache / "native-registration")
+        selection.verify(adapter)
         inputs = sources(tree, build, deko)
         if errors := missing(inputs):
             raise ValueError("Missing build inputs: " + ", ".join(errors))

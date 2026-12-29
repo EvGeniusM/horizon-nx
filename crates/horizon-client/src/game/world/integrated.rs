@@ -1790,6 +1790,8 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn client_session_identifies_only_its_own_integrated_server() {
+        use horizon_hooks::native::map::{MapSource, Origin};
+
         super::super::native_entity_refs::tests::with_client_game(|game| {
             let _pipe = super::super::native_client_session::tests::logged_client(game);
             let (tasks, _waiting_server) = channel();
@@ -1807,6 +1809,14 @@ pub(super) mod tests {
             assert_eq!(local.name.as_deref(), Some("First world"));
             assert_eq!(local.address, None);
             assert_eq!(local.save_folder.as_deref(), Some("first_world"));
+            let source = game.native_map_source();
+            assert_eq!(
+                source,
+                Some(MapSource {
+                    origin: Origin::Local("first_world".into()),
+                    dimension: "minecraft:overworld".into(),
+                })
+            );
             game.integrated.as_mut().unwrap().world_name = "Renamed world".into();
             assert_eq!(
                 game.client_session()
@@ -1818,7 +1828,11 @@ pub(super) mod tests {
             );
             let renamed = game.client_session().client_server().unwrap();
             assert_eq!(renamed.save_folder, local.save_folder);
+            assert_eq!(game.native_map_source(), source);
+            game.integrated.as_mut().unwrap().save_folder.clear();
+            assert_eq!(game.native_map_source(), None);
             game.integrated.take();
+            assert_eq!(game.native_map_source(), None);
             let guest = game.client_session().client_server().unwrap();
             assert!(!guest.integrated_local);
             assert_eq!(guest.name, None);

@@ -1,5 +1,6 @@
 //! Statically linked client extensions. An external entry point seals the
 //! selection once, before game startup. Only a client world starts owners.
+pub mod data;
 pub mod map;
 
 use std::sync::OnceLock;
@@ -16,6 +17,10 @@ pub trait Factory: Sync {
     }
     fn map_label(&self, _action: map::MapAction) -> Option<&'static str> {
         None
+    }
+    /// Host interfaces, separate from dependencies on other factory IDs.
+    fn capabilities(&self) -> &'static [&'static str] {
+        &[]
     }
     fn requires(&self) -> &'static [&'static str] {
         &[]
@@ -34,6 +39,9 @@ pub trait Factory: Sync {
 }
 
 pub trait Owner: Send {
+    fn attach(&mut self, _session: Session, _source: map::MapSource) {}
+    fn detach(&mut self, _session: Session) {}
+    fn service(&mut self, _now_ms: u64, _host: &mut dyn data::DataHost) {}
     fn map(&mut self) -> Option<&mut dyn map::MapClient> {
         None
     }
@@ -52,7 +60,51 @@ pub enum StartError {
     Duplicate,
     MissingRequirement,
     MapConflict,
+    InvalidCapabilities,
+    CapabilityMismatch,
     Installed,
+}
+
+const DATA: &str = "native-data-v1";
+const MAP_V1: &str = "map-host-v1";
+const MAP_V2: &str = "map-host-v2";
+
+#[derive(Default, PartialEq, Eq)]
+struct Capabilities {
+    data: bool,
+    map: Option<&'static str>,
+}
+
+impl Capabilities {
+    fn parse(names: &[&str]) -> Result<Self, StartError> {
+        let mut result = Self::default();
+        for &name in names {
+            match name {
+                DATA if !result.data => result.data = true,
+                MAP_V1 if result.map.is_none() => result.map = Some(MAP_V1),
+                MAP_V2 if result.map.is_none() => result.map = Some(MAP_V2),
+                _ => return Err(StartError::InvalidCapabilities),
+            }
+        }
+        Ok(result)
+    }
+
+    fn registered(factory: &dyn Factory) -> Result<Self, StartError> {
+        let mut caps = Self::parse(factory.capabilities())?;
+        if factory.provides_map() {
+            // Map factories compiled against the original interface have no
+            // explicit declaration. Their manifests already require v1.
+            caps.map.get_or_insert(MAP_V1);
+            // A v1 map gets its session only at construction. Keeping it across
+            // reloads would leave every subsequent frame on the first session.
+            if caps.data && caps.map == Some(MAP_V1) {
+                return Err(StartError::InvalidCapabilities);
+            }
+        } else if caps.map.is_some() {
+            return Err(StartError::InvalidCapabilities);
+        }
+        Ok(caps)
+    }
 }
 
 #[derive(Default)]
@@ -82,6 +134,10 @@ impl Registry {
         Ok(())
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn ids(&self) -> Vec<&'static str> {
         self.0.iter().map(|f| f.id()).collect()
     }
@@ -106,6 +162,19 @@ impl Registry {
         self.map_provider().map_or(&[], |f| f.map_actions())
     }
 
+    /// Compare the external manifest with registration before activation.
+    pub fn validate_capabilities(&self, id: &str, declared: &[&str]) -> Result<(), StartError> {
+        let factory = *self
+            .0
+            .iter()
+            .find(|f| f.id() == id)
+            .ok_or(StartError::Unknown)?;
+        if Capabilities::registered(factory)? != Capabilities::parse(declared)? {
+            return Err(StartError::CapabilityMismatch);
+        }
+        Ok(())
+    }
+
     fn select(&self, active: &[&str]) -> Result<Self, StartError> {
         let mut selected = Self::default();
         for (i, id) in active.iter().enumerate() {
@@ -117,6 +186,7 @@ impl Registry {
                 .iter()
                 .find(|f| f.id() == *id)
                 .ok_or(StartError::Unknown)?;
+            Capabilities::registered(factory)?;
             if factory.requires().iter().any(|need| !active.contains(need)) {
                 return Err(StartError::MissingRequirement);
             }
@@ -126,6 +196,12 @@ impl Registry {
             selected.0.push(factory);
         }
         Ok(selected)
+    }
+
+    /// Validate the complete selection before granting any profile access.
+    /// Use the factory's static identifier, without starting an owner.
+    pub fn selected_ids(&self, active: &[&str]) -> Result<Vec<&'static str>, StartError> {
+        Ok(self.select(active)?.ids())
     }
 
     pub fn install(self, active: &[&str]) -> Result<(), StartError> {
@@ -139,14 +215,44 @@ impl Registry {
     }
 
     pub fn start_client(&self, active: &[&str], session: Session) -> Result<ClientSet, StartError> {
+        Ok(self.select(active)?.start(session))
+    }
+
+    fn start(&self, session: Session) -> ClientSet {
+        ClientSet(self.0.iter().map(|&f| (f, f.start(session))).collect())
+    }
+
+    /// Check dependencies and map exclusivity across both lifetimes before
+    /// constructing either group. Preserve registration order within each.
+    pub fn client_plan(&self, active: &[&str]) -> Result<ClientPlan, StartError> {
         let selected = self.select(active)?;
-        Ok(ClientSet(
-            selected
-                .0
-                .into_iter()
-                .map(|f| (f, f.start(session)))
-                .collect(),
-        ))
+        let (profile, session) = selected
+            .0
+            .into_iter()
+            .partition(|f| f.capabilities().contains(&DATA));
+        Ok(ClientPlan {
+            profile: Registry(profile),
+            session: Registry(session),
+        })
+    }
+}
+
+pub struct ClientPlan {
+    profile: Registry,
+    session: Registry,
+}
+
+impl ClientPlan {
+    pub fn profile_ids(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.profile.0.iter().map(|f| f.id())
+    }
+
+    pub fn start_profile(&self, session: Session) -> ClientSet {
+        self.profile.start(session)
+    }
+
+    pub fn start_session(&self, session: Session) -> ClientSet {
+        self.session.start(session)
     }
 }
 
@@ -155,6 +261,42 @@ impl ClientSet {
     pub fn ids(&self) -> Vec<&'static str> {
         self.0.iter().map(|(f, _)| f.id()).collect()
     }
+    pub fn requires_map_source(&self) -> bool {
+        self.0
+            .iter()
+            .any(|(f, _)| f.capabilities().contains(&MAP_V2))
+    }
+
+    pub fn attach(&mut self, session: Session, source: map::MapSource) {
+        if let Some((_, owner)) = self
+            .0
+            .iter_mut()
+            .find(|(f, _)| f.capabilities().contains(&MAP_V2))
+        {
+            owner.attach(session, source);
+        }
+    }
+
+    pub fn detach(&mut self, session: Session) {
+        if let Some((_, owner)) = self
+            .0
+            .iter_mut()
+            .find(|(f, _)| f.capabilities().contains(&MAP_V2))
+        {
+            owner.detach(session);
+        }
+    }
+
+    pub fn service(&mut self, id: &str, now_ms: u64, host: &mut dyn data::DataHost) {
+        if let Some((_, owner)) = self
+            .0
+            .iter_mut()
+            .find(|(f, _)| f.id() == id && f.capabilities().contains(&DATA))
+        {
+            owner.service(now_ms, host);
+        }
+    }
+
     pub fn supports(&self, action: map::MapAction) -> bool {
         self.0
             .iter()
@@ -201,6 +343,80 @@ mod tests {
     }
 
     #[test]
+    fn capabilities_checked_before_start() {
+        static STARTS: AtomicUsize = AtomicUsize::new(0);
+        struct Port(&'static [&'static str]);
+        impl Factory for Port {
+            fn id(&self) -> &'static str {
+                "profile"
+            }
+            fn provides_map(&self) -> bool {
+                true
+            }
+            fn requires(&self) -> &'static [&'static str] {
+                &["service"]
+            }
+            fn capabilities(&self) -> &'static [&'static str] {
+                self.0
+            }
+            fn start(&self, _: Session) -> Box<dyn Owner> {
+                STARTS.fetch_add(1, Relaxed);
+                Box::new(Port(self.0))
+            }
+        }
+        impl Owner for Port {}
+        let selection = ["profile", "service"];
+        for invalid in [
+            &Port(&[MAP_V1, MAP_V2]),
+            &Port(&[DATA, DATA]),
+            &Port(&[DATA, MAP_V1]),
+            &Port(&[DATA]),
+            &Port(&["unknown"]),
+        ] {
+            let mut registry = Registry::default();
+            registry.register(invalid).unwrap();
+            registry.register(&Service(false)).unwrap();
+            assert!(matches!(
+                registry.start_client(&selection, 1),
+                Err(StartError::InvalidCapabilities)
+            ));
+        }
+        let mut registry = Registry::default();
+        registry.register(&Port(&[MAP_V2, DATA])).unwrap();
+        registry.register(&Service(false)).unwrap();
+        registry.register(&Service(true)).unwrap();
+        assert_eq!(registry.validate_capabilities("terrain", &[MAP_V1]), Ok(()));
+        assert_eq!(registry.validate_capabilities("service", &[]), Ok(()));
+        assert_eq!(
+            registry.validate_capabilities("profile", &[DATA, MAP_V2]),
+            Ok(())
+        );
+        assert_eq!(
+            registry.validate_capabilities("profile", &[MAP_V2]),
+            Err(StartError::CapabilityMismatch)
+        );
+        assert_eq!(
+            registry.validate_capabilities("profile", &[DATA, MAP_V2, DATA]),
+            Err(StartError::InvalidCapabilities)
+        );
+        assert!(matches!(
+            registry.client_plan(&["profile"]),
+            Err(StartError::MissingRequirement)
+        ));
+        assert!(matches!(
+            registry.client_plan(&["service", "terrain", "profile"]),
+            Err(StartError::MapConflict)
+        ));
+        let plan = registry.client_plan(&selection).unwrap();
+        assert_eq!(plan.profile_ids().collect::<Vec<_>>(), ["profile"]);
+        assert_eq!(STARTS.load(Relaxed), 0);
+        let profile = plan.start_profile(1);
+        assert!(profile.requires_map_source());
+        assert_eq!(profile.ids(), ["profile"]);
+        assert_eq!(STARTS.load(Relaxed), 1);
+    }
+
+    #[test]
     fn registry_validates_before_start() {
         let mut registry = Registry::default();
         assert!(registry.start_client(&[], 1).unwrap().ids().is_empty());
@@ -209,6 +425,18 @@ mod tests {
         assert!(registry.register(&Service(true)).is_err());
         assert!(registry.start_client(&["service", "service"], 1).is_err());
         assert!(registry.start_client(&["service", "unknown"], 1).is_err());
+        assert_eq!(
+            registry.selected_ids(&["service", "terrain"]).unwrap(),
+            ["service", "terrain"]
+        );
+        assert_eq!(
+            registry.selected_ids(&["unknown"]),
+            Err(StartError::Unknown)
+        );
+        assert_eq!(
+            registry.selected_ids(&["service", "service"]),
+            Err(StartError::Duplicate)
+        );
         let starts_after_duplicate = STARTS[0].load(Relaxed);
         assert_eq!(starts_after_duplicate, 0);
         {

@@ -1,7 +1,7 @@
 //! Bulk data on the Switch's SD filesystem, which has no symlink support.
 use super::{
     CONFIG_LIST_MAX, ConfigEntry, ConfigEntryKind, ConfigFileError, ConfigPath, ConfigStat,
-    FileRoot, io, is_write_temp,
+    FileRoot, io,
 };
 use std::{
     collections::BTreeMap,
@@ -15,25 +15,9 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-const REPLACED_SUFFIX: &str = ".bh-replaced";
+use super::bound::{self, REPLACED_SUFFIX, backup_name, is_temp};
 static FILES: RwLock<()> = RwLock::new(());
 static WRITES: AtomicU64 = AtomicU64::new(0);
-
-fn backup_name(name: &str) -> Option<&str> {
-    let split = name.len().checked_sub(REPLACED_SUFFIX.len())?;
-    let (base, suffix) = name.split_at_checked(split)?;
-    suffix.eq_ignore_ascii_case(REPLACED_SUFFIX).then_some(base)
-}
-
-fn is_temp(name: &str) -> bool {
-    if name.ends_with(".tmp") {
-        return is_write_temp(name);
-    }
-    let Some((_, ext)) = name.rsplit_once('.') else {
-        return false;
-    };
-    ext.eq_ignore_ascii_case("tmp") && is_write_temp(&name.to_ascii_lowercase())
-}
 
 fn backup_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
@@ -53,6 +37,16 @@ fn metadata(path: &Path) -> Result<Metadata, ConfigFileError> {
 fn resolve(root: &FileRoot, path: &ConfigPath, create: bool) -> Result<PathBuf, ConfigFileError> {
     let owner =
         mod_api::content::crash::current_native_mod().ok_or(ConfigFileError::NoCallingMod)?;
+    resolve_for(root, owner, path, create, false).map(|(path, _)| path)
+}
+
+fn resolve_for(
+    root: &FileRoot,
+    owner: &str,
+    path: &ConfigPath,
+    create: bool,
+    exact: bool,
+) -> Result<(PathBuf, bound::Listing), ConfigFileError> {
     if !root.bulk || !ConfigPath::is_valid_name(owner) {
         return Err(ConfigFileError::NotOwned);
     }
@@ -69,7 +63,15 @@ fn resolve(root: &FileRoot, path: &ConfigPath, create: bool) -> Result<PathBuf, 
         .chain(parts)
         .peekable();
     let mut result = root.path.clone();
+    let mut listed = bound::Listing::default();
     while let Some(part) = parts.next() {
+        if exact {
+            let entries = fs::read_dir(&result).map_err(bound::scan_error)?;
+            listed = bound::check_spelling(part, entries.map(|e| e.map(|e| e.file_name())))?;
+            if !listed.current && !create && parts.peek().is_some() {
+                return Err(ConfigFileError::NotFound);
+            }
+        }
         result.push(part);
         if parts.peek().is_none() {
             break;
@@ -81,11 +83,81 @@ fn resolve(root: &FileRoot, path: &ConfigPath, create: bool) -> Result<PathBuf, 
                 Err(error) => return Err(io(error)),
             }
         }
-        if !metadata(&result)?.is_dir() {
+        let meta = match metadata(&result) {
+            Err(ConfigFileError::NotFound) if exact => return Err(ConfigFileError::NotAFolder),
+            other => other?,
+        };
+        if !meta.is_dir() {
             return Err(ConfigFileError::NotAFolder);
         }
     }
-    Ok(result)
+    Ok((result, listed))
+}
+
+use bound::files::{self, Entry, Folder};
+use horizon_hooks::native::data::{DataOp, DataReply, DataStage};
+
+impl Folder for PathBuf {
+    fn inspect(&self, name: &str) -> std::io::Result<Entry> {
+        let meta = fs::symlink_metadata(self.join(name))?;
+        if meta.is_file() {
+            Ok(Entry::File(meta.len()))
+        } else if meta.is_dir() {
+            Ok(Entry::Directory)
+        } else {
+            Err(ErrorKind::InvalidInput.into())
+        }
+    }
+
+    fn open_read(&self, name: &str) -> std::io::Result<File> {
+        File::open(self.join(name))
+    }
+
+    fn create_new(&self, name: &str) -> std::io::Result<File> {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.join(name))
+    }
+
+    fn install(&self, temp: &str, name: &str) -> std::io::Result<()> {
+        let path = self.join(name);
+        fs::rename(self.join(temp), &path)?;
+        let _ = fs::remove_file(backup_path(&path));
+        Ok(())
+    }
+
+    fn remove(&self, name: &str) -> std::io::Result<()> {
+        fs::remove_file(self.join(name))
+    }
+}
+
+/// Available on BASE independently of the synchronous mod API.
+pub(super) fn bound_op(
+    root: &FileRoot,
+    owner: &str,
+    path: &ConfigPath,
+    op: DataOp,
+) -> Result<DataReply, DataStage> {
+    let _locked = FILES.write().unwrap_or_else(PoisonError::into_inner);
+    files::check_marker(&root.path)?;
+    let target = resolve_for(
+        root,
+        owner,
+        path,
+        matches!(op, DataOp::Replace { .. }),
+        true,
+    )
+    .and_then(|(mut path, listed)| {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or(ConfigFileError::InvalidPath)?
+            .to_owned();
+        path.pop();
+        Ok((path, name, listed))
+    });
+    files::perform(target, op)
 }
 
 /// The rename shim moves the previous file aside before installing its

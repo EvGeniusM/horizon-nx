@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -57,7 +58,12 @@ def select(game_rev, tree, description, port_rev, base):
     for key, value in expected.items():
         require(key, type(document.get(key)) is type(value) and document[key] == value)
     require("graphics", document.get("graphics", "deko3d") == "deko3d")
-    require("requires", document.get("requires") in ([], ["map-host-v1"]))
+    requires = document.get("requires")
+    known = {"map-host-v1", "map-host-v2", "native-data-v1"}
+    require("requires", isinstance(requires, list)
+            and all(isinstance(item, str) and item in known for item in requires)
+            and len(set(requires)) == len(requires)
+            and ("map-host-v1" not in requires or len(requires) == 1))
     conflicts = document.get("conflicts")
     require("conflicts", isinstance(conflicts, list) and all(isinstance(s, str) for s in conflicts)
             and owner not in conflicts)
@@ -102,11 +108,18 @@ def resolve(game_rev: str, port: Path | None, port_rev: str | None, *, destinati
         raise ValueError(f"{port} revision {port_rev}: {error}") from error
 
 
-def generate(entry, game, selection, features):
-    entry.mkdir()
-    root = (game / "Cargo.toml").read_text()
-    # Keep the game's patch tables and profiles, rebasing relative patch paths.
-    settings = root[root.index("[patch.crates-io]"):].replace('path = "third_party/', 'path = "../horizon/third_party/')
+def host_version(game, requires):
+    hooks = tomllib.loads((game / "crates/horizon-hooks/Cargo.toml").read_text())
+    metadata = hooks["package"].get("metadata", {}).get("horizon", {})
+    version = metadata.get("native-host", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError(f"Unsupported native-host version {version!r}")
+    if version == 1 and requires not in ([], ["map-host-v1"]):
+        raise ValueError(f"Unsupported requires for native-host v1: {requires!r}")
+    return version
+
+
+def registration(game, selection, *, probe=False):
     manifest = """[workspace]
 resolver = "2"
 [package]
@@ -114,20 +127,67 @@ name = "nx-entry"
 version = "0.1.0"
 edition = "2024"
 [dependencies]
-horizon-game = { path = "../horizon/crates/horizon-game", default-features = false }
 horizon-platform = { path = "../horizon/crates/horizon-platform" }
-horizon-mod-package = { path = "../horizon/crates/horizon-mod-package", default-features = false, features = ["index"] }
 """
-    registration = ""
+    version = None
+    register = ""
     if selection.owners:
         folder = Path(selection.description["manifest"]).parent
         manifest += f'port = {{ package = "{selection.package}", path = "../port/{folder}" }}\n'
-        registration = 'port::register(&mut registry).expect("native registration");'
+        requires = selection.description["requires"]
+        version = host_version(game, requires)
+        register = 'port::register(&mut registry).expect("native registration");'
+        if version == 1:
+            register += f'\n        assert_eq!(registry.has_map(), {json.dumps(bool(requires))});'
+        else:
+            register += f"""
+        registry.validate_capabilities("{selection.owners[0]}", &{json.dumps(requires)})
+            .expect("native host capabilities");"""
+    checks = f"""        #[allow(unused_mut)]
+        let mut registry = horizon_platform::native::Registry::default();
+        {register}
+        let owners: &[&str] = &{json.dumps(selection.owners)};
+        assert_eq!(registry.ids(), owners);
+        let resources: &[&str] = &{json.dumps(list(selection.resources or {}))};
+        assert_eq!(registry.resources().collect::<Vec<_>>(), resources);"""
+    if probe and version == 2:
+        checks += '\n        registry.selected_ids(owners).expect("native selection");'
+    return manifest, checks
+
+
+def check_registration(probe, game, selection, target):
+    """Run the same registration as the Switch entry without activating owners."""
+    if not selection.owners:
+        return
+    manifest, checks = registration(game, selection, probe=True)
+    (probe / "src").mkdir(parents=True)
+    (probe / "Cargo.toml").write_text(manifest)
+    shutil.copyfile(game / "Cargo.lock", probe / "Cargo.lock")
+    (probe / "src/main.rs").write_text(f"""#![forbid(unsafe_code)]
+fn main() {{
+{checks}
+}}
+""")
+    # As in the Switch build, let Cargo prune the game lock, then enforce its pins before compiling.
+    cargo = ["cargo", "+1.100.0"]
+    subprocess.run([*cargo, "tree", "-e", "normal,build"], cwd=probe, stdout=subprocess.DEVNULL, check=True)
+    subprocess.run(["sh", game / "packaging/switch/check-native-lock.sh", game / "Cargo.lock",
+                    probe / "Cargo.lock"], check=True)
+    subprocess.run([*cargo, "run", "--locked", "--quiet", "--target-dir", target], cwd=probe, check=True)
+
+
+def generate(entry, game, selection, features):
+    entry.mkdir()
+    root = (game / "Cargo.toml").read_text()
+    # Keep the game's patch tables and profiles, rebasing relative patch paths.
+    settings = root[root.index("[patch.crates-io]"):].replace('path = "third_party/', 'path = "../horizon/third_party/')
+    manifest, checks = registration(game, selection)
+    manifest += """horizon-game = { path = "../horizon/crates/horizon-game", default-features = false }
+horizon-mod-package = { path = "../horizon/crates/horizon-mod-package", default-features = false, features = ["index"] }
+"""
     manifest += "[features]\n" + "".join(f'{f} = ["horizon-game/{f}"]\n' for f in features)
     (entry / "Cargo.toml").write_text(manifest + settings)
     (entry / "src").mkdir()
-    owners = json.dumps(selection.owners)
-    resources = json.dumps(list(selection.resources or {}))
     marker = f"NX_NATIVE_V1:{','.join(selection.owners)}:END"
     (entry / "src/main.rs").write_text(f"""#![forbid(unsafe_code)]
 static GAME_IDENTITY: [u8; horizon_mod_package::game_identity::MARK.len()] =
@@ -136,13 +196,7 @@ fn main() {{
     horizon_game::run_main(|| {{
         std::hint::black_box(&GAME_IDENTITY);
         std::hint::black_box(b"{marker}");
-        #[allow(unused_mut)]
-        let mut registry = horizon_platform::native::Registry::default();
-        {registration}
-        let owners: &[&str] = &{owners};
-        assert_eq!(registry.ids(), owners);
-        let resources: &[&str] = &{resources};
-        assert_eq!(registry.resources().collect::<Vec<_>>(), resources);
+{checks}
         registry.install(owners).expect("native installation");
         horizon_game::main();
     }});

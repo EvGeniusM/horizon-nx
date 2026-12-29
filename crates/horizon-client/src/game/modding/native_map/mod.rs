@@ -9,8 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod biomes;
 mod entities;
+mod profile;
 use entities::{Cursor, Entities};
+use profile::Clients;
 
 #[cfg(test)]
 mod tests;
@@ -240,6 +243,15 @@ impl MapRead for Window<'_, '_> {
             game.block_tint_color(state, 0, pos)
         })
     }
+
+    fn biomes(
+        &mut self,
+        stamp: Stamp,
+        positions: &[[i32; 3]],
+        out: &mut [Option<String>],
+    ) -> ReadResult {
+        self.read_biomes(stamp, positions, out)
+    }
 }
 
 #[derive(Default)]
@@ -247,7 +259,9 @@ pub(super) struct State {
     generation: u64,
     resources: u64,
     session: u64,
-    owners: Option<ClientSet>,
+    clients: Clients,
+    start_error: Option<native::data::DataStage>,
+    held: Vec<MapAction>,
     history: History,
     latest: Option<Tick>,
     sampled: Option<(u64, u64)>,
@@ -258,10 +272,14 @@ pub(super) struct State {
 
 impl State {
     pub(super) fn reset(&mut self) {
+        while let Some(action) = self.held.pop() {
+            self.send_action(action, false);
+        }
         self.flush_preferences();
         self.hide();
         self.latest = None;
-        self.owners = None;
+        self.clients.leave(self.session);
+        self.start_error = None;
         self.generation += 1;
         self.history = History::default();
         self.stats = Stats::default();
@@ -273,7 +291,7 @@ impl State {
     }
 
     pub(super) fn changed(&mut self, x: i32, z: i32, replaced: bool) {
-        if self.owners.is_some() {
+        if self.clients.session.is_some() {
             self.history.changed(x, z, replaced);
         }
     }
@@ -283,15 +301,28 @@ impl State {
     }
 
     pub(in crate::game) fn supports(&self, action: MapAction) -> bool {
-        self.owners
-            .as_ref()
-            .is_some_and(|owners| owners.supports(action))
+        self.clients.supports(action)
     }
 
     pub(in crate::game) fn action(&mut self, action: MapAction, down: bool) {
-        if self.supports(action)
-            && let Some(map) = self.owners.as_mut().and_then(ClientSet::map)
-        {
+        if !self.supports(action) {
+            return;
+        }
+        if down {
+            if !self.held.contains(&action) {
+                self.held.push(action);
+            }
+        } else if let Some(index) = self.held.iter().position(|&held| held == action) {
+            self.held.swap_remove(index);
+        } else {
+            // A release from a previous session must not affect its successor.
+            return;
+        }
+        self.send_action(action, down);
+    }
+
+    fn send_action(&mut self, action: MapAction, down: bool) {
+        if let Some(map) = self.clients.map() {
             if let Some(file) = map.action(action, down) {
                 self.pending_save = Some(file);
             }
@@ -311,11 +342,20 @@ impl State {
 
     pub(in crate::game) fn hide(&mut self) {
         if self.sampled.take().is_some()
-            && let Some(map) = self.owners.as_mut().and_then(ClientSet::map)
+            && let Some(map) = self.clients.map()
         {
             map.clear_entities();
         }
         self.cursor = None;
+    }
+
+    fn feedback(&mut self, ack: Ack, device: u64) {
+        if ack.key.session == self.session
+            && ack.key.device == device
+            && let Some(map) = self.clients.map()
+        {
+            map.feedback(ack);
+        }
     }
 
     fn frame_with(
@@ -323,7 +363,7 @@ impl State {
         view: View,
         sample: impl FnOnce(&mut dyn MapClient, Tick, &mut Cursor),
     ) -> Option<HudPacket> {
-        let map = self.owners.as_mut()?.map()?;
+        let map = self.clients.map()?;
         if !map.visible(view) || view.width == 0 || view.height == 0 {
             self.hide();
             return None;
@@ -376,38 +416,60 @@ impl Game<'_> {
     }
 
     pub(super) fn tick_native_map(&mut self) {
-        let Some(registry) = native::installed() else {
+        if let Some(registry) = native::installed() {
+            self.tick_native_map_with(registry, Self::game_dir);
+        }
+    }
+
+    fn tick_native_map_with(
+        &mut self,
+        registry: &native::Registry,
+        profile_root: impl FnOnce() -> std::path::PathBuf,
+    ) {
+        if !self.options.is_client_start() || registry.is_empty() {
             return;
-        };
+        }
         self.native_map.flush_preferences();
-        if !self.options.execution_role.is_client()
-            || !self.remote.as_ref().is_some_and(|r| r.logged_in)
+        let live = self.remote.as_ref().is_some_and(|r| r.has_level());
+        if self.native_map.clients.session.is_some()
+            && (!live || self.native_map.clients.source_changed(self))
         {
-            if self.native_map.owners.is_some() {
-                self.native_map.reset();
-            }
+            self.native_map.reset();
+        }
+        // ClientTickEvent.Post runs in menus and while paused. Keep delivering
+        // receipts without borrowing the player or reopening a world.
+        self.native_map.clients.service();
+        if !live || self.pause || self.title.is_some() {
             return;
         }
         let Some(player) = &self.player else {
             return;
         };
-        let level = self.map_level();
-        let state = &mut self.native_map;
-        if state.owners.is_none() {
-            state.session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
-            let owners = registry
-                .start_client(&registry.ids(), state.session)
-                .expect("validated native selection");
+        if self.native_map.clients.session.is_none() {
+            let session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+            let source = self.native_map_source();
+            let state = &mut self.native_map;
+            if let Err(stage) = state
+                .clients
+                .enter(registry, profile_root(), session, source)
+            {
+                if state.start_error.replace(stage) != Some(stage) {
+                    log::warn!("native client profile unavailable at {stage:?}");
+                }
+                return;
+            }
+            state.start_error = None;
+            state.session = session;
             log::info!(
-                "native client session={} owners={:?}",
-                state.session,
-                owners.ids()
+                "native client session={session} owners={:?}",
+                registry.ids()
             );
-            state.owners = Some(owners);
         }
         if !registry.has_map() {
             return;
         }
+        let level = self.map_level();
+        let state = &mut self.native_map;
         let layout = self.world.layout();
         let tick = Tick {
             sequence: state.latest.map_or(1, |t| t.sequence.wrapping_add(1)),
@@ -425,7 +487,7 @@ impl Game<'_> {
         // Temporarily detach just the owner and its stamps. Reading from Game
         // cannot re-enter the owner or mutate a borrowed world.
         let mut state = std::mem::take(&mut self.native_map);
-        if let Some(map) = state.owners.as_mut().and_then(ClientSet::map) {
+        if let Some(map) = state.clients.map() {
             let mut view = Window::new(self, &mut state.history, tick);
             map.tick(tick, &mut view);
             let bytes = tick.bytes - view.left;
@@ -446,7 +508,12 @@ impl Game<'_> {
         [width, height]: [u32; 2],
         scale: f32,
     ) -> Option<HudPacket> {
-        if self.native_map.owners.is_none()
+        // A privacy setting or a reconnect can change between the tick and draw.
+        if self.native_map.clients.source_changed(self) {
+            self.native_map.reset();
+            return None;
+        }
+        if self.native_map.clients.session.is_none()
             || !self.remote.as_ref().is_some_and(|r| r.has_level())
             || self.player.is_none()
         {
@@ -470,9 +537,7 @@ impl Game<'_> {
         let renderer = self.renderer.as_mut()?;
         let device = renderer.hud.native_device();
         while let Some(ack) = renderer.hud.native_ack() {
-            if let Some(map) = self.native_map.owners.as_mut().and_then(ClientSet::map) {
-                map.feedback(ack);
-            }
+            self.native_map.feedback(ack, device);
         }
         // A column may have been replaced between the last tick and this draw.
         let mut state = std::mem::take(&mut self.native_map);

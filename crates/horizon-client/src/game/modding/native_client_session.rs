@@ -1,9 +1,16 @@
 //! Read-only projections of the connected client's existing state.
 
 use super::{Game, remote::Remote};
+use horizon_hooks::native::map::{MapSource, Origin};
 #[cfg(test)]
 use mod_api::prelude::*;
 use mod_api::{BlockBreakingState, BlockPos, ClientFrameStats, ClientServer, PlayerRef};
+
+#[derive(PartialEq)]
+enum OriginRef<'a> {
+    Local(&'a str),
+    Server(&'a str),
+}
 
 impl Game<'_> {
     fn native_session(&self) -> Option<&Remote> {
@@ -16,20 +23,76 @@ impl Game<'_> {
     /// logged-in client world. External display names are not retained; memory
     /// connections have no address. Friend-invite secrets are redacted.
     pub(super) fn native_client_server(&self) -> Option<ClientServer> {
-        let remote = self.native_session()?;
+        let (save_folder, address) = self.connected_server(self.native_session()?);
         Some(ClientServer {
             name: self
                 .integrated
                 .as_ref()
                 .map(|server| server.world_name.clone()),
-            address: (remote.session.address != "local")
-                .then(|| horizon_client::net::shown_address(&remote.session.address)),
+            address: address.map(horizon_client::net::shown_address),
             integrated_local: self.integrated.is_some(),
-            save_folder: self
-                .integrated
-                .as_ref()
-                .map(|server| server.save_folder.clone()),
+            save_folder: save_folder.map(str::to_owned),
         })
+    }
+
+    /// The save folder and raw network address. Each caller must redact or
+    /// exclude friend invitations before handing the result to a mod.
+    fn connected_server<'a>(&'a self, remote: &'a Remote) -> (Option<&'a str>, Option<&'a str>) {
+        let address = remote.session.address.as_str();
+        (
+            self.integrated.as_ref().map(|s| s.save_folder.as_str()),
+            (address != "local").then_some(address),
+        )
+    }
+
+    /// The profile runs outside mod callbacks. Only the main client with a live
+    /// level can identify its world. A reconfiguring connection has no level.
+    fn native_map_source_ref(&self) -> Option<(OriginRef<'_>, &str)> {
+        self.options.is_client_start().then_some(())?;
+        let remote = self.remote.as_ref().filter(|r| r.has_level())?;
+        let (namespace, path) = remote.level.split_once(':')?;
+        if namespace.is_empty() || path.is_empty() {
+            return None;
+        }
+        let origin = match self.connected_server(remote) {
+            (Some(folder), None) if !folder.trim().is_empty() => OriginRef::Local(folder),
+            (None, Some(address)) => {
+                if address.starts_with(horizon_client::net::FRIEND)
+                    || self.settings.file.bool("hideServerAddress")
+                    || matches!(address, "" | "unknown" | "(Hidden)" | "studio-replay")
+                    || address.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return None;
+                }
+                OriginRef::Server(address)
+            }
+            // Memory guests and conflicting local and remote identities.
+            _ => return None,
+        };
+        Some((origin, &remote.level))
+    }
+
+    pub(super) fn native_map_source(&self) -> Option<MapSource> {
+        let (origin, dimension) = self.native_map_source_ref()?;
+        Some(MapSource {
+            origin: match origin {
+                OriginRef::Local(folder) => Origin::Local(folder.to_owned()),
+                OriginRef::Server(address) => Origin::Server(address.to_owned()),
+            },
+            dimension: dimension.to_owned(),
+        })
+    }
+
+    /// Check the current identity on every frame without cloning session strings.
+    pub(super) fn native_map_source_matches(&self, source: Option<&MapSource>) -> bool {
+        let expected = source.map(|source| {
+            let origin = match &source.origin {
+                Origin::Local(folder) => OriginRef::Local(folder),
+                Origin::Server(address) => OriginRef::Server(address),
+            };
+            (origin, source.dimension.as_str())
+        });
+        self.native_map_source_ref() == expected
     }
 
     /// The applied language code, not a pending options selection. None outside
@@ -280,12 +343,16 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn client_session_reads_follow_connection_language_and_frame_state() {
+        use horizon_client::options_file::V;
+
         with_client_game(|game| {
+            assert_eq!(game.native_map_source(), None);
             assert_eq!(game.client_session().client_server(), None);
             assert_eq!(game.client_session().client_language(), None);
             assert_eq!(game.client_session().client_frame_stats(), None);
             let _server = logged_client(game);
             let memory = game.client_session().client_server().unwrap();
+            assert_eq!(game.native_map_source(), None);
             assert_eq!(memory.name, None);
             assert_eq!(memory.address, None);
             assert!(
@@ -304,7 +371,44 @@ pub(super) mod tests {
                 !external.integrated_local,
                 "loopback does not mean integrated"
             );
+            let previous = game.native_map_source();
+            game.remote.as_mut().unwrap().level = "example:islands/high".into();
+            assert!(!game.native_map_source_matches(previous.as_ref()));
+            let source = game.native_map_source();
+            assert_eq!(
+                source,
+                Some(MapSource {
+                    origin: Origin::Server("127.0.0.1:25565".into()),
+                    dimension: "example:islands/high".into(),
+                })
+            );
+            assert!(game.native_map_source_matches(source.as_ref()));
+            assert!(!game.native_map_source_matches(None));
+            game.remote.as_mut().unwrap().reconfiguring = Some(1);
+            assert_eq!(game.native_map_source(), None);
+            game.remote.as_mut().unwrap().reconfiguring = None;
+            game.options.split_guest = true;
+            assert_eq!(game.native_map_source(), None);
+            game.options.split_guest = false;
+            game.settings.file.set("hideServerAddress", V::Bool(true));
+            assert_eq!(game.native_map_source(), None);
+            assert!(!game.native_map_source_matches(source.as_ref()));
+            assert!(game.native_map_source_matches(None));
+            assert_eq!(game.client_session().client_server(), Some(external));
+            game.settings.file.set("hideServerAddress", V::Bool(false));
+            for address in [
+                "",
+                " ",
+                "unknown",
+                "(Hidden)",
+                "Friend's world",
+                "studio-replay",
+            ] {
+                game.remote.as_mut().unwrap().session.address = address.into();
+                assert_eq!(game.native_map_source(), None);
+            }
             game.remote.as_mut().unwrap().session.address = "friend:private-invite".into();
+            assert_eq!(game.native_map_source(), None);
             assert_eq!(
                 game.client_session()
                     .client_server()
@@ -370,12 +474,15 @@ pub(super) mod tests {
                 "the existing applied pause read remains canonical"
             );
             game.remote.as_mut().unwrap().logged_in = false;
+            game.remote.as_mut().unwrap().session.address = "old.example".into();
+            assert_eq!(game.native_map_source(), None);
             assert_eq!(game.client_session().client_server(), None);
             assert_eq!(game.client_session().client_language(), None);
             assert_eq!(game.client_session().client_frame_stats(), None);
             game.remote = None;
             // A reconnect target must not be mistaken for the current session.
             game.extras_connecting("stale.example:25565", "OldPlayer", false);
+            assert_eq!(game.native_map_source(), None);
             assert_eq!(game.client_session().client_server(), None);
         });
     }

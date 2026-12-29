@@ -64,6 +64,287 @@ impl MapClient for Probe {
     fn feedback(&mut self, _: Ack) {}
 }
 
+fn nether_spawn() -> SpawnInfo {
+    SpawnInfo {
+        dimension_type: 0,
+        dimension: "minecraft:the_nether".into(),
+        seed: 1,
+        game_type: 0,
+        previous_game_type: None,
+        debug: false,
+        flat: false,
+        last_death: None,
+        portal_cooldown: 0,
+        sea_level: 32,
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn profile_owner_survives_reset() {
+    use crate::game::{execution_role::ExecutionRole, native_config_files::bound::Service};
+    use horizon_core::geometry::Vec3;
+    use native::data::{DataHost, DataStage};
+    use std::sync::Mutex;
+
+    static EVENTS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+    fn note(event: &'static str) {
+        EVENTS.lock().unwrap().push(event);
+    }
+    fn count(event: &str) -> usize {
+        EVENTS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&e| e == event)
+            .count()
+    }
+
+    struct Writer(u64);
+    impl native::Factory for Writer {
+        fn id(&self) -> &'static str {
+            "writer"
+        }
+        fn capabilities(&self) -> &'static [&'static str] {
+            &["native-data-v1", "map-host-v2"]
+        }
+        fn provides_map(&self) -> bool {
+            true
+        }
+        fn map_actions(&self) -> &'static [MapAction] {
+            &[MapAction::Enlarge]
+        }
+        fn start(&self, _: u64) -> Box<dyn native::Owner> {
+            note("start");
+            Box::new(Self(0))
+        }
+    }
+    impl native::Owner for Writer {
+        fn attach(&mut self, session: u64, source: MapSource) {
+            assert_eq!(self.0, 0);
+            assert!(matches!(source.origin, Origin::Server(_)));
+            self.0 = session;
+            note("attach");
+        }
+        fn detach(&mut self, session: u64) {
+            assert_eq!(self.0, session);
+            self.0 = 0;
+            note("detach");
+        }
+        fn service(&mut self, _: u64, host: &mut dyn DataHost) {
+            assert!(host.ready());
+            note("service");
+        }
+        fn map(&mut self) -> Option<&mut dyn MapClient> {
+            Some(self)
+        }
+        fn shutdown(&mut self) {
+            note("shutdown");
+        }
+    }
+    impl MapClient for Writer {
+        fn tick(&mut self, tick: Tick, _: &mut dyn MapRead) {
+            assert_eq!(tick.session, self.0);
+        }
+        fn action(&mut self, _: MapAction, down: bool) -> Option<&'static str> {
+            note(if down { "down" } else { "up" });
+            None
+        }
+        fn frame(&self, view: View) -> Option<HudPacket> {
+            Probe(self.0, true, None).frame(view)
+        }
+        fn feedback(&mut self, ack: Ack) {
+            assert_eq!(ack.key.session, self.0);
+            note("ack");
+        }
+    }
+
+    crate::game::native_entity_refs::tests::with_client_game(|game| {
+        let _server = crate::game::native_client_session::tests::logged_client(game);
+        let remote = game.remote.as_mut().unwrap();
+        remote.session.address = "one.example".into();
+        remote.level = "minecraft:overworld".into();
+        game.player =
+            Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+        game.title = None;
+        game.pause = false;
+        let dir = tempfile::tempdir().unwrap();
+        let root = || dir.path().to_owned();
+        let mut registry = native::Registry::default();
+        game.tick_native_map_with(&registry, || panic!("empty registry opened a profile"));
+        assert!(game.native_map.clients.session.is_none());
+        registry.register(&Probe(0, true, None)).unwrap();
+        game.tick_native_map_with(&registry, root);
+        assert!(game.native_map.supports(MapAction::Toggle));
+        game.native_map = State::default();
+
+        let mut registry = native::Registry::default();
+        registry.register(&Writer(0)).unwrap();
+        let tick = |game: &mut Game<'_>| game.tick_native_map_with(&registry, root);
+        for role in [
+            ExecutionRole::DedicatedServer,
+            ExecutionRole::IntegratedServer,
+        ] {
+            game.options.execution_role = role;
+            tick(game);
+        }
+        game.options.execution_role = ExecutionRole::Client;
+        game.options.split_guest = true;
+        tick(game);
+        game.options.split_guest = false;
+        assert_eq!(count("start"), 0);
+
+        tick(game);
+        assert_eq!((count("start"), count("attach")), (1, 1));
+        let view = View {
+            width: 640,
+            height: 360,
+            visible: true,
+            device: 1,
+            ..Default::default()
+        };
+        let old = game.native_map.frame(view).unwrap().key;
+        game.native_map.action(MapAction::Enlarge, true);
+        game.pause = true;
+        tick(game);
+        game.pause = false;
+        let player = game.player.take();
+        tick(game);
+        game.title = Some(game.new_title(game.save.root.clone()));
+        tick(game);
+        assert_eq!((count("service"), count("detach")), (3, 0));
+        game.remote.as_mut().unwrap().logged_in = false;
+        tick(game);
+        assert_eq!((count("service"), count("detach")), (4, 1));
+        assert_eq!((count("down"), count("up")), (1, 1));
+        assert!(game.native_map.frame(view).is_none());
+        assert!(!game.native_map.supports(MapAction::Enlarge));
+
+        game.player = player;
+        game.title = None;
+        game.remote.as_mut().unwrap().logged_in = true;
+        tick(game);
+        game.native_map.action(MapAction::Enlarge, false);
+        assert_eq!(count("up"), 1);
+        game.enter_remote_dimension(
+            &nether_spawn(),
+            false,
+            horizon_client::level_loading::Reason::Other,
+        );
+        // The level packet drops the old player before the replacement spawns.
+        game.player =
+            Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+        tick(game);
+        game.native_map.reload();
+        tick(game);
+        let current = game.native_map.frame(view).unwrap().key;
+        assert_ne!(old.session, current.session);
+        assert_eq!((count("attach"), count("detach")), (4, 3));
+        for (key, device) in [(old, 1), (current, 2), (current, 1)] {
+            game.native_map.feedback(
+                Ack {
+                    key,
+                    submitted: true,
+                },
+                device,
+            );
+        }
+        assert_eq!(count("ack"), 1);
+
+        game.remote.as_mut().unwrap().session.address = "unknown".into();
+        assert!(game.native_map_packet([640, 360], 1.).is_none());
+        tick(game);
+        assert!(game.native_map.frame(view).is_none());
+        assert!(!game.native_map.supports(MapAction::Enlarge));
+        for address in ["two.example", "three.example"] {
+            game.remote.as_mut().unwrap().session.address = address.into();
+            tick(game);
+            assert!(game.native_map.frame(view).is_some());
+        }
+        assert_eq!((count("attach"), count("detach")), (6, 5));
+        assert_eq!((count("start"), count("shutdown")), (1, 0));
+        let claim = || Service::start(dir.path(), &registry, &["writer"], "writer");
+        assert!(matches!(claim(), Err(DataStage::Busy)));
+        game.native_map = State::default();
+        assert_eq!(count("shutdown"), 1);
+        assert!(claim().is_ok());
+    });
+}
+
+fn check_biome_batch(game: &mut Game<'_>, tick: Tick) {
+    use horizon_core::position::BlockPos;
+
+    let level = game.native_client_level().unwrap();
+    let center = [-8, 64, 8];
+    let edge = (0..64)
+        .map(|y| [-1, y, 8])
+        .find(|&[x, y, z]| {
+            game.streaming
+                .biome_zoom
+                .quart_at_block(BlockPos::new(x, y, z))[0]
+                == 0
+        })
+        .unwrap();
+    let mut history = History::default();
+    let mut view = Window::new(game, &mut history, tick);
+    let stamp = view.stamp([-1, 0]).stamp;
+    let mut out = [None, None];
+    let positions = [center, edge];
+    let result = view.biomes(stamp, &positions, &mut out);
+    assert_eq!((result.status, result.count), (ReadStatus::Absent, 0));
+    assert_eq!(out, [None, None]);
+    assert_eq!(view.left, tick.bytes);
+    assert!(game.world.chunks.get_chunk(0, 0).is_none());
+
+    let mut neighbor = Chunk::empty(0, 0);
+    let desert = world_biomes!(game).id("minecraft:desert");
+    for y in 0..neighbor.sections.len() as i32 * 4 {
+        for z in 0..4 {
+            neighbor.set_biome_cell(0, y, z, desert);
+        }
+    }
+    game.world.chunks.insert((0, 0), Arc::new(neighbor));
+    history.biomes_changed(0, 0);
+    let expected = positions.map(|pos| game.level_client_biome(level, pos));
+    assert_eq!(expected[1].as_deref(), Some("minecraft:desert"));
+    let mut view = Window::new(game, &mut history, tick);
+    assert_eq!(
+        view.biomes(stamp, &positions, &mut out).status,
+        ReadStatus::Stale
+    );
+    let current = view.stamp([-1, 0]).stamp;
+    let result = view.biomes(current, &positions, &mut out);
+    assert_eq!((result.status, result.count), (ReadStatus::Complete, 2));
+    assert_eq!(out, expected);
+    let costs = expected
+        .each_ref()
+        .map(|name| size_of_val(name) + name.as_ref().unwrap().len());
+    assert_eq!(view.left, tick.bytes - costs[0] - costs[1]);
+    for invalid in [[0, 64, 8], [-8, tick.max_y, 8]] {
+        assert_eq!(
+            view.biomes(current, &[invalid], &mut out).status,
+            ReadStatus::Error
+        );
+    }
+    let short = Tick {
+        bytes: costs[0],
+        ..tick
+    };
+    let mut view = Window::new(game, &mut history, short);
+    let result = view.biomes(current, &[center; 2], &mut out);
+    assert_eq!((result.status, result.count), (ReadStatus::More(1), 1));
+    let tiny = Tick {
+        bytes: costs[0] - 1,
+        ..tick
+    };
+    let mut view = Window::new(game, &mut history, tiny);
+    assert_eq!(
+        view.biomes(current, &[center], &mut out).status,
+        ReadStatus::Error
+    );
+    game.world.chunks.remove(&(0, 0));
+}
+
 #[test]
 #[ignore = "daily"]
 fn loaded_window_follows_client_generation() {
@@ -101,6 +382,7 @@ fn loaded_window_follows_client_generation() {
         let pos = [-13, 69, 4];
         column.set(pos[0], pos[1], pos[2], stone.0);
         game.world.chunks.insert((-1, 0), Arc::new(column.clone()));
+        check_biome_batch(game, tick);
         let mut view = Window::new(game, &mut history, tick);
         let result = view.heights(coords, &mut tops);
         assert_eq!(result.status, ReadStatus::Complete);
@@ -147,23 +429,13 @@ fn loaded_window_follows_client_generation() {
         game.world.chunks.insert((-1, 0), Arc::new(column));
         let new = Window::new(game, &mut history, tick).stamp(coords).stamp;
         assert_ne!(old.load, new.load);
-        let spawn = SpawnInfo {
-            dimension_type: 0,
-            dimension: "minecraft:the_nether".into(),
-            seed: 1,
-            game_type: 0,
-            previous_game_type: None,
-            debug: false,
-            flat: false,
-            last_death: None,
-            portal_cooldown: 0,
-            sea_level: 32,
-        };
+        let spawn = nether_spawn();
         let before = game.native_map.generation;
         let mut registry = native::Registry::default();
         registry.register(&Probe(0, true, Some(15))).unwrap();
         game.native_map.session = tick.session;
-        game.native_map.owners = Some(registry.start_client(&["probe"], tick.session).unwrap());
+        game.native_map.clients.session =
+            Some(registry.start_client(&["probe"], tick.session).unwrap());
         let view = View {
             width: 1280,
             height: 720,
@@ -204,10 +476,10 @@ fn edits_keep_the_published_frame_but_a_new_load_invalidates_it() {
     let mut registry = native::Registry::default();
     registry.register(&Probe(0, true, Some(15))).unwrap();
     let mut state = State {
-        owners: Some(registry.start_client(&["probe"], 1).unwrap()),
         session: 1,
         ..Default::default()
     };
+    state.clients.session = Some(registry.start_client(&["probe"], 1).unwrap());
     let view = View {
         width: 1280,
         height: 720,
@@ -241,13 +513,13 @@ impl State {
     pub(in crate::game) fn install_probe(&mut self) -> &'static [MapAction] {
         let mut registry = native::Registry::default();
         registry.register(&Probe(0, true, Some(15))).unwrap();
-        self.owners = Some(registry.start_client(&["probe"], 1).unwrap());
+        self.clients.session = Some(registry.start_client(&["probe"], 1).unwrap());
         self.session = 1;
         registry.map_actions()
     }
 
     pub(in crate::game) fn probe_visible(&mut self) -> bool {
-        self.owners.as_mut().unwrap().map().unwrap().enabled()
+        self.clients.map().unwrap().enabled()
     }
 }
 
@@ -420,7 +692,7 @@ fn map_entities_hidden() {
     state.frame_with(view, sample);
     assert_eq!(queries.get(), 4);
     let change = |state: &mut State, down| {
-        let map = state.owners.as_mut().unwrap().map().unwrap();
+        let map = state.clients.map().unwrap();
         map.action(MapAction::ZoomIn, down);
         assert!(state.frame_with(view, sample).is_some());
         assert!(state.frame_with(view, sample).is_some());

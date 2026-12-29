@@ -6,5 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 description = "The game's extension points for crates above the engine: hooks and the platform registries (docs/layers.md)"
 
+# The Switch entry generator reads this from the selected game revision.
+[package.metadata.horizon]
+native-host = 2
+
 [lints]
 workspace = true
